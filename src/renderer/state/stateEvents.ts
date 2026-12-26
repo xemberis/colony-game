@@ -1,3 +1,4 @@
+import type { SettlementId } from '../data/settlements';
 /**
  * P1 类型化事件面：每个 STATE_EVENTS 值 → 载荷类型的编译期契约。
  * GameStore.on/off/emit 用此映射泛型化；监听方仍可用 (payload: unknown)（逆变兼容）。
@@ -10,19 +11,29 @@
 import type { BuildingInstance, ModifierInstance } from '../data/schema';
 import type { ResourceId } from '../data/resourceRegistry';
 import type { ProductionTickResult } from './productionSystem';
+import type { StockReceipt } from './domains/resourceDomain';
 import type { DiplomacyResult } from './diplomacySystem';
 import type { GradeDef } from '../data/countryGrades';
 import type { ChapterDef } from '../data/storyChapters';
 
 export interface GameStateEventMap {
+  'state:tradeRouteChanged': { id: string; name: string };
+  'state:tradeRouteDelivered': { id: string; name: string; to: SettlementId; cargo: Partial<Record<ResourceId, number>> };
+  'state:tradeRouteRaided': { id: string; name: string; cargo: Partial<Record<ResourceId, number>> };
+  'state:settlementSwitched': { from: SettlementId; to: SettlementId };
+  'state:settlementUnlocked': { id: SettlementId };
   'state:resourcesChanged': { deltas: Partial<Record<ResourceId, number>>; reason?: string };
   'state:dayTick': number;
   'state:seasonTick': { season: 0 | 1 | 2 | 3; seasonName: string; year: number };
   'state:yearTick': { year: number };
   'state:modifierAdded': ModifierInstance | { id: string };
   'state:modifierRemoved': { id: string };
+  'state:roadChanged': { changed: number; stoneCost: number };
   'state:buildingPlaced': BuildingInstance;
   'state:buildingCompleted': BuildingInstance;
+  'state:blueprintPlaced': BuildingInstance;
+  'state:blueprintBatchFinished': void;
+  'state:buildingRelocated': { instance: BuildingInstance; from: { x: number; y: number }; to: { x: number; y: number } };
   'state:pausedChanged': boolean;
   'state:speedChanged': number;
   'state:replaced': void;
@@ -37,7 +48,7 @@ export interface GameStateEventMap {
   'state:tutorialStepChanged': string | null;  // l1028-06 拍板放宽（d914-18）：setTutorialStepId 可传 null，载荷随状态如实广播
   'state:panelCollapsedChanged': { side: 'left' | 'right'; collapsed: boolean };
   'state:buildingUpgraded': { instance: BuildingInstance; fromDefId: string; toDefId: string } | BuildingInstance;
-  'state:buildingRemoved': { instance: BuildingInstance };
+  'state:buildingRemoved': { instance: BuildingInstance; receipt: StockReceipt };
   'state:diplomacyAction': { npcId: string; kind: 'trade' | 'envoy' | 'war'; result: DiplomacyResult };
   'state:tradeTick': { deltas: Partial<Record<ResourceId, number>> };
   'state:gradeChanged': { from: number; to: number; def?: GradeDef; reason?: string };
@@ -76,14 +87,23 @@ export type StateEventName = keyof GameStateEventMap;
 
 /** 运行时名单：与 GameStateEventMap 的 key 一一对应（stateEvents.test 守护同步）。 */
 export const STATE_EVENT_NAMES = [
+  'state:tradeRouteChanged',
+  'state:tradeRouteDelivered',
+  'state:tradeRouteRaided',
   'state:resourcesChanged',
   'state:dayTick',
   'state:seasonTick',
   'state:yearTick',
   'state:modifierAdded',
   'state:modifierRemoved',
+  'state:settlementSwitched',
+  'state:settlementUnlocked',
+  'state:roadChanged',
   'state:buildingPlaced',
   'state:buildingCompleted',
+  'state:blueprintPlaced',
+  'state:blueprintBatchFinished',
+  'state:buildingRelocated',
   'state:pausedChanged',
   'state:speedChanged',
   'state:replaced',

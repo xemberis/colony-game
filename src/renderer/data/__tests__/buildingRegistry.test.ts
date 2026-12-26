@@ -27,9 +27,9 @@ describe('buildingRegistry', () => {
     expect(getBuildingDef('nope')).toBeUndefined();
   });
 
-  // 33 → B3 加工链 +2（麻田/锡矿）= 35 total
-  it('all 35 buildings registered with unique ids', () => {
-    expect(BUILDING_REGISTRY.size).toBe(35);
+  // 36 栋既有建筑，加上四种造景、酿坊与两级住宅。
+  it('all 43 buildings registered with unique ids', () => {
+    expect(BUILDING_REGISTRY.size).toBe(43);
     const ids = new Set(BUILDINGS.map(b => b.id));
     expect(ids.size).toBe(BUILDINGS.length);
   });

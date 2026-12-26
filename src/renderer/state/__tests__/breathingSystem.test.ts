@@ -6,7 +6,7 @@ import {
   DEFAULT_BREATHING_CONFIG,
   type BreathingContext,
 } from '../breathingSystem';
-import { BREATHING_BULLETINS } from '../../data/breathingContent';
+import { BREATHING_BULLETINS, BREATHING_TOASTS } from '../../data/breathingContent';
 
 function makeCtx(overrides: Partial<BreathingContext> = {}): BreathingContext {
   return {
@@ -28,6 +28,18 @@ let rngVal = 0.5;
 const rng = () => rngVal;
 
 describe('breathingSystem toast', () => {
+  it('reports the furnace only after actual copper production', () => {
+    const state = createBreathingState();
+    const ctx = makeCtx({ buildingDefIds: new Set(['bld_smithy']) });
+    for (const entry of BREATHING_TOASTS) {
+      if (entry.id !== 'bt_08') state.recentIds.set(entry.id, ctx.currentDay);
+    }
+    const eligible = (buildingProduced: BreathingContext['buildingProduced']) =>
+      tickBreathingToast(state, { ...ctx, buildingProduced }, () => 0).entry?.id;
+    expect(eligible(undefined)).toBeUndefined();
+    expect(eligible(() => false)).toBeUndefined();
+    expect(eligible((id, resource) => id === 'bld_smithy' && resource === 'bronze')).toBe('bt_08');
+  });
   it('respects cooldown period', () => {
     const state = createBreathingState();
     state.lastToastDay = 45;

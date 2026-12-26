@@ -8,6 +8,7 @@ import { GameStore } from '../../state/gameStore';
 import type { IEventEmitter } from '../../state/gameStore';
 import type { WorldMap } from '../../data/mapSchema';
 import { CodexPanel } from '../CodexPanel';
+import { CourtChoiceJournal } from '../courtChoiceJournal';
 import { makeFakeContainer, makeFakeGraphics, makeFakeText, makeFakeZone } from './fakeScene';
 
 function makeFakeScene() {
@@ -73,11 +74,7 @@ describe('CodexPanel', () => {
     expect(store.isPaused()).toBe(false);
   });
 
-  // c924-18（面板 handlers 真路径扩面批二）：下面两例不直调任何后门，触发面板自己
-  // zone.on('pointerup', …) 登记的回调本体（CodexPanel.ts:137/:148/:156）。
-  // c1002-18：原「测试 hook」成员（:223-224，仅 not.toThrow 老例在用）已退役删除，
-  // 本两例真路径就是主题切换行为面的现役看守。
-  // zone 即 fakeScene.makeFakeZone（其 on 把回调记进 handlers，见 fakeScene.ts:76/:87）——本件零改夹具。
+  // Exercise the registered pointer handlers, not the panel methods.
   type HandlerHost = { handlers: Record<string, (...a: unknown[]) => void> };
   const internals = (p: CodexPanel) =>
     p as unknown as {
@@ -85,6 +82,8 @@ describe('CodexPanel', () => {
       content: { text: string };
       closeZone: HandlerHost;
       overlayZone: HandlerHost;
+      planAction: HandlerHost;
+      saveAction: HandlerHost;
       tabs: Array<{ txt: { color: string }; zone: HandlerHost }>;
     };
   function clickOf(host: HandlerHost, ev: string): (...a: unknown[]) => void {
@@ -93,6 +92,78 @@ describe('CodexPanel', () => {
     return h!;
   }
 
+  function click(host: HandlerHost): () => void {
+    return () => {
+      const pointer = { button: 0, downTime: 123 };
+      clickOf(host, 'pointerdown')(pointer);
+      clickOf(host, 'pointerup')(pointer);
+    };
+  }
+
+  it('引导给出真实存档步骤，跳转前先释放典册暂停，跳转本身不改进度', () => {
+    const save = vi.fn(() => expect(store.hasPauseHolders()).toBe(false));
+    const plan = vi.fn();
+    panel = new CodexPanel(scene, store, undefined, { plan, save });
+    panel.open();
+    const box = internals(panel);
+    expect(box.content.text).toContain('不会自动保存');
+    click(box.tabs.at(-2)!.zone)();
+    expect(box.content.text).toMatch(/「档」.*「存档」.*3 秒.*「保存？」/);
+    expect(box.content.text).not.toContain('**');
+    const before = store.getSaveProgress();
+    const goSave = click(box.saveAction);
+    goSave();
+    goSave();
+    expect(save).toHaveBeenCalledOnce();
+    expect(plan).not.toHaveBeenCalled();
+    expect(panel.isVisible()).toBe(false);
+    expect(store.isPaused()).toBe(false);
+    expect(store.getSaveProgress()).toEqual(before);
+  });
+
+  it('供养页重开时读取当前王都口粮，隐藏的跳转按钮不生效', () => {
+    const plan = vi.fn();
+    panel = new CodexPanel(scene, store, undefined, { plan, save: vi.fn() });
+    store.setPaused(true);
+    const status = store.getPopulationStatus();
+    const readStatus = vi.spyOn(store, 'getPopulationStatus').mockReturnValue({
+      ...status, grainCharge: 20, grainDays: 5.95,
+    });
+    panel.open();
+    const box = internals(panel);
+    const goPlan = click(box.planAction);
+    click(box.tabs.at(-1)!.zone)();
+    goPlan();
+    expect(plan).not.toHaveBeenCalled();
+    click(box.tabs.at(-3)!.zone)();
+    expect(box.content.text).toMatch(/每日口粮 20.*够 5 整日/);
+    panel.closeFromKeyboard();
+    readStatus.mockReturnValue({ ...status, grainCharge: 0, grainDays: Infinity });
+    panel.open();
+    expect(box.content.text).toContain('每日口粮 0。');
+    expect(box.content.text).not.toContain('Infinity');
+    goPlan();
+    expect(plan).toHaveBeenCalledOnce();
+    expect(panel.isVisible()).toBe(false);
+    expect(store.isPaused()).toBe(true);
+    expect(store.hasPauseHolders()).toBe(false);
+  });
+
+  it('其他模态仍需处理时 Esc 和跳转都不能穿透', () => {
+    const save = vi.fn();
+    panel = new CodexPanel(scene, store, undefined, { plan: vi.fn(), save });
+    panel.open();
+    store.requestPause('event');
+    panel.closeFromKeyboard();
+    click(internals(panel).saveAction)();
+    expect(panel.isVisible()).toBe(true);
+    expect(save).not.toHaveBeenCalled();
+    store.releasePause('event');
+    panel.closeFromKeyboard();
+    expect(panel.isVisible()).toBe(false);
+    expect(store.isPaused()).toBe(false);
+  });
+
   it('真路径：点主题条 zone 的 pointerup → selected 换、正文换、选中色互换', () => {
     panel.open();
     const box = internals(panel);
@@ -100,7 +171,7 @@ describe('CodexPanel', () => {
     const inactiveColor = box.tabs[3]!.txt.color;
     expect(activeColor).not.toBe(inactiveColor); // 前提：布局确实区分选中态，否则本例无判别力
     const bodyBefore = box.content.text;
-    const click3 = clickOf(box.tabs[3]!.zone, 'pointerup');
+    const click3 = click(box.tabs[3]!.zone);
     expect(box.selected).toBe(0); // 动手前基线
     click3();
     expect(box.selected).toBe(3);
@@ -113,10 +184,48 @@ describe('CodexPanel', () => {
     expect(box.content.text).toBe(bodyAfter);
   });
 
+  it('ignores a bare release, a cancel by moving off, and a secondary button', () => {
+    panel.open();
+    const box = internals(panel);
+    const target = box.tabs[3]!.zone;
+    const pointer = { button: 0, downTime: 123 };
+    clickOf(target, 'pointerup')(pointer);
+    clickOf(target, 'pointerdown')(pointer);
+    clickOf(target, 'pointerout')(pointer);
+    clickOf(target, 'pointerup')(pointer);
+    const secondary = { button: 2, downTime: 124 };
+    clickOf(target, 'pointerdown')(secondary);
+    clickOf(target, 'pointerup')(secondary);
+    clickOf(box.overlayZone, 'pointerup')(pointer);
+    clickOf(box.closeZone, 'pointerup')(pointer);
+    expect(panel.isVisible()).toBe(true);
+    expect(box.selected).toBe(0);
+    click(target)();
+    expect(box.selected).toBe(3);
+  });
+
+  it('shows the live session journal when its actual tab is selected', () => {
+    const journal = new CourtChoiceJournal();
+    panel = new CodexPanel(scene, store, journal);
+    panel.open();
+    const box = internals(panel);
+    const tab = box.tabs.at(-1)!;
+    click(tab.zone)();
+    expect(box.content.text).toContain('尚无已结算的朝议抉择');
+    journal.record(5, '邻邦遣使', '婉拒。');
+    expect(box.content.text).toContain('第 5 日 · 邻邦遣使');
+    expect(box.content.text).toContain('结算选项：婉拒。');
+    journal.clear();
+    expect(box.content.text).toContain('尚无已结算的朝议抉择');
+    panel.destroy();
+    journal.record(6, '新事件', '新选项');
+    expect(box.content.text).not.toContain('新事件');
+  });
+
   it('真路径：✕ 与遮罩两条 zone 的 pointerup 各自关面板并释放暂停；关闭态重放无副作用', () => {
     const { closeZone, overlayZone } = internals(panel);
-    const clickClose = clickOf(closeZone, 'pointerup');
-    const clickOverlay = clickOf(overlayZone, 'pointerup');
+    const clickClose = click(closeZone);
+    const clickOverlay = click(overlayZone);
     panel.open();
     expect(panel.isVisible()).toBe(true);
     expect(store.isPaused()).toBe(true);

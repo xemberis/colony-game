@@ -65,6 +65,11 @@ export interface EventTempoDecision {
   reason: 'anti_combo' | 'waiting' | 'interval_met' | 'force_trigger';
 }
 
+/** 朝议可再次触发的最短等待日数，不承诺届时一定有新事件。 */
+export function daysUntilEventWindow(daysSinceLast: number, config = DEFAULT_TEMPO_CONFIG): number {
+  return Math.max(0, Math.min(config.antiComboDays, config.forceMaxDays) - daysSinceLast);
+}
+
 /**
  * 决定今天是否应该尝试采样事件。
  *

@@ -5,14 +5,28 @@
 import { OFFLINE_REWARD } from '../data/offline';
 import { getBuildingDef } from '../data/buildingRegistry';
 import type { BuildingDef, BuildingInstance, ModifierInstance } from '../data/schema';
-import type { ResourceId } from '../data/resourceRegistry';
-import { computeDailyRates } from './productionSystem';
+import type { ResourceId, ResourceBag } from '../data/resourceRegistry';
+import type { SettlementState } from '../data/settlements';
+import { planStockDeposit, type StockReceipt } from './domains/resourceDomain';
+import { computeDailyRates, type ProductionContext } from './productionSystem';
 
 export interface OfflineSettlement {
   /** 计入结算的离线时长（小时，已按 maxOfflineHours 封顶；零结算时为 0）。 */
   hours: number;
-  /** 结算增量（已向下取整；仅含 snapshotResources 内、产量为正的资源）。 */
+  /** 预计产量（已四舍五入，还未检查各城仓储余量）。 */
   deltas: Partial<Record<ResourceId, number>>;
+}
+
+export type OfflineReceipt = StockReceipt;
+
+export interface OfflineReport {
+  hours: number;
+  towns: OfflineReceipt[];
+}
+
+/** 仓廪拆除后原存量可能高于当前上限。离线奖励只入库，不在读档时追扣存量。 */
+export function offlineDeposit(town: SettlementState, projected: ResourceBag): OfflineReceipt {
+  return planStockDeposit(town, projected, OFFLINE_REWARD.snapshotResources);
 }
 
 export function settleOfflineReward(
@@ -21,8 +35,9 @@ export function settleOfflineReward(
   buildings: readonly BuildingInstance[],
   modifiers: readonly ModifierInstance[],
   defLookup: (defId: string) => BuildingDef | undefined = getBuildingDef,
+  context: ProductionContext = {},
 ): OfflineSettlement {
-  if (lastSeen <= 0) {
+  if (!Number.isFinite(now) || !Number.isFinite(lastSeen) || lastSeen <= 0) {
     // 新局（lastSeenTimestamp=0）没有"上次在线"锚点 ⇒ 无从谈离线，零结算。
     return { hours: 0, deltas: {} };
   }
@@ -41,6 +56,7 @@ export function settleOfflineReward(
     defLookup,
     filtered,
     { grain: 0, cloth: 0, bronze: 0, gold: 0 },
+    undefined, context,
   );
   const days = (hours / 24) * OFFLINE_REWARD.decayFactor;
   const deltas: Partial<Record<ResourceId, number>> = {};

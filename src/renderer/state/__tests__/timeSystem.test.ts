@@ -3,6 +3,7 @@ import { EventEmitter } from 'eventemitter3';
 import { GameStore, STATE_EVENTS } from '../gameStore';
 import type { IEventEmitter } from '../gameStore';
 import { TimeSystem, dayToCalendar, SPEED_MS_PER_DAY } from '../timeSystem';
+import { deserialize, serialize } from '../saveLoad';
 
 // 期望全部从 SPEED_MS_PER_DAY 派生，时间尺度再调也不破（D = 1x 每天毫秒）
 const D = SPEED_MS_PER_DAY[1];
@@ -31,6 +32,93 @@ describe('dayToCalendar', () => {
 });
 
 describe('TimeSystem.update', () => {
+  it('preserves the fraction of a day on speed changes in both directions', () => {
+    const store = makeStore();
+    const ts = new TimeSystem(store);
+    ts.update(0.75 * D);
+    store.setSpeed(3);
+    ts.update(SPEED_MS_PER_DAY[3] * 0.25 - 1);
+    expect(store.getCurrentDay()).toBe(0);
+    ts.update(1);
+    expect(store.getCurrentDay()).toBe(1);
+    ts.update(SPEED_MS_PER_DAY[3] * 0.5);
+    store.setSpeed(0);
+    ts.update(10 * D);
+    store.setSpeed(1);
+    ts.update(D * 0.5);
+    expect(store.getCurrentDay()).toBe(2);
+  });
+
+  it('replacing state clears the prior population trend before opening the new town', () => {
+    const store = new GameStore(new EventEmitter(), {
+      resources: { people: 10, grain: 500 },
+      populationClasses: { farmer: 10, worker: 0, soldier: 0, scholar: 0 },
+    });
+    store.tickDay();
+    expect(store.getPopulationStatus().dailyRaw).toBeGreaterThan(0);
+    const replacement = makeStore();
+    store.replaceState(structuredClone(replacement.getState()));
+    expect(store.getPopulationStatus()).toMatchObject({ dailyRaw: 0, reason: 'idle' });
+  });
+
+  it('retains today’s growth across a reload but ignores stale or inconsistent display metadata', () => {
+    const store = new GameStore(new EventEmitter(), {
+      resources: { people: 10, grain: 500 },
+      populationClasses: { farmer: 10, worker: 0, soldier: 0, scholar: 0 },
+    });
+    store.tickDay();
+    const expected = store.getPopulationStatus();
+    expect(expected.reason).toBe('grow');
+    expect(expected.dailyRaw).toBeGreaterThan(0);
+    const save = serialize(store.getState());
+    const restored = makeStore();
+    restored.replaceState(deserialize(JSON.parse(JSON.stringify(save))));
+    expect(restored.getPopulationStatus()).toEqual(expected);
+    const trend = save.state.populationTrend!;
+    for (const invalid of [undefined, { ...trend, day: 8 }, { ...trend, reason: 'other' },
+      { ...trend, reason: 'cap' }, { ...trend, rawNet: Infinity }, { ...trend, rawNet: -2 }]) {
+      restored.replaceState(deserialize({ ...save, state: { ...save.state, populationTrend: invalid } }));
+      expect(restored.getPopulationStatus()).toEqual({ ...expected, dailyRaw: 0, reason: 'idle' });
+    }
+    store.tickDay();
+    restored.tickDay();
+    expect(restored.getPopulationStatus()).toEqual(store.getPopulationStatus());
+  });
+
+  it('stops at a modal pause raised inside a catch-up frame and discards backlog', () => {
+    const store = makeStore();
+    const ts = new TimeSystem(store);
+    store.on(STATE_EVENTS.DAY_TICK, day => { if (day === 2) store.requestPause('choice'); });
+    ts.update(7.5 * D);
+    expect(store.getCurrentDay()).toBe(2);
+    store.releasePause('choice');
+    ts.update(0.75 * D);
+    expect(store.getCurrentDay()).toBe(2);
+    ts.update(0.25 * D);
+    expect(store.getCurrentDay()).toBe(3);
+  });
+
+  it('ignores invalid deltas without losing progress or freezing following days', () => {
+    const store = makeStore();
+    const ts = new TimeSystem(store);
+    ts.update(0.5 * D);
+    for (const delta of [-D, Infinity, NaN, -Infinity]) ts.update(delta);
+    expect(store.getCurrentDay()).toBe(0);
+    ts.update(0.5 * D);
+    expect(store.getCurrentDay()).toBe(1);
+  });
+
+  it('stops using the original speed when a daily handler stops the clock', () => {
+    const store = makeStore();
+    const ts = new TimeSystem(store);
+    store.on(STATE_EVENTS.DAY_TICK, day => { if (day === 1) store.setSpeed(0); });
+    ts.update(4 * D);
+    expect(store.getCurrentDay()).toBe(1);
+    store.setSpeed(2);
+    ts.update(SPEED_MS_PER_DAY[2]);
+    expect(store.getCurrentDay()).toBe(2);
+  });
+
   it('speed=0 does not advance day', () => {
     const store = makeStore(0);
     const ts = new TimeSystem(store);

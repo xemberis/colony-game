@@ -97,6 +97,18 @@ export function computeClassConsumption(pop: PopulationClasses): ClassConsumptio
   return { totalGrain, totalCloth, totalBronze, totalGold };
 }
 
+/** 供需预览用的整仓扣量。居民各阶层先合计，再从整数库存扣减并向下取整余量。
+ * 保留结算时的原始需求，避免改变增长、短缺判定和事件记录。 */
+export function residentStockCharges(pop: PopulationClasses): ClassConsumptionResult {
+  const demand = computeClassConsumption(pop);
+  return {
+    totalGrain: Math.ceil(demand.totalGrain),
+    totalCloth: Math.ceil(demand.totalCloth),
+    totalBronze: Math.ceil(demand.totalBronze),
+    totalGold: Math.ceil(demand.totalGold),
+  };
+}
+
 export interface StarvationResult {
   pop: PopulationClasses;
   peopleLost: number;

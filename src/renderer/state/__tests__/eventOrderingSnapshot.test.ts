@@ -302,8 +302,9 @@ describe('ad32 ④ 不依赖对象枚举顺序', () => {
     // domains/storyDomain.ts=c1025-01 story 批 1/3——原 runNpcDynamicsTick 的
     // `Object.entries(action.resourceRaid)` 劫掠增量同款逐字搬移（addResource 逐项结算、
     // 聚合无快照面），非新增模式，人工 review 后随批改钉。
-    // 谁新增第 12 件，本用例即红 ⇒ 逼一次"这个枚举序会不会流进快照或结算"的人工 review。
+    // artManifest 从借图映射派生 NO_OWN_ART 集合，只用成员资格决定素材路径。
     expect(hits).toEqual([
+      'data/artManifest.ts',
       'data/buildingRegistry.ts',
       'data/modifierValidator.ts',
       'state/domains/militaryDomain.ts',
@@ -315,6 +316,7 @@ describe('ad32 ④ 不依赖对象枚举顺序', () => {
       'state/productionSystem.ts',
       'state/saveLoad.ts',
       'state/snapshotDigest.ts',
+      'state/tradeRouteSystem.ts', // Cargo quantities are independent per resource. Route order is an explicit array.
     ]);
   });
 

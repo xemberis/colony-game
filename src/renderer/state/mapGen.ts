@@ -1,5 +1,6 @@
 import { createRng } from './rng';
 import type { RngHandle } from './rng';
+import type { SettlementBiome } from '../data/settlements';
 import type {
   WorldMap,
   MapTile,
@@ -7,10 +8,15 @@ import type {
   Terrain,
 } from '../data/mapSchema';
 
+// 80² is below the generator's dimension limit. New games and legacy saves
+// without a map must both use this same size.
+export const DEFAULT_MAP_SIZE = 80;
+
 export interface MapGenOptions {
   width: number;
   height: number;
   seed: number;
+  biome?: SettlementBiome;
 }
 
 export class MapGenError extends Error {
@@ -199,7 +205,7 @@ export function generateMap(opts: MapGenOptions): WorldMap {
           remaining: 100,
         });
       }
-      stepsSinceLastNode = (stepsSinceLastNode + 1) % RIVER_NODE_EVERY_N;
+      stepsSinceLastNode = (stepsSinceLastNode + 1) % (opts.biome === 'jiangnan' ? 3 : RIVER_NODE_EVERY_N);
     }
     if (rng.chance(0.4)) {
       riverX += rng.chance(0.5) ? -1 : 1;
@@ -207,11 +213,22 @@ export function generateMap(opts: MapGenOptions): WorldMap {
     }
   }
 
+  // Water towns follow a broad river. Widen only after carving the original
+  // channel so the default seed's RNG sequence and heartland map stay intact.
+  if (opts.biome === 'jiangnan') {
+    const channel = tiles.flatMap((tile, index) => tile.terrain === 'river' ? [index] : []);
+    for (const index of channel) {
+      const x = index % width;
+      const bankIndex = x < width - 1 ? index + 1 : index - 1;
+      applyTerrain(tiles[bankIndex]!, 'river');
+    }
+  }
+
   // --- 2. compute terrain budgets ------------------------------------------
   const totalTiles = width * height;
-  const targetForestTotal = Math.floor(totalTiles * FOREST_RATIO);
-  const targetHillTotal = Math.floor(totalTiles * HILL_RATIO);
-  const targetMountainTotal = Math.floor(totalTiles * MOUNTAIN_RATIO);
+  const targetForestTotal = Math.floor(totalTiles * (opts.biome === 'jiangnan' ? 0.08 : FOREST_RATIO));
+  const targetHillTotal = Math.floor(totalTiles * (opts.biome === 'mining' ? 0.28 : opts.biome === 'jiangnan' ? 0.02 : HILL_RATIO));
+  const targetMountainTotal = Math.floor(totalTiles * (opts.biome === 'mining' ? 0.12 : opts.biome === 'jiangnan' ? 0 : MOUNTAIN_RATIO));
 
   // --- 3. grow forest clusters ---------------------------------------------
   // 把总预算切成 ~targetForestTotal/FOREST_CLUSTER_SIZE 片，但限制最多次数避免死循环

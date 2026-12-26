@@ -8,6 +8,7 @@ import { PolicyTreePanel } from '../ui/PolicyTreePanel';
 import { MegaProjectPanel } from '../ui/MegaProjectPanel';
 import { MilitaryPanel } from '../ui/MilitaryPanel';
 import { CodexPanel } from '../ui/CodexPanel';
+import { CourtChoiceJournal } from '../ui/courtChoiceJournal';
 import { DiplomacyPanel } from '../ui/DiplomacyPanel';
 import { PopulationPanel } from '../ui/PopulationPanel';
 import { ProductionPanel } from '../ui/ProductionPanel';
@@ -26,7 +27,8 @@ import { StoryBar } from '../ui/StoryBar';
 import { AudioManager } from '../ui/AudioManager';
 import { JitHintManager } from '../ui/JitHintManager';
 import { SettingsPanel } from '../ui/SettingsPanel';
-import { SaveLoadPanel } from '../ui/SaveLoadPanel';
+import { SaveLoadPanel, type ResumeNotice } from '../ui/SaveLoadPanel';
+import { TradeRoutePanel } from '../ui/TradeRoutePanel';
 import { InfluencePanel } from '../ui/InfluencePanel';
 import type { MapRenderer } from '../render/MapRenderer';
 
@@ -70,6 +72,10 @@ export class UIScene extends Phaser.Scene {
   private settingsPanel: SettingsPanel | null = null;
   private saveLoadPanel: SaveLoadPanel | null = null;
   private influencePanel: InfluencePanel | null = null;
+  private tradeRoutePanel: TradeRoutePanel | null = null;
+  private onTradeRouteRaided = (payload: GameStateEventMap['state:tradeRouteRaided']): void => {
+    this.toast?.show(`商路遇袭 · ${payload.name}：运输遭拦截，可在商路面板护航、清剿或斡旋。`, 'error', 5500);
+  };
   private store: GameStore | null = null;
   // A-9：暂停遮罩
   private pauseOverlay: Phaser.GameObjects.Graphics | null = null;
@@ -169,10 +175,12 @@ export class UIScene extends Phaser.Scene {
       const w = this.scale.width;
       const h = this.scale.height;
       this.pauseOverlay.clear();
-      this.pauseOverlay.fillStyle(0x000000, 0.35);
+      this.pauseOverlay.fillStyle(0x000000, 0.10);
       this.pauseOverlay.fillRect(0, 0, w, h);
       this.pauseOverlay.setVisible(true);
-      this.pauseText.setPosition(w / 2, h / 2).setVisible(true);
+      const note = this.store.isAtCalendarLimit()
+        ? `已达 ${this.store.getCurrentDay()} 日上限，时间停止。仍可查看与存档。` : '已暂停';
+      this.pauseText.setText(note).setPosition(w / 2, h - 24).setVisible(true);
     } else {
       this.pauseOverlay.setVisible(false);
       this.pauseText.setVisible(false);
@@ -190,7 +198,7 @@ export class UIScene extends Phaser.Scene {
     super({ key: 'UIScene', active: false });
   }
 
-  create(): void {
+  create(data?: ResumeNotice): void {
     // 关键修复(2026-06-02)：Phaser 不自动调 scene.shutdown()，手动绑 SHUTDOWN 事件清理监听/计时器。
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, this.shutdown, this);
     const store = registryGet(this.registry, REGISTRY_KEYS.store);
@@ -202,6 +210,7 @@ export class UIScene extends Phaser.Scene {
 
     this.hud = new HUD(this, store);
     this.buildPanel = new BuildPanel(this, store, buildMode);
+    registrySet(this.registry, REGISTRY_KEYS.buildPanel, this.buildPanel);
     // 2026-06-19：全屏国策树（HUD「朝堂」按钮打开，时停）取代了原右侧折叠 CourtPanel。
     this.policyTreePanel = new PolicyTreePanel(this, store);
     registrySet(this.registry, REGISTRY_KEYS.policyTreePanel, this.policyTreePanel);
@@ -210,27 +219,44 @@ export class UIScene extends Phaser.Scene {
     this.militaryPanel = new MilitaryPanel(this, store);
     registrySet(this.registry, REGISTRY_KEYS.militaryPanel, this.militaryPanel);
     // 2026-06-19：典册（新手引导/百科），顶栏「?」按钮打开，时停
-    this.codexPanel = new CodexPanel(this, store);
+    const courtJournal = new CourtChoiceJournal();
+    this.codexPanel = new CodexPanel(this, store, courtJournal, {
+      plan: () => this.productionPanel?.openFarmPlan(),
+      save: () => {
+        this.settingsPanel?.hide();
+        void this.saveLoadPanel?.show();
+      },
+    });
     registrySet(this.registry, REGISTRY_KEYS.codexPanel, this.codexPanel);
     this.legend = new Legend(this, store);
+    registrySet(this.registry, REGISTRY_KEYS.legend, this.legend);
     this.toast = new Toast(this);
     // Slice G：toast 必须先注册才能让 EventModal/CourtPanel 失败时回报
     registrySet(this.registry, REGISTRY_KEYS.toast, this.toast);
+    if (data?.usedBackup || data?.offlineSummary) {
+      const source = data.usedBackup ? '已从备份恢复，未改动存档文件。' : '读档成功';
+      this.toast.show(data.offlineSummary ? source + '\n' + data.offlineSummary : source,
+        'info', data.offlineSummary ? 6500 : 4500);
+    }
     // v1.0 #6：邦交面板（中央模态，HUD 按钮触发开关）
     this.diplomacyPanel = new DiplomacyPanel(this, store);
     registrySet(this.registry, REGISTRY_KEYS.diplomacyPanel, this.diplomacyPanel);
     // 2026-06-17：人口详情面板（点 HUD「民」token 打开）
-    this.populationPanel = new PopulationPanel(this, store);
+    this.populationPanel = new PopulationPanel(this, store, () => this.productionPanel?.openFarmPlan(),
+      () => this.tradeRoutePanel?.openGrainSupply());
     registrySet(this.registry, REGISTRY_KEYS.populationPanel, this.populationPanel);
     // P1 信息可视化：供需速率面板（点 HUD 资源 token 打开）+ 升格目标面板（点国格徽章打开）
-    this.productionPanel = new ProductionPanel(this, store);
+    this.productionPanel = new ProductionPanel(this, store, def => buildMode.select(def), () => this.tradeRoutePanel?.show());
     registrySet(this.registry, REGISTRY_KEYS.productionPanel, this.productionPanel);
-    this.gradePanel = new GradePanel(this, store);
+    this.gradePanel = new GradePanel(this, store, {
+      people: () => this.populationPanel?.open(),
+      rates: () => this.productionPanel?.openOverview(),
+    });
     registrySet(this.registry, REGISTRY_KEYS.gradePanel, this.gradePanel);
     // P2：终局记分牌（登顶/结局自动弹，HUD「记」随时查）
     this.scoreCardPanel = new ScoreCardPanel(this, store);
     registrySet(this.registry, REGISTRY_KEYS.scoreCardPanel, this.scoreCardPanel);
-    this.eventModal = new EventModal(this, store);
+    this.eventModal = new EventModal(this, store, courtJournal);
     this.factionDemandModal = new FactionDemandModal(this, store);
     // Phase1：低谷危机通告模态
     this.crisisModal = new CrisisModal(this, store);
@@ -253,10 +279,13 @@ export class UIScene extends Phaser.Scene {
     // B2：史官/名望消费面板（宣传/斡旋/修史）
     this.influencePanel = new InfluencePanel(this, store);
     registrySet(this.registry, REGISTRY_KEYS.influencePanel, this.influencePanel);
+    this.tradeRoutePanel = new TradeRoutePanel(this, store);
+    registrySet(this.registry, REGISTRY_KEYS.tradeRoutePanel, this.tradeRoutePanel);
 
     // Phase1：国格晋阶 / 登顶 → Toast 软认可
     this.store = store;
     store.on(STATE_EVENTS.GRADE_CHANGED, this.onGradeChanged);
+    store.on(STATE_EVENTS.TRADE_ROUTE_RAIDED, this.onTradeRouteRaided);
     store.on(STATE_EVENTS.TIANXIA_ACKNOWLEDGED, this.onTianxia);
     store.on(STATE_EVENTS.STORY_ENDING, this.onStoryEnding);
     store.on(STATE_EVENTS.ACT_CHANGED, this.onActChanged);
@@ -280,14 +309,17 @@ export class UIScene extends Phaser.Scene {
     this.zoomControl = new ZoomControl(this, store, () => {
       return registryGet(this.registry, REGISTRY_KEYS.mapRenderer) ?? null;
     });
+    registrySet(this.registry, REGISTRY_KEYS.zoomControl, this.zoomControl);
 
     // A-9：暂停遮罩（灰色半透明 + "已暂停" 文字，depth 在 toast 之下、面板之上）
     this.pauseOverlay = this.add.graphics().setDepth(900).setVisible(false);
     this.pauseText = this.add.text(0, 0, '已暂停', {
       fontFamily: '"Noto Serif SC", "Source Han Serif SC", serif',
-      fontSize: '36px', fontStyle: 'bold', color: '#F5ECD7',
+      fontSize: '15px', fontStyle: 'bold', color: '#F5ECD7', backgroundColor: '#1A1410',
+      padding: { x: 12, y: 6 },
     }).setOrigin(0.5, 0.5).setDepth(901).setVisible(false).setAlpha(0.85);
     store.on(STATE_EVENTS.PAUSED_CHANGED, this.onPausedChanged);
+    store.on(STATE_EVENTS.STATE_REPLACED, this.onPausedChanged);
     this.onPausedChanged();
 
     this.scale.on('resize', this.scheduleResize, this);
@@ -339,9 +371,12 @@ export class UIScene extends Phaser.Scene {
     this.productionPanel?.layout();
     this.gradePanel?.layout();
     this.scoreCardPanel?.layout();
+    this.settingsPanel?.layout();
     this.saveLoadPanel?.layout();
     this.influencePanel?.layout();
+    this.tradeRoutePanel?.layout();
     this.storyBar?.layout();
+    this.onPausedChanged();
   }
 
   shutdown(): void {
@@ -356,6 +391,7 @@ export class UIScene extends Phaser.Scene {
     }
     if (this.store) {
       this.store.off(STATE_EVENTS.GRADE_CHANGED, this.onGradeChanged);
+      this.store.off(STATE_EVENTS.TRADE_ROUTE_RAIDED, this.onTradeRouteRaided);
       this.store.off(STATE_EVENTS.TIANXIA_ACKNOWLEDGED, this.onTianxia);
       this.store.off(STATE_EVENTS.STORY_ENDING, this.onStoryEnding);
       this.store.off(STATE_EVENTS.ACT_CHANGED, this.onActChanged);
@@ -375,6 +411,7 @@ export class UIScene extends Phaser.Scene {
       this.store.off(STATE_EVENTS.DEFENSE_ALERT, this.onDefenseAlert);
       this.store.off(STATE_EVENTS.EXPEDITION_RESOLVED, this.onExpeditionResolved);
       this.store.off(STATE_EVENTS.PAUSED_CHANGED, this.onPausedChanged);
+      this.store.off(STATE_EVENTS.STATE_REPLACED, this.onPausedChanged);
       this.store = null;
     }
     this.hud?.destroy();
@@ -389,7 +426,9 @@ export class UIScene extends Phaser.Scene {
     this.gradePanel?.destroy();
     this.scoreCardPanel?.destroy();
     this.legend?.destroy();
+    registrySet(this.registry, REGISTRY_KEYS.legend, undefined);
     this.zoomControl?.destroy();
+    registrySet(this.registry, REGISTRY_KEYS.zoomControl, undefined);
     this.eventModal?.destroy();
     this.factionDemandModal?.destroy();
     this.crisisModal?.destroy();
@@ -400,10 +439,12 @@ export class UIScene extends Phaser.Scene {
     this.settingsPanel?.destroy();
     this.saveLoadPanel?.destroy();
     this.influencePanel?.destroy();
+    this.tradeRoutePanel?.destroy();
     this.toast?.destroy();
     this.pauseOverlay?.destroy();
     this.pauseText?.destroy();
     registrySet(this.registry, REGISTRY_KEYS.toast, undefined);
+    registrySet(this.registry, REGISTRY_KEYS.buildPanel, undefined);
     registrySet(this.registry, REGISTRY_KEYS.policyTreePanel, undefined);
     registrySet(this.registry, REGISTRY_KEYS.megaProjectPanel, undefined);
     registrySet(this.registry, REGISTRY_KEYS.militaryPanel, undefined);
@@ -414,6 +455,7 @@ export class UIScene extends Phaser.Scene {
     registrySet(this.registry, REGISTRY_KEYS.settingsPanel, undefined);
     registrySet(this.registry, REGISTRY_KEYS.saveLoadPanel, undefined);
     registrySet(this.registry, REGISTRY_KEYS.influencePanel, undefined);
+    registrySet(this.registry, REGISTRY_KEYS.tradeRoutePanel, undefined);
     registrySet(this.registry, REGISTRY_KEYS.audioManager, undefined);
     this.hud = null;
     this.buildPanel = null;
@@ -422,6 +464,7 @@ export class UIScene extends Phaser.Scene {
     this.militaryPanel = null;
     this.codexPanel = null;
     this.diplomacyPanel = null;
+    this.tradeRoutePanel = null;
     this.populationPanel = null;
     this.legend = null;
     this.zoomControl = null;

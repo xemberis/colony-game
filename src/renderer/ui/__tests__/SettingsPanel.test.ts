@@ -1,5 +1,4 @@
-// c920-09：SettingsPanel characterization——设置项读写经 settingsStore 持久键、面板开关。
-// 递归 Proxy stub + mock settingsStore，零生产码改动。
+// 实际触发音量条、静音键与遮罩上的事件监听器，设置存储由 mock 隔离。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('phaser', async () => {
@@ -11,7 +10,7 @@ import { SettingsPanel } from '../SettingsPanel';
 type AnyRec = Record<string, any>;
 
 vi.mock('../settingsStore', () => ({
-  getAudioSettings: vi.fn(() => ({ bgm: 60, sfx: 80, muted: false })),
+  getAudioSettings: vi.fn(() => ({ bgmVolume: 60, sfxVolume: 80, muted: false })),
   setBgmVolume: vi.fn(),
   setSfxVolume: vi.fn(),
   toggleMuted: vi.fn(),
@@ -19,35 +18,26 @@ vi.mock('../settingsStore', () => ({
 
 import * as settingsStore from '../settingsStore';
 
-function makeStub(): any {
-  const proxy: any = new Proxy(function () {}, {
-    get: (_t, p) => {
-      if (p === Symbol.iterator) return function* () {};
-      if (p === Symbol.toPrimitive) return () => 0;
-      if (p === 'length') return 0;
-      return proxy;
-    },
-    apply: () => proxy,
-  });
-  return proxy;
-}
-
 function makePanel() {
-  const visibilities: boolean[] = [];
   const scene: AnyRec = { scale: { width: 1366, height: 800 } };
   scene.add = new Proxy({}, {
-    get: (_t, p) => (..._a: unknown[]) => {
+    get: () => (x = 0, y = 0) => {
       const el: AnyRec = {
+        x, y, handlers: {},
         add: vi.fn(), clear: vi.fn(), fillStyle: vi.fn(), fillRect: vi.fn(),
-        lineStyle: vi.fn(), strokeRect: vi.fn(), setPosition: vi.fn(),
-        setInteractive: () => el, on: vi.fn(), setText: vi.fn(), setVisible: (v: boolean) => { visibilities.push(v); return el; },
+        lineStyle: vi.fn(), strokeRect: vi.fn(), setPosition: vi.fn((left: number, top: number) => {
+          el.x = left;
+          el.y = top;
+        }),
+        setInteractive: () => el, on: (name: string, fn: unknown) => { el.handlers[name] = fn; },
+        setText: vi.fn(), setVisible: () => el,
         setDepth: () => el, setOrigin: () => el, setScrollFactor: () => el,
       };
       return el;
     },
   });
   const panel = new SettingsPanel(scene as never);
-  return { panel, visibilities, settingsStore };
+  return { panel, scene };
 }
 
 describe('SettingsPanel characterization（c920-09）', () => {
@@ -64,23 +54,45 @@ describe('SettingsPanel characterization（c920-09）', () => {
     expect(panel.isVisible()).toBe(false);
   });
 
-  it('show 读取 getAudioSettings（持久键消费源）', () => {
-    const { settingsStore: ss } = makePanel();
-    expect(ss.getAudioSettings()).toEqual({ bgm: 60, sfx: 80, muted: false });
-    expect(ss.getAudioSettings).toHaveBeenCalledTimes(1);
+  it('show 读取存储值，调整窗口时居中并重画全屏遮罩', () => {
+    const { panel, scene } = makePanel();
+    panel.show();
+    expect(settingsStore.getAudioSettings).toHaveBeenCalledTimes(1);
+    expect(panel['bgmValue'].setText).toHaveBeenCalledWith('60%');
+    expect(panel['sfxValue'].setText).toHaveBeenCalledWith('80%');
+    scene.scale.width = 1920;
+    scene.scale.height = 1080;
+    panel.layout();
+    expect(panel['container'].setPosition).toHaveBeenLastCalledWith(796, 440);
+    expect(panel['backdrop'].setPosition).toHaveBeenLastCalledWith(-796, -440);
+    expect(panel['backdrop'].fillRect).toHaveBeenLastCalledWith(0, 0, 1920, 1080);
   });
 
-  it('音量 setter 接 settingsStore：setBgmVolume/setSfxVolume 值域 0-100', () => {
-    const { settingsStore: ss } = makePanel();
-    ss.setBgmVolume(50);
-    ss.setSfxVolume(75);
-    expect(ss.setBgmVolume).toHaveBeenCalledWith(50);
-    expect(ss.setSfxVolume).toHaveBeenCalledWith(75);
+  it('点击与拖动按局部坐标换算，停止拖动后移动不再改变音量', () => {
+    const { panel } = makePanel();
+    panel.show();
+    const bgm = (panel['bgmZone'] as AnyRec).handlers;
+    const sfx = (panel['sfxZone'] as AnyRec).handlers;
+    const pointer = { id: 7, isDown: true };
+    bgm.pointerdown(pointer, 90);
+    panel.layout(); // UIScene 对相同窗口的延后排版不应打断音量拖动。
+    bgm.pointermove(pointer, 179);
+    bgm.pointerup();
+    bgm.pointermove(pointer, 12);
+    sfx.pointerdown(pointer, 134);
+    sfx.pointermove(pointer, 0);
+    sfx.pointerout();
+    sfx.pointermove(pointer, 90);
+    expect(vi.mocked(settingsStore.setBgmVolume).mock.calls).toEqual([[50], [100]]);
+    expect(vi.mocked(settingsStore.setSfxVolume).mock.calls).toEqual([[75], [0]]);
   });
 
-  it('toggleMuted 接 settingsStore', () => {
-    const { settingsStore: ss } = makePanel();
-    ss.toggleMuted();
-    expect(ss.toggleMuted).toHaveBeenCalledTimes(1);
+  it('静音键与遮罩分别触发静音和关闭', () => {
+    const { panel } = makePanel();
+    panel.show();
+    (panel['muteBtn'] as AnyRec).handlers.pointerdown();
+    expect(settingsStore.toggleMuted).toHaveBeenCalledOnce();
+    (panel['backdrop'] as AnyRec).handlers.pointerdown();
+    expect(panel.isVisible()).toBe(false);
   });
 });

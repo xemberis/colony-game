@@ -2,6 +2,7 @@
 // 递归 Proxy stub + spy store，零生产码改动。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { InfluencePanel } from '../InfluencePanel';
+import { STATE_EVENTS } from '../../state/gameStore';
 
 type AnyRec = Record<string, any>;
 
@@ -26,6 +27,10 @@ function makePanel() {
     getInfluence: vi.fn(() => 30),
     getInfluenceCap: vi.fn(() => 100),
     getState: vi.fn(() => ({ grade: 2 })),
+    getGrade: vi.fn(() => 2),
+    getBaseInfluenceGain: vi.fn(() => 3),
+    isAtCalendarLimit: vi.fn(() => false),
+    on: vi.fn(), off: vi.fn(),
     spendPropaganda: vi.fn(() => ({ ok: true })),
     spendDiplomacyInfluence: vi.fn(() => ({ ok: true })),
     spendChronicle: vi.fn(() => ({ ok: true })),
@@ -35,7 +40,7 @@ function makePanel() {
   scene.add = new Proxy({}, {
     get: (_t, p) => (..._a: unknown[]) => {
       const el: AnyRec = {
-        add: vi.fn(), clear: vi.fn(), fillStyle: vi.fn(), fillRect: vi.fn(),
+        add: vi.fn(), clear: vi.fn(), fillStyle: vi.fn(), fillRect: vi.fn(), destroy: vi.fn(),
         lineStyle: vi.fn(), strokeRect: vi.fn(), setPosition: vi.fn(),
         setInteractive: () => el, on: vi.fn(), setText: vi.fn(), setVisible: (v: boolean) => el,
         setDepth: () => el, setOrigin: () => el, setScrollFactor: () => el,
@@ -68,11 +73,44 @@ describe('InfluencePanel characterization（c920-07）', () => {
     expect(panel.isVisible()).toBe(false);
   });
 
-  it('show 触发 refresh：getInfluence/getInfluenceCap/getState 全部被消费', () => {
+  it('按当前国格与次日实际名望规则预告，不复制地图和城邑', () => {
     panel.show();
     expect(store.getInfluence).toHaveBeenCalled();
     expect(store.getInfluenceCap).toHaveBeenCalled();
-    expect(store.getState).toHaveBeenCalled();
+    expect(store.getGrade).toHaveBeenCalled();
+    expect(store.getBaseInfluenceGain).toHaveBeenCalledWith(11);
+    expect(store.getState).not.toHaveBeenCalled();
+    expect((panel as AnyRec).infoText.setText).toHaveBeenCalledWith('名望：30 / 100　明日预计 +3\n国格 +3');
+  });
+
+  it('日结刷新合并，显示旬末清雅、实际可收与上限，隐藏和销毁后停止', async () => {
+    const notify = (key: string) => store.on.mock.calls.find(([event]: [string]) => event === key)[1]();
+    const label = (panel as AnyRec).infoText.setText;
+    panel.show();
+    store.getCurrentDay.mockReturnValue(19);
+    store.getInfluence.mockReturnValue(99);
+    store.getBaseInfluenceGain.mockReturnValue(5);
+    for (let i = 0; i < 6; i++) notify(STATE_EVENTS.RESOURCES_CHANGED);
+    notify(STATE_EVENTS.DAY_TICK);
+    await Promise.resolve();
+    expect(label).toHaveBeenCalledTimes(2);
+    expect(label).toHaveBeenLastCalledWith('名望：99 / 100　明日预计 +1\n国格 +3　旬末清雅 +2　上限少收 4');
+    expect(store.getBaseInfluenceGain).toHaveBeenLastCalledWith(20);
+    store.isAtCalendarLimit.mockReturnValue(true);
+    notify(STATE_EVENTS.STATE_REPLACED);
+    await Promise.resolve();
+    expect(label).toHaveBeenLastCalledWith('名望：99 / 100　纪年已满，停止日结');
+    notify(STATE_EVENTS.DAY_TICK);
+    panel.hide();
+    await Promise.resolve();
+    expect(label).toHaveBeenCalledTimes(3);
+    panel.show();
+    notify(STATE_EVENTS.RESOURCES_CHANGED);
+    panel.destroy();
+    await Promise.resolve();
+    expect(label).toHaveBeenCalledTimes(4);
+    expect(store.off.mock.calls).toEqual(store.on.mock.calls);
+    expect(store.getState).not.toHaveBeenCalled();
   });
 
   it('三按钮 action 接 store：spend 三函数可调用（面板行动作源）', () => {

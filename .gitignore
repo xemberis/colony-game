@@ -27,3 +27,6 @@ _archive/
 
 # c921-05 B-151 对账证据留档（本机物证，不入库；四件 sha256 与三案对照见 docs/insights/colony-auditb151-tmp-20260922.md）
 .audit-b151-tmp/
+
+# 2026-12-26 本地宣传片与渲染证据大包（不入 Git）
+artifacts/copper-v1/

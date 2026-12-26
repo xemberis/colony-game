@@ -46,6 +46,29 @@ export function worldRectForMask(
   return { x: vp.x / z + sx, y: vp.y / z + sy, w: vp.w / z, h: vp.h / z };
 }
 
+/** A map caption uses a bottom-center anchor; keep the complete box inside the mask. */
+export function fitMapCaption(
+  anchor: { x: number; y: number },
+  size: { width: number; height: number },
+  viewport: Rect,
+  footprintBottom?: number,
+): { x: number; y: number } | null {
+  const edge = 6;
+  const { width, height } = size;
+  const left = viewport.x + edge + width / 2;
+  const right = viewport.x + viewport.w - edge - width / 2;
+  const top = viewport.y + edge + height;
+  const bottom = viewport.y + viewport.h - edge;
+  if (left > right || top > bottom) return null;
+  const preferredBottom = anchor.y + 22;
+  // Placement captions already have a preferred position above the plot.
+  // Only flip under the plot if the text would run into the top border.
+  const preferred = footprintBottom !== undefined
+    ? anchor.y >= top ? anchor.y : footprintBottom + edge + height
+    : preferredBottom <= bottom ? preferredBottom : anchor.y - 6;
+  return { x: Math.max(left, Math.min(right, anchor.x)), y: Math.max(top, Math.min(bottom, preferred)) };
+}
+
 /**
  * E：世界点 → 整数格子（floor 取整）。世界点先减去地图 origin 与 isoOffsetX 平移成图层局部坐标，
  * 再走 iso.ts 的权威逆投影 isoToGridF（本仓第三份逆投影抄本由此并成一份，材料档第四节缺陷 1）。

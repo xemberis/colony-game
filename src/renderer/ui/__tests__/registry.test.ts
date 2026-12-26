@@ -41,8 +41,8 @@ describe('P1-2 类型化 registry', () => {
     expect(registryGet(dm, REGISTRY_KEYS.introDone)).toBeUndefined();
   });
 
-  it('key 清单稳定（22 个；新增/更名必须先改中央表）', () => {
-    expect(REGISTRY_KEY_COUNT).toBe(22);
+  it('key 清单稳定（26 个；新增/更名必须先改中央表）', () => {
+    expect(REGISTRY_KEY_COUNT).toBe(26);
   });
 
   it('守护：源码中不再有散落的 registry.get/set 字符串调用', () => {

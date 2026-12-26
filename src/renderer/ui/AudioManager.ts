@@ -3,7 +3,9 @@ import type { GameStore } from '../state/gameStore';
 import { STATE_EVENTS } from '../state/gameStore';
 import type { GameStateEventMap } from '../state/stateEvents';
 import { selectBgmKey } from '../state/audioDirector';
-import { getAudioSettings, onSettingsChange, type AudioSettings } from './settingsStore';
+import { getAudioSettings, onSettingsChange } from './settingsStore';
+import { AmbientAudio } from './AmbientAudio';
+import { SILENT_AMBIENT_MIX, type AmbientMix } from '../state/ambientMix';
 
 /**
  * AudioManager（Phaser 层）——解决"全程静音"（§11.A 头号短板）。
@@ -25,6 +27,20 @@ export class AudioManager {
   private fadeTweens: Phaser.Tweens.Tween[] = [];
   private static readonly FADE_MS = 900;
   private offSettings: (() => void) | null = null;
+  private ambient: AmbientAudio | null = null;
+  private ambientMix: AmbientMix = { ...SILENT_AMBIENT_MIX };
+
+  setAmbientMix(mix: AmbientMix): void {
+    if (this.destroyed) return;
+    this.ambientMix = { ...mix };
+    try {
+      const sound = this.scene.sound as Phaser.Sound.WebAudioSoundManager;
+      if (!this.ambient && sound.context?.state === 'running' && sound.destination) {
+        this.ambient = new AmbientAudio(sound.context, sound.destination);
+      }
+      this.ambient?.update(this.ambientMix, this.getSfxScale());
+    } catch { /* No WebAudio (or locked context): silent fallback. */ }
+  }
 
   private onBgmRefresh = (): void => this.refreshBgm();
   private onBuildingDone = (): void => this.playSfx('sfx_chime', 0.4);
@@ -78,6 +94,7 @@ export class AudioManager {
   }
 
   private applyVolumeSettings(): void {
+    this.setAmbientMix(this.ambientMix);
     if (this.destroyed || !this.currentBgm) return;
     const target = this.getBgmTarget();
     this.fadeTween(this.currentBgm, target);
@@ -163,6 +180,8 @@ export class AudioManager {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.ambient?.destroy();
+    this.ambient = null;
     this.lastSfxAt.clear();
     this.offSettings?.();
     this.store.off(STATE_EVENTS.GRADE_CHANGED, this.onBgmRefresh);

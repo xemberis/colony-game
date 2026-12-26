@@ -7,7 +7,7 @@
  */
 import { describe, it, expect, vi } from 'vitest';
 import { clampScrollFor } from '../cameraMath';
-import { readScroll, readZoom, worldRectForMask, worldToGridCell } from '../viewportMath';
+import { fitMapCaption, readScroll, readZoom, worldRectForMask, worldToGridCell } from '../viewportMath';
 import { gridToIso, gridCenterToIso, isoToGrid, ISO_TILE_W, ISO_TILE_H } from '../iso';
 import { MapRenderer } from '../MapRenderer';
 import { WorldMapAccessor } from '../../state/worldMap';
@@ -249,7 +249,7 @@ describe('viewportMath — MapRenderer.refreshViewportMask 调用点接线', () 
   function expectedVp(camW: number, camH: number) {
     const leftInset = 8 + UI.buildPanelWidth + 8;
     const rightInset = UI.rightPanelWidth + 8 + 8;
-    const topInset = UI.topbarHeight + UI.toolbarHeight + 8;
+    const topInset = UI.topbarHeight + UI.toolbarHeight + UI.settlementbarHeight + 8;
     return {
       x: leftInset, y: topInset,
       w: Math.max(0, camW - leftInset - rightInset),
@@ -347,5 +347,27 @@ describe('viewportMath — H 段 readZoom/readScroll（c1007-03 提纯；契约 
     const legacyY = (cam.scrollY as number | undefined) || 0;
     expect(readZoom(cam)).toBe(legacyZ);
     expect(readScroll(cam)).toEqual({ x: legacyX, y: legacyY });
+  });
+});
+
+describe('fitMapCaption', () => {
+  const viewport = { x: 270, y: 132, w: 966, h: 580 };
+  const size = { width: 112, height: 16 };
+  it('retains the near-footprint position away from the edges', () => {
+    expect(fitMapCaption({ x: 720, y: 400 }, size, viewport)).toEqual({ x: 720, y: 422 });
+  });
+  it('fits both side edges and flips above near the bottom', () => {
+    expect(fitMapCaption({ x: 274, y: 704 }, size, viewport)).toEqual({ x: 332, y: 698 });
+    expect(fitMapCaption({ x: 1230, y: 748 }, size, viewport)).toEqual({ x: 1174, y: 706 });
+    expect(fitMapCaption({ x: 700, y: 100 }, size, viewport)).toEqual({ x: 700, y: 154 });
+  });
+  it('keeps the placement caption above the plot, or flips it below near the top', () => {
+    const twoLines = { width: 161, height: 28 };
+    expect(fitMapCaption({ x: 720, y: 400 }, twoLines, viewport, 500)).toEqual({ x: 720, y: 400 });
+    expect(fitMapCaption({ x: 274, y: 150 }, twoLines, viewport, 212)).toEqual({ x: 356.5, y: 246 });
+    expect(fitMapCaption({ x: 1230, y: 400 }, twoLines, viewport, 500)).toEqual({ x: 1149.5, y: 400 });
+  });
+  it('omits a label that cannot fit rather than cropping it', () => {
+    expect(fitMapCaption({ x: 720, y: 400 }, size, { ...viewport, w: 100 })).toBeNull();
   });
 });

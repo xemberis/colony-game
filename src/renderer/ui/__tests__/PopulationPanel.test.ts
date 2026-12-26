@@ -39,6 +39,7 @@ function makeStore(): GameStore {
 }
 
 import { PopulationPanel } from '../PopulationPanel';
+import { COLORS_HEX } from '../palette';
 import { makeFakeGraphics, makeFakeText, makeFakeZone } from './fakeScene';
 
 describe('PopulationPanel', () => {
@@ -58,6 +59,19 @@ describe('PopulationPanel', () => {
       .map(r => r.value?.text ?? '');
     const all = texts.join('\n');
     expect(all).not.toMatch(/undefined|NaN/);
+  });
+
+  it('居民少于岗位时，区分总口、岗位需求与实际缺工', () => {
+    const status = store.getPopulationStatus();
+    vi.spyOn(store, 'getPopulationStatus').mockReturnValue({
+      ...status, total: 5, idle: 0, laborGap: 3, classes: { ...status.classes, farmer: 5 },
+      occupation: { ...status.occupation, farmer: 8 },
+    });
+    panel.open();
+    const texts = (scene.add.text as ReturnType<typeof vi.fn>).mock.results.map(r => r.value.text).join('\n');
+    expect(texts).toContain('全国总口 5 人　用工缺 3 人');
+    expect(texts).toContain('岗位 8 · 缺工 3');
+    expect(texts).not.toContain('耕作 8');
   });
 
   it('getClassNeedsGaps 缺口文案进阶层行（缺：安居·市集）', () => {
@@ -94,5 +108,122 @@ describe('PopulationPanel', () => {
     expect(events).toContain(STATE_EVENTS.RESOURCES_CHANGED);
     expect(events).toContain(STATE_EVENTS.DAY_TICK);
     expect(events).toContain(STATE_EVENTS.STATE_REPLACED);
+  });
+
+  it('超出居所容量时展示回落与缺口，日内连发的事件只重算一次', async () => {
+    const status = store.getPopulationStatus();
+    vi.spyOn(store, 'getPopulationStatus').mockReturnValue({
+      ...status, total: 50, idle: 8, cap: 40, reason: 'overflow', dailyRaw: -2, grainDays: 0.6,
+    });
+    const gaps = vi.spyOn(store, 'getClassNeedsGaps');
+    panel.open();
+    const text = scene.add.text.mock.results.map(r => r.value.text).join('\n');
+    expect(text).toContain('闲置 8 人');
+    expect(text).toContain('约 -2 口');
+    expect(text).toContain('尚缺 10 人居室');
+    expect(text).toContain('王都粮储不足一日');
+    expect(gaps).toHaveBeenCalledOnce();
+    store.emit(STATE_EVENTS.DAY_TICK, 1);
+    store.addResource('grain', 5);
+    store.emit(STATE_EVENTS.DAY_TICK, 2);
+    await Promise.resolve();
+    expect(gaps).toHaveBeenCalledTimes(2);
+    store.emit(STATE_EVENTS.DAY_TICK, 3);
+    panel.destroy();
+    await Promise.resolve();
+    expect(gaps).toHaveBeenCalledTimes(2);
+  });
+
+  it('一键晋升只在有达标住宅时执行，完成后刷新数量和颜色', async () => {
+    const eligibility = vi.spyOn(store, 'getHousingUpgradeSummary').mockReturnValue({
+      eligible: 0, candidates: 1, missing: [{ reason: 'market', count: 1 }],
+    });
+    const upgrade = vi.spyOn(store, 'upgradeAllEligibleHousing').mockImplementation(() => {
+      eligibility.mockReturnValue({ eligible: 0, candidates: 0, missing: [] });
+      return { upgraded: 1, skipped: 0 };
+    });
+    panel.open();
+    const label = scene.add.text.mock.results.map(r => r.value).find(t => t.text === '× 暂不可晋升')!;
+    expect(scene.add.text.mock.results.some(r => r.value.text.includes('市集未及 1 栋'))).toBe(true);
+    const button = scene.add.zone.mock.results[1]!.value;
+    expect(label.color).toBe(COLORS_HEX.PAPER_DIM);
+    button.handlers.pointerdown();
+    expect(upgrade).not.toHaveBeenCalled();
+    eligibility.mockReturnValue({ eligible: 1, candidates: 1, missing: [] });
+    store.emit(STATE_EVENTS.ROAD_CHANGED, { changed: 1, stoneCost: 0 });
+    await Promise.resolve();
+    expect(label.text).toContain('（1）');
+    expect(label.color).toBe(COLORS_HEX.GOLD);
+    button.handlers.pointerdown();
+    expect(upgrade).toHaveBeenCalledOnce();
+    expect(label.text).toBe('× 暂不可晋升');
+    expect(label.color).toBe(COLORS_HEX.PAPER_DIM);
+  });
+
+  it('缺粮宽限、即将减员、加重和恢复均有独立提示，人口下限只提示民心', () => {
+    const status = store.getPopulationStatus();
+    const current = vi.spyOn(store, 'getPopulationStatus');
+    const warning = (days: number, total = 24) => {
+      current.mockReturnValue({ ...status, reason: 'starve', total, grainDays: 0, grainCharge: 20,
+        shortageDays: days, classes: { ...status.classes, farmer: total } });
+      if (panel.isVisible()) store.emit(STATE_EVENTS.STATE_REPLACED, undefined);
+      else panel.open();
+      return scene.add.text.mock.results.map(r => r.value.text).join('\n');
+    };
+    expect(warning(0)).toContain('王都空仓');
+    expect(warning(1)).toContain('再缺 4 日');
+    expect(warning(4)).toContain('约流散 1 人');
+    expect(warning(14, 80)).toContain('约流散 4 人、民心 -3');
+    expect(warning(15, 5)).toContain('明日若仍缺粮，民心 -3');
+    current.mockReturnValue({ ...status, reason: 'idle', shortageDays: 0 });
+    store.emit(STATE_EVENTS.STATE_REPLACED, undefined);
+    expect(scene.add.text.mock.results.map(r => r.value.text).join('')).not.toContain('连续缺粮');
+  });
+
+  it('分邑存粮可预览调粮，库存变化和重复点击不会误开', async () => {
+    panel.destroy();
+    const open = vi.fn();
+    const source = vi.spyOn(store, 'getCapitalGrainSupply');
+    panel = new PopulationPanel(scene as never, store, undefined, open);
+    panel.open();
+    const button = scene.add.text.mock.results.at(-1)!.value;
+    expect(button.setVisible).toHaveBeenLastCalledWith(false);
+    source.mockReturnValue({ id: 'mining_town', name: '山野矿邑', available: 93, amount: 40, existing: 0, paused: 0, incoming: 0, ration: 12 });
+    store.emit(STATE_EVENTS.TRADE_ROUTE_CHANGED, { id: 'route-1', name: '运粮' });
+    await Promise.resolve();
+    expect(button.text).toContain('山野矿邑粮 93');
+    source.mockReturnValueOnce(null);
+    button.handlers.pointerdown();
+    button.handlers.pointerup();
+    button.handlers.pointerdown();
+    button.handlers.pointerout();
+    button.handlers.pointerup();
+    expect(open).not.toHaveBeenCalled();
+    button.handlers.pointerdown();
+    expect(open).not.toHaveBeenCalled();
+    button.handlers.pointerup();
+    button.handlers.pointerdown();
+    button.handlers.pointerup();
+    expect(open).toHaveBeenCalledOnce();
+    expect(panel.isVisible()).toBe(false);
+  });
+
+  it('王都可从人口页直达试算，分邑与已关闭面板不触发', () => {
+    const openPlan = vi.fn();
+    panel.destroy();
+    panel = new PopulationPanel(scene as never, store, openPlan);
+    const zone = scene.add.zone.mock.results.at(-1)!.value;
+    const place = vi.spyOn(store, 'getActiveSettlementId').mockReturnValue('mining_town');
+    panel.open();
+    zone.handlers.pointerdown();
+    expect(openPlan).not.toHaveBeenCalled();
+    expect(zone.setVisible).toHaveBeenLastCalledWith(false);
+    place.mockReturnValue('capital');
+    store.emit(STATE_EVENTS.STATE_REPLACED, undefined);
+    expect(zone.setVisible).toHaveBeenLastCalledWith(true);
+    zone.handlers.pointerdown();
+    zone.handlers.pointerdown();
+    expect(openPlan).toHaveBeenCalledOnce();
+    expect(panel.isVisible()).toBe(false);
   });
 });

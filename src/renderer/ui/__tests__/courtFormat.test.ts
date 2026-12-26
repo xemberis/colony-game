@@ -11,15 +11,15 @@ import { RESOURCE_IDS } from '../../data/resourceRegistry';
 describe('c922-129 courtFormat 钉子一：RESOURCE_LABEL 与资源事实源对齐', () => {
   it('标签表的键集与 RESOURCE_IDS 逐一相同（新增资源漏登记标签即红）', () => {
     expect([...Object.keys(RESOURCE_LABEL)].sort()).toEqual([...RESOURCE_IDS].sort());
-    expect(RESOURCE_IDS.length).toBe(11);
+    expect(RESOURCE_IDS.length).toBe(13);
   });
-  it('11 个标签字面钉桩（改文案是产品决定，必须显式改这里）', () => {
+  it('13 个标签字面钉桩（改文案是产品决定，必须显式改这里）', () => {
     expect(RESOURCE_LABEL).toEqual({
       grain: '粮', wood: '木', stone: '石', gold: '钱', people: '民',
-      cloth: '布', bronze: '铜', rite: '礼', hemp: '麻', tin: '锡', influence: '名望',
+      cloth: '布', bronze: '铜', rite: '礼', hemp: '麻', tin: '锡', charcoal: '木炭', wine: '醪', influence: '名望',
     });
   });
-  it('无空标签、无重复标签（两两不同的 11 个显示名）', () => {
+  it('无空标签、无重复标签（两两不同的 13 个显示名）', () => {
     const vals = Object.values(RESOURCE_LABEL);
     for (const v of vals) expect(v.trim().length).toBeGreaterThan(0);
     expect(new Set(vals).size).toBe(vals.length);
@@ -30,11 +30,11 @@ describe('c922-129 courtFormat 钉子二：formatCost 正常值', () => {
   it('两项成本按插入序拼成「粮20 · 木15」', () => {
     expect(formatCost({ grain: 20, wood: 15 })).toBe('粮20 · 木15');
   });
-  it('分隔符恰为「 · 」，11 资源同现时切出 11 段', () => {
+  it('分隔符恰为「 · 」，13 资源同现时切出 13 段', () => {
     const all: ResourceCost = {
-      grain: 1, wood: 1, stone: 1, gold: 1, people: 1, cloth: 1, bronze: 1, rite: 1, hemp: 1, tin: 1, influence: 1,
+      grain: 1, wood: 1, stone: 1, gold: 1, people: 1, cloth: 1, bronze: 1, rite: 1, hemp: 1, tin: 1, charcoal: 1, wine: 1, influence: 1,
     };
-    expect(formatCost(all).split(' · ')).toHaveLength(11);
+    expect(formatCost(all).split(' · ')).toHaveLength(13);
   });
   it('单键无分隔符，且用的是标签不是键名', () => {
     expect(formatCost({ influence: 3 })).toBe('名望3');

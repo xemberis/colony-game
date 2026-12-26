@@ -5,8 +5,9 @@ import type { GameStore } from '../state/gameStore';
 import { STATE_EVENTS } from '../state/gameStore';
 import { getNpcDef } from '../data/npcCountries';
 import type { NpcCountryDef, NpcCountryState } from '../data/schema';
-import { stanceLabel } from '../state/diplomacySystem';
+import { getEnvoyCooldownDays, stanceLabel } from '../state/diplomacySystem';
 import { drawDecorativePanelFrame } from './panelDecoration';
+import { panelRefresh } from './panelRefresh';
 
 /**
  * v1.0 #6：邦交面板（中央模态）。
@@ -25,8 +26,8 @@ const PANEL_WIDTH = 720;
 const PANEL_HEIGHT = 660; // Phase1：容下每局 4 张 NPC 卡
 const CARD_HEIGHT = 130;
 const CARD_GAP = 12;
-/** 邦交按钮宽度（READ-01：80px 容不下"通商(金50布2)"14px 文字，加宽到 120）。 */
-const BTN_W = 120;
+/** Leave room for the unavailable marker plus the full action cost. */
+const BTN_W = 144;
 
 interface NpcCard {
   def: NpcCountryDef;
@@ -68,10 +69,20 @@ export class DiplomacyPanel {
   private readonly cards = new Map<string, NpcCard>();
   private isOpen = false;
   private destroyed = false;
-
-  private onResources = (): void => { if (this.isOpen) this.refresh(); };
+  private readonly schedule = panelRefresh(() => this.isOpen && !this.destroyed, () => this.refresh());
+  private readonly requestRefresh = this.schedule.afterSettlement;
+  // The visible cooldown belongs to the current simulation day, including
+  // calls from a button that are followed immediately by another action.
+  private flushRefresh = (): void => {
+    if (this.isOpen && !this.destroyed) this.refresh();
+  };
+  private onStateReplaced = (): void => {
+    if (!this.isOpen || this.destroyed) return;
+    this.syncCards();
+    this.layout();
+  };
   private onDiplomacy = (...args: unknown[]): void => {
-    if (this.isOpen) this.refresh();
+    this.flushRefresh();
     const payload = args[0] as { npcId?: string; kind?: string; result?: { ok: boolean; message?: string; reason?: string; details?: string } } | undefined;
     if (payload?.result) {
       if (payload.result.ok) {
@@ -82,7 +93,7 @@ export class DiplomacyPanel {
     }
   };
   private onTradeTick = (...args: unknown[]): void => {
-    if (this.isOpen) this.refresh();
+    this.requestRefresh();
     const payload = args[0] as { deltas?: Record<string, number> } | undefined;
     if (payload?.deltas) {
       const parts: string[] = [];
@@ -95,8 +106,6 @@ export class DiplomacyPanel {
       if (parts.length > 0) this.toast(`邦交通商入账：${parts.join('、')}`, 'success');
     }
   };
-  private onDayTick = (): void => { if (this.isOpen) this.refresh(); };
-  private onNpcDynamics = (): void => { if (this.isOpen) this.refresh(); };
 
   constructor(scene: Phaser.Scene, store: GameStore) {
     this.scene = scene;
@@ -135,11 +144,12 @@ export class DiplomacyPanel {
     // 卡片在 open() 时按当前选中的 NPC 阵容懒建（不再固定 3 张）
     this.layout();
 
-    store.on(STATE_EVENTS.RESOURCES_CHANGED, this.onResources);
+    store.on(STATE_EVENTS.RESOURCES_CHANGED, this.requestRefresh);
     store.on(STATE_EVENTS.DIPLOMACY_ACTION, this.onDiplomacy);
     store.on(STATE_EVENTS.TRADE_TICK, this.onTradeTick);
-    store.on(STATE_EVENTS.DAY_TICK, this.onDayTick);
-    store.on(STATE_EVENTS.NPC_DYNAMICS_TICK, this.onNpcDynamics);
+    store.on(STATE_EVENTS.DAY_TICK, this.flushRefresh);
+    store.on(STATE_EVENTS.NPC_DYNAMICS_TICK, this.requestRefresh);
+    store.on(STATE_EVENTS.STATE_REPLACED, this.onStateReplaced);
   }
 
   /** 按当前选中的 NPC 阵容同步卡片集合（缺则建、多余则销毁）。 */
@@ -227,12 +237,12 @@ export class DiplomacyPanel {
     this.syncCards(); // 按当前阵容建卡
     this.container.setVisible(true);
     this.layout();
-    this.refresh();
   }
 
   close(): void {
     if (!this.isOpen) return;
     this.isOpen = false;
+    this.schedule.cancel();
     this.container.setVisible(false);
   }
 
@@ -286,6 +296,8 @@ export class DiplomacyPanel {
       this.layoutCard(card, cardX, cardY, cardW);
       cardY += CARD_HEIGHT + CARD_GAP;
     }
+    // Card and button graphics use absolute coordinates, just like their zones.
+    if (this.isOpen) this.refresh();
   }
 
   private layoutCard(card: NpcCard, x: number, y: number, w: number): void {
@@ -312,14 +324,18 @@ export class DiplomacyPanel {
   }
 
   private refresh(): void {
+    this.schedule.cancel();
     if (this.destroyed) return;
     const states = this.store.getNpcCountries();
+    // Every card quotes the same national treasury, independent of the town
+    // selected on the map. Never clone the whole world for these two values.
+    const treasury = this.store.getTreasuryResources();
     const playerMP = this.store.getPlayerMilitaryPower();
     const playerRenown = this.store.getPlayerRenown();
     for (const state of states) {
       const card = this.cards.get(state.id);
       if (!card) continue;
-      this.refreshCard(card, state, playerMP, playerRenown);
+      this.refreshCard(card, state, playerMP, treasury);
     }
     // subtitle：玩家自身 metric
     const w = this.store.getWarinessInfo();
@@ -329,7 +345,7 @@ export class DiplomacyPanel {
     );
   }
 
-  private refreshCard(card: NpcCard, state: NpcCountryState, playerMP: number, _playerRenown: number): void {
+  private refreshCard(card: NpcCard, state: NpcCountryState, playerMP: number, res: ReturnType<GameStore['getTreasuryResources']>): void {
     const tag = ARCHETYPE_TAG[card.def.archetype] ?? '';
     const stance = stanceLabel(state.stance);
     const warTag = state.warStatus === 'war' ? ' · ⚔️ 交战' : state.warStatus === 'tension' ? ' · 紧张' : '';
@@ -357,18 +373,22 @@ export class DiplomacyPanel {
     card.bg.strokeRect(card.nameLabel.x - 8, card.nameLabel.y - 8, card.tradeZone.x - card.nameLabel.x + BTN_W + 8, CARD_HEIGHT - 8);
 
     // 三按钮 affordance（含资源检查 + 费用提示）
-    const res = this.store.getState().resources;
     const goldHave = res.gold ?? 0;
     const clothHave = res.cloth ?? 0;
     const tradeAfford = goldHave >= 50 && clothHave >= 2;
     const envoyAfford = goldHave >= 30 && clothHave >= 5;
     const tradeEnabled = !state.tradeRoute && state.warStatus !== 'war' && tradeAfford;
-    const envoyEnabled = state.warStatus !== 'war' && envoyAfford;
+    const envoyCooldown = getEnvoyCooldownDays(state.lastEnvoyDay, this.store.getCurrentDay());
+    const envoyEnabled = state.warStatus !== 'war' && envoyCooldown === 0 && envoyAfford;
     const warEnabled = state.warStatus !== 'war' && playerMP >= state.militaryPower * 0.5;
 
-    // READ-01：去掉会溢出的" 不足"后缀——按钮置灰(ASH)本身即表示不可用，成本仍在标签内。
-    card.tradeLabel.setText(state.tradeRoute ? '已通商' : '通商(金50布2)');
-    card.envoyLabel.setText('出使(金30布5)');
+    // Keep unavailable actions distinguishable even without their gray fill.
+    const mark = (enabled: boolean, label: string): string => enabled ? label : `× ${label}`;
+    card.tradeLabel.setText(mark(tradeEnabled, state.tradeRoute ? '已通商' : '通商(金50布2)'));
+    card.envoyLabel.setText(mark(envoyEnabled, state.warStatus === 'war'
+      ? '出使 · 交战中'
+      : envoyCooldown > 0 ? `出使 · 等${envoyCooldown}日` : '出使(金30布5)'));
+    card.warLabel.setText(mark(warEnabled, '兴师'));
 
     this.paintButton(card.tradeBg, card.tradeZone, card.tradeLabel, tradeEnabled ? COLORS.GOLD : COLORS.ASH, tradeEnabled ? '#1A1410' : '#E6DCC3');
     this.paintButton(card.envoyBg, card.envoyZone, card.envoyLabel, envoyEnabled ? COLORS.GOLD : COLORS.ASH, envoyEnabled ? '#1A1410' : '#E6DCC3');
@@ -381,7 +401,7 @@ export class DiplomacyPanel {
     bg.fillRect(zone.x, zone.y, zone.width, zone.height);
     bg.lineStyle(1, COLORS.GOLD, 1);
     bg.strokeRect(zone.x, zone.y, zone.width, zone.height);
-    label.setColor(textColor);
+    if (label.style?.color !== textColor) label.setColor(textColor);
   }
 
   private toast(msg: string, kind: 'success' | 'error' = 'success'): void {
@@ -393,11 +413,14 @@ export class DiplomacyPanel {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    this.store.off(STATE_EVENTS.RESOURCES_CHANGED, this.onResources);
+    this.isOpen = false;
+    this.schedule.cancel();
+    this.store.off(STATE_EVENTS.RESOURCES_CHANGED, this.requestRefresh);
     this.store.off(STATE_EVENTS.DIPLOMACY_ACTION, this.onDiplomacy);
     this.store.off(STATE_EVENTS.TRADE_TICK, this.onTradeTick);
-    this.store.off(STATE_EVENTS.DAY_TICK, this.onDayTick);
-    this.store.off(STATE_EVENTS.NPC_DYNAMICS_TICK, this.onNpcDynamics);
+    this.store.off(STATE_EVENTS.DAY_TICK, this.flushRefresh);
+    this.store.off(STATE_EVENTS.NPC_DYNAMICS_TICK, this.requestRefresh);
+    this.store.off(STATE_EVENTS.STATE_REPLACED, this.onStateReplaced);
     this.container.destroy(true); // 连带销毁所有子对象（卡片/按钮）
   }
 }

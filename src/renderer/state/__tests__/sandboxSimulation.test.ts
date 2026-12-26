@@ -26,11 +26,10 @@ import type { ResourceId } from '../../data/resourceRegistry';
 import { RESOURCE_IDS } from '../../data/resourceRegistry';
 import { COUNTRY_GRADES } from '../../data/countryGrades';
 import { getBuildingDef } from '../../data/buildingRegistry';
+import { computeTerrainOutputMul, meetsTerrainPlacement } from '../terrainOutput';
+import { computeRoadNetwork, getSettlementAnchor } from '../roadNetwork';
 
 const HORIZON_DAYS = 720;
-const MAP_W = 80;
-const MAP_H = 80;
-const TILE_COUNT = MAP_W * MAP_H;
 
 function makeStore(): GameStore {
   const ee = new EventEmitter() as unknown as IEventEmitter;
@@ -66,14 +65,28 @@ interface SimStats {
   hostileNpcActions: number;
   gradeMilestones: { day: number; grade: number }[];
   finalResources: Partial<Record<ResourceId, number>>;
+  peakWood: number;
+  charcoalKilns: number;
   minResource: number;
   maxResource: number;
   badResource: string[];
   saturatedResources: string[];
+  roadCells: number;
+  roadStoneSpent: number;
+  connectedProducers: number;
+  totalProducers: number;
+  meanLogisticsFactor: number;
 }
 
-export function runSimulation(days: number, opts: { diversify?: boolean } = {}): { store: GameStore; stats: SimStats } {
+export function runSimulation(days: number, opts: { diversify?: boolean; roads?: boolean } = {}): { store: GameStore; stats: SimStats } {
   const store = makeStore();
+  const world = store.getWorldMap();
+  const bounds = world.getDimensions();
+  const tileCount = bounds.width * bounds.height;
+  let peakWood = store.getResources().wood ?? 0;
+  store.on(STATE_EVENTS.RESOURCES_CHANGED, () => {
+    peakWood = Math.max(peakWood, store.getResources().wood ?? 0);
+  });
   let hostileNpcActions = 0;
   const gradeMilestones: { day: number; grade: number }[] = [];
   store.on(STATE_EVENTS.NPC_ACTION, (p: unknown) => {
@@ -89,6 +102,7 @@ export function runSimulation(days: number, opts: { diversify?: boolean } = {}):
   const unlockPolicies = new Set(BUILDINGS.flatMap((b) => b.upgradeRequires));
 
   let scanIdx = 0;
+  let roadStoneSpent = 0;
   for (let day = 0; day < days; day++) {
     // 1) 事件 / 诉求：确定性决策（选第一项 / 接受诉求）
     if (store.getPendingEventId() !== null) store.resolveEvent(0);
@@ -97,7 +111,7 @@ export function runSimulation(days: number, opts: { diversify?: boolean } = {}):
     // 2) 国策：每天最多 2 条，先低阶后高阶；攒金冲格——金币支出不得击穿下一国格的金币门槛
     const adopted = store.getAdoptedPolicyIds();
     const res = store.getResources();
-    const grade = store.getState().grade;
+    const grade = store.getGrade();
     const goldTarget = COUNTRY_GRADES[Math.min(grade + 1, COUNTRY_GRADES.length - 1)]!.threshold.gold ?? 0;
     const reserveOk = (cost: Partial<Record<ResourceId, number>>): boolean =>
       ((cost.wood ?? 0) <= 0 || (res.wood ?? 0) - (cost.wood ?? 0) >= 20)
@@ -134,7 +148,7 @@ export function runSimulation(days: number, opts: { diversify?: boolean } = {}):
     for (const b of store.getBuildings()) counts.set(b.defId, (counts.get(b.defId) ?? 0) + 1);
     const shortfallRes = new Set<string>();
     if (opts.diversify) {
-      const nextDef = COUNTRY_GRADES[Math.min(store.getState().grade + 1, COUNTRY_GRADES.length - 1)]!;
+      const nextDef = COUNTRY_GRADES[Math.min(grade + 1, COUNTRY_GRADES.length - 1)]!;
       const resNow = store.getResources();
       // 粮食安全优先：粮储低于警戒线时农田最优先（合理玩家不会让自己饿死）
       if ((resNow.grain ?? 0) < 120) shortfallRes.add('grain');
@@ -153,11 +167,19 @@ export function runSimulation(days: number, opts: { diversify?: boolean } = {}):
     // 贪心基线给 40 栋总预算（合理玩家不会无限盖房；也防无上限狂盖把模拟拖慢）。
     // 均衡策略无总预算，靠栋数上限自然收敛。
     const GREEDY_TOTAL_CAP = 40;
+    // 库中留足营造用木后，若每日结余够养一座炭窑，优先烧炭。
+    const kiln = getBuildingDef('bld_charcoal_kiln')!;
+    const woodRate = store.getDailyRates().wood;
+    const kilnWood = kiln.consumes!.wood!;
+    const useSurplusWood = (res.wood ?? 0) >= 200 && (woodRate?.net ?? 0) >= kilnWood;
+    // 按当前木材净产量为加工预留位置，计入同一份 40 栋预算。
+    const kilnSites = Math.ceil(Math.max(0, woodRate?.net ?? 0) / kilnWood);
     const buildingCandidates = BUILDINGS
       .filter((b) => store.isBuildingUnlocked(b) && affordable(store.getResources(), b.cost))
-      .filter((b) => !opts.diversify || (counts.get(b.id) ?? 0) < capOf(b.id))
-      .filter(() => opts.diversify || store.getBuildings().length < GREEDY_TOTAL_CAP)
+      .filter((b) => b.id !== kiln.id || useSurplusWood)
+      .filter((b) => !opts.diversify || (counts.get(b.id) ?? 0) < capOf(b.id) || (useSurplusWood && b.id === kiln.id))
       .sort((a, b) => {
+        if (useSurplusWood && (a.id === kiln.id || b.id === kiln.id)) return Number(b.id === kiln.id) - Number(a.id === kiln.id);
         const pa = signatureIds.has(a.id) ? 0 : (opts.diversify && a.output.some(o => shortfallRes.has(o.resource)) ? 1 : 2);
         const pb = signatureIds.has(b.id) ? 0 : (opts.diversify && b.output.some(o => shortfallRes.has(o.resource)) ? 1 : 2);
         if (pa !== pb) return pa - pb;
@@ -165,17 +187,25 @@ export function runSimulation(days: number, opts: { diversify?: boolean } = {}):
       });
     let placed = 0;
     for (const def of buildingCandidates) {
-      if (placed >= 2) break;
+      if (placed >= 2 || (!opts.diversify && store.getBuildings().length >= GREEDY_TOTAL_CAP)) break;
+      if (!opts.diversify && def.id !== kiln.id && store.getBuildings().length >= GREEDY_TOTAL_CAP - kilnSites) continue;
+      if (!store.hasLaborForPlacement(def.cost.people ?? 0)) continue;
       let hit = false;
       let broke = false;
+      const sites = [];
       for (let k = 0; k < 60; k++) {
-        const idx = (scanIdx + k) % TILE_COUNT;
-        const x = idx % MAP_W;
-        const y = Math.floor(idx / MAP_W);
-        const r = store.placeBuilding(def, x, y, { width: MAP_W, height: MAP_H });
+        const idx = (scanIdx + k) % tileCount;
+        const x = idx % bounds.width;
+        const y = Math.floor(idx / bounds.width);
+        if (world.isBuildable(x, y, def.size.width, def.size.height) && meetsTerrainPlacement(def, x, y, world)) {
+          sites.push({ x, y, idx, mul: computeTerrainOutputMul(def, x, y, world) });
+        }
+      }
+      for (const { x, y, idx } of sites.sort((a, b) => b.mul - a.mul)) {
+        const r = store.placeBuilding(def, x, y, bounds);
         if (r.ok) {
           placed++;
-          scanIdx = (idx + 1) % TILE_COUNT;
+          scanIdx = (idx + 1) % tileCount;
           hit = true;
           break;
         }
@@ -183,7 +213,7 @@ export function runSimulation(days: number, opts: { diversify?: boolean } = {}):
       }
       // 修复摆放死锁：60 格窗口全被 overlap/出界堵死时，扫描指针跳过这片死区——
       // 否则 scanIdx 永不前进、后续大建筑（祖庙 3×3）永远放不下，模拟永久冻结。
-      if (!hit && !broke) scanIdx = (scanIdx + 60) % TILE_COUNT;
+      if (!hit && !broke) scanIdx = (scanIdx + 60) % tileCount;
     }
     // 每天最多 1 次升级，且只走标志成就链（水井→市集 / 民居→宫室 等），不随意烧资源
     let upgraded = false;
@@ -209,6 +239,7 @@ export function runSimulation(days: number, opts: { diversify?: boolean } = {}):
       if ((r.gold ?? 0) - 50 >= goldTarget && (r.cloth ?? 0) >= 2) store.tradeWithNpc('npc_qi');
     }
 
+    if (opts.roads && day % 30 === 0) roadStoneSpent += connectSettlement(store);
     store.tickDay();
   }
 
@@ -217,6 +248,9 @@ export function runSimulation(days: number, opts: { diversify?: boolean } = {}):
   let maxResource = Number.NEGATIVE_INFINITY;
   const badResource: string[] = [];
   const saturatedResources: string[] = [];
+  const logistics = computeRoadNetwork(state.worldMap, state.buildings, state.mode === 'story');
+  const producers = state.buildings.map((b, i) => ({ b, row: logistics.buildings[i]! }))
+    .filter(({ b }) => b.status === 'working' && (getBuildingDef(b.defId)?.output.length ?? 0) > 0);
   for (const id of RESOURCE_IDS) {
     const v = state.resources[id] ?? 0;
     if (!Number.isFinite(v) || v < 0 || v > 9999) badResource.push(`${id}=${v}`);
@@ -238,10 +272,17 @@ export function runSimulation(days: number, opts: { diversify?: boolean } = {}):
       hostileNpcActions,
       gradeMilestones,
       finalResources: { ...state.resources },
+      peakWood,
+      charcoalKilns: state.buildings.filter(b => b.defId === 'bld_charcoal_kiln' && b.status === 'working').length,
       minResource,
       maxResource,
       badResource,
       saturatedResources,
+      roadCells: (state.worldMap.roads ?? []).filter(r => r > 0).length,
+      roadStoneSpent,
+      connectedProducers: producers.filter(({ row }) => row.distance !== null).length,
+      totalProducers: producers.length,
+      meanLogisticsFactor: producers.reduce((sum, { row }) => sum + row.logisticsFactor, 0) / Math.max(1, producers.length),
     },
   };
 }
@@ -265,6 +306,7 @@ describe('P0-1 无头 8 小时沙盒模拟', () => {
     expect(stats.hostileNpcActions).toBeGreaterThanOrEqual(1); // 钩子 3：外部张力真实存在
     expect(stats.crisisCount).toBeGreaterThanOrEqual(0);
     expect(stats.gradeMilestones.length).toBeGreaterThanOrEqual(1);
+    expect(stats.peakWood).toBeLessThan(9999);
   }, 120000);
 
   it('720 日均衡经营（产布策略）：国格阶梯至少爬到邦国（第 2 格）——修复贪心卡布的证据', () => {
@@ -282,6 +324,96 @@ describe('P0-1 无头 8 小时沙盒模拟', () => {
     // 均衡策略的关键证据：会产布 → 越过邦国门槛（布 40 + 祖庙）
     expect(stats.finalResources.cloth ?? 0).toBeGreaterThanOrEqual(40);
     expect(stats.gradeReached).toBeGreaterThanOrEqual(2);
+    expect(stats.peakWood).toBeLessThan(9999);
+    expect(stats.charcoalKilns).toBeGreaterThan(0);
     expect(stats.hostileNpcActions).toBeGreaterThanOrEqual(1);
+  }, 120000);
+});
+
+/** A road-building player uses real placement and finite stone, preserving a 15-stone reserve.
+ * BFS routes around terrain and all building footprints. Road placement can then change
+ * subsequent building sites, costs and economic choices: this is a paired strategy trial.
+ */
+function connectSettlement(store: GameStore): number {
+  const world = store.getWorldMap().toRaw();
+  const { width, height } = world;
+  const buildings = store.getBuildings();
+  const blocked = new Set<number>();
+  for (const b of buildings) {
+    const def = getBuildingDef(b.defId);
+    if (!def) continue;
+    for (let dy = 0; dy < def.size.height; dy++) for (let dx = 0; dx < def.size.width; dx++) {
+      blocked.add((b.position.y + dy) * width + b.position.x + dx);
+    }
+  }
+  const passable = (x: number, y: number): boolean => x >= 0 && y >= 0 && x < width && y < height
+    && world.tiles[y * width + x]!.buildable && !blocked.has(y * width + x);
+  const edges = (b: (typeof buildings)[number]): number[] => {
+    const d = getBuildingDef(b.defId)!;
+    const out: number[] = [];
+    for (let y = b.position.y - 1; y <= b.position.y + d.size.height; y++) {
+      for (let x = b.position.x - 1; x <= b.position.x + d.size.width; x++) {
+        const onX = x >= b.position.x && x < b.position.x + d.size.width;
+        const onY = y >= b.position.y && y < b.position.y + d.size.height;
+        if (onX !== onY && passable(x, y)) out.push(y * width + x);
+      }
+    }
+    return out;
+  };
+  const hubs = buildings.filter(b => b.status === 'working' && ['bld_granary', 'bld_market', 'bld_palace'].includes(b.defId));
+  const anchor = getSettlementAnchor(world);
+  const sources = hubs.length ? hubs.flatMap(edges) : [anchor.y * width + anchor.x];
+  const previous = new Int32Array(width * height).fill(-1);
+  const queue: number[] = [];
+  for (const i of sources) if (passable(i % width, Math.floor(i / width))) { previous[i] = i; queue.push(i); }
+  for (let head = 0; head < queue.length; head++) {
+    const i = queue[head]!, x = i % width, y = Math.floor(i / width);
+    for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+      const nx = x + dx!, ny = y + dy!, next = ny * width + nx;
+      if (passable(nx, ny) && previous[next] === -1) { previous[next] = i; queue.push(next); }
+    }
+  }
+  const depth = new Int32Array(width * height);
+  for (const i of queue) if (previous[i] !== i) depth[i] = depth[previous[i]!]! + 1;
+  let stoneSpent = 0;
+  for (const b of buildings.filter(b => b.status === 'working')) {
+    const end = edges(b).filter(i => previous[i] !== -1).sort((a, c) => depth[a]! - depth[c]!)[0];
+    if (end === undefined) continue;
+    const cells: { x: number; y: number }[] = [];
+    let current = end;
+    while (true) {
+      cells.push({ x: current % width, y: Math.floor(current / width) });
+      if (previous[current] === current) break;
+      current = previous[current]!;
+    }
+    const needed = cells.filter(c => world.roads?.[c.y * width + c.x] !== 2).length * 2;
+    const stone = (store.getResources().stone ?? 0) - needed >= 15;
+    // Do not downgrade earlier stone segments when extending a dirt path.
+    const batch = stone ? cells : cells.filter(c => !world.roads?.[c.y * width + c.x]);
+    const placed = store.placeRoadBatch(batch, stone ? 2 : 1);
+    if (placed.ok) stoneSpent += placed.stoneCost;
+  }
+  return stoneSpent;
+}
+
+describe('720-day road strategy paired experiment', () => {
+  it('reports construction spend, network coverage and economic outcomes using real road placement', () => {
+    const baseline = runSimulation(HORIZON_DAYS, { diversify: true }).stats;
+    const roads = runSimulation(HORIZON_DAYS, { diversify: true, roads: true }).stats;
+    process.stdout.write('[720-road-pair] ' + JSON.stringify({ baseline, roads, delta: {
+      population: roads.finalPopulation - baseline.finalPopulation,
+      grain: (roads.finalResources.grain ?? 0) - (baseline.finalResources.grain ?? 0),
+      stone: (roads.finalResources.stone ?? 0) - (baseline.finalResources.stone ?? 0),
+      grade: roads.gradeReached - baseline.gradeReached,
+    } }) + '\n');
+    expect(baseline.roadCells).toBe(0);
+    expect(baseline.meanLogisticsFactor).toBe(1);
+    expect(roads.finalDay).toBe(HORIZON_DAYS);
+    expect(roads.badResource).toEqual([]);
+    expect(roads.roadCells).toBeGreaterThan(0);
+    expect(roads.roadStoneSpent).toBeGreaterThan(0);
+    expect(roads.connectedProducers).toBeGreaterThan(0);
+    expect(roads.meanLogisticsFactor).toBeGreaterThanOrEqual(.65);
+    expect(roads.meanLogisticsFactor).toBeLessThanOrEqual(1);
   }, 120000);
 });

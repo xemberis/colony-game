@@ -1,17 +1,32 @@
-import Phaser from 'phaser';
-import { COLORS, UI } from './palette';
+import type Phaser from 'phaser';
 
-/**
- * 中式装饰面板边框（Slice I #67）。
- *
- * 取代原本的"单条 2px 金线"硬边，让面板与地图交接处更像一扇有铜角的木门：
- *   1) 木底色 fillRect（与之前一致）
- *   2) 外层 2px 金线 + 内嵌 1px 金线（4px 内缩）—— 双线"门框"感
- *   3) 四角各画一段 24×24 的"L 形"金色铜角，点睛中式
- *   4) 朝向地图那一侧加 3-7 颗等距铜钉，构成"过渡装饰带"
- *
- * 调用前请先 g.clear()。颜色全部走 COLORS palette，只用既有 11 色板内的金/木。
- */
+type PanelViewport = { width: number; height: number };
+
+export function centeredPanel(view: PanelViewport, width: number, height: number) {
+  const w = Math.min(width, view.width - 40);
+  const h = Math.min(height, view.height - 40);
+  return { x: Math.floor((view.width - w) / 2), y: Math.floor((view.height - h) / 2), w, h };
+}
+
+/** 全窗遮罩也覆盖了文字与表格。只允许点框外关闭，框内点击不传给底下的地图。 */
+export function bindPanelBackdrop(
+  zone: Phaser.GameObjects.Zone, view: PanelViewport, width: number, height: number, close: () => void,
+): void {
+  zone.on('pointerdown', (_pointer: unknown, localX: number, localY: number, event?: Phaser.Types.Input.EventData) => {
+    event?.stopPropagation();
+    const { x, y, w, h } = centeredPanel(view, width, height);
+    if (localX < x || localX >= x + w || localY < y || localY >= y + h) close();
+  });
+}
+
+/** Shared lacquer frame. Body stays quiet: ornaments cannot run through labels. */
+export const LACQUER_FRAME = {
+  surface: 0x2b231c,
+  inset: 0x211c16,
+  outline: 0x806b4b,
+  accent: 0xc2a573,
+} as const;
+
 export function drawDecorativePanelFrame(
   g: Phaser.GameObjects.Graphics,
   x: number,
@@ -20,60 +35,19 @@ export function drawDecorativePanelFrame(
   h: number,
   mapSide: 'left' | 'right',
 ): void {
-  // 1) 木底（保持与旧 BuildPanel/CourtPanel 一致的不透明度，避免视觉跳变）
-  g.fillStyle(COLORS.WOOD, 0.88);
+  if (w < 12 || h < 12) return;
+  const c = LACQUER_FRAME;
+  g.fillStyle(c.surface, 0.98);
   g.fillRect(x, y, w, h);
-
-  // 2) 双层金线
-  g.lineStyle(UI.panelBorderWidth, COLORS.GOLD_DIM, 1);
-  g.strokeRect(x, y, w, h);
-  g.lineStyle(UI.panelGoldLineWidth, COLORS.GOLD_DIM, 0.65);
-  g.strokeRect(x + 4, y + 4, w - 8, h - 8);
-
-  // 3) 四角铜角（L 形，2px 实金）
-  const corn = UI.cornerOrnamentSize;
-  const inset = 4;
-  g.lineStyle(2, COLORS.GOLD, 1);
-  // 左上
-  g.beginPath();
-  g.moveTo(x + inset, y + inset + corn);
-  g.lineTo(x + inset, y + inset);
-  g.lineTo(x + inset + corn, y + inset);
-  g.strokePath();
-  // 右上
-  g.beginPath();
-  g.moveTo(x + w - inset - corn, y + inset);
-  g.lineTo(x + w - inset, y + inset);
-  g.lineTo(x + w - inset, y + inset + corn);
-  g.strokePath();
-  // 左下
-  g.beginPath();
-  g.moveTo(x + inset, y + h - inset - corn);
-  g.lineTo(x + inset, y + h - inset);
-  g.lineTo(x + inset + corn, y + h - inset);
-  g.strokePath();
-  // 右下
-  g.beginPath();
-  g.moveTo(x + w - inset - corn, y + h - inset);
-  g.lineTo(x + w - inset, y + h - inset);
-  g.lineTo(x + w - inset, y + h - inset - corn);
-  g.strokePath();
-
-  // 4) 朝地图侧的铆钉链（rivet chain）：上下各留 60px，中间均匀 3-7 颗
-  const rivetR = UI.rivetSize / 2;
-  const innerOffset = 10; // 离金线 10px 内缩
-  const rivetX =
-    mapSide === 'right' ? x + w - inset - innerOffset : x + inset + innerOffset;
-  const topPad = 60;
-  const bottomPad = 60;
-  const usable = Math.max(0, h - topPad - bottomPad);
-  const targetSpacing = 110;
-  const count = Math.max(3, Math.min(7, Math.floor(usable / targetSpacing) + 1));
-  for (let i = 0; i < count; i++) {
-    const ry = y + topPad + (count === 1 ? usable / 2 : (usable * i) / (count - 1));
-    g.fillStyle(COLORS.GOLD, 0.95);
-    g.fillCircle(rivetX, ry, rivetR);
-    g.lineStyle(1, COLORS.WOOD, 1);
-    g.strokeCircle(rivetX, ry, rivetR);
-  }
+  g.fillStyle(c.inset, 0.42);
+  g.fillRect(x + 5, y + 5, w - 10, h - 10);
+  g.lineStyle(1, c.outline, 1);
+  g.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+  g.lineStyle(1, c.outline, 0.32);
+  g.strokeRect(x + 5, y + 5, w - 10, h - 10);
+  const edge = mapSide === 'right' ? x + w - 3 : x + 1;
+  const cap = Math.min(32, h - 8);
+  g.fillStyle(c.accent, 0.88);
+  g.fillRect(edge, y + 5, 2, cap);
+  g.fillRect(edge, y + h - cap - 5, 2, cap);
 }

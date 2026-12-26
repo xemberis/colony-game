@@ -301,7 +301,11 @@ export class PolicyTreePanel {
 
   isVisible(): boolean { return this.isOpen; }
 
-  private onEsc = (): void => { if (this.isOpen) this.close(); };
+  private onEsc = (event?: KeyboardEvent): void => {
+    if (!this.isOpen || event?.repeat) return;
+    event?.stopPropagation();
+    this.close();
+  };
 
   private setTab(tab: Tab): void {
     if (this.currentTab === tab) return;
@@ -550,6 +554,10 @@ export class PolicyTreePanel {
     this.tabBg.lineStyle(1, COLORS.GOLD_DIM, 1);
     this.tabBg.strokeRect(tabPolicyX, tabY, tabW, tabH);
     this.tabBg.strokeRect(tabDecreeX, tabY, tabW, tabH);
+    const policyLabel = this.currentTab === 'policy' ? '▸ 国策' : '国策';
+    const decreeLabel = this.currentTab === 'decree' ? '▸ 朝令' : '朝令';
+    if (this.tabPolicyText.text !== policyLabel) this.tabPolicyText.setText(policyLabel);
+    if (this.tabDecreeText.text !== decreeLabel) this.tabDecreeText.setText(decreeLabel);
     this.tabPolicyText.setPosition(tabPolicyX + tabW / 2, HEADER_H / 2)
       .setColor(this.currentTab === 'policy' ? COLORS_HEX.INK : COLORS_HEX.PAPER);
     this.tabDecreeText.setPosition(tabDecreeX + tabW / 2, HEADER_H / 2)
@@ -616,12 +624,12 @@ export class PolicyTreePanel {
     if (blocking.length > 0) return '互斥已锁';
     const missing = def.prerequisites.filter(p => !adopted.has(p));
     if (missing.length > 0) return `需 ${missing.length} 项前置`;
-    if (!canAfford(this.store.getResources(), def.cost)) return '资源不足';
+    if (!canAfford(this.store.getTreasuryResources(), def.cost)) return '资源不足';
     return '可采纳';
   }
 
   private refreshPolicies(): void {
-    const resources = this.store.getResources();
+    const resources = this.store.getTreasuryResources();
     const adopted = this.store.getAdoptedPolicyIds();
     // 连线：prereq → 本节点
     this.edgesGfx.clear();
@@ -698,7 +706,7 @@ export class PolicyTreePanel {
   }
 
   private refreshDecrees(): void {
-    const resources = this.store.getResources();
+    const resources = this.store.getTreasuryResources();
     const active = this.store.getActiveDecrees();
     const completedSet = new Set(this.store.getCompletedDecreeIds());
     for (const c of this.decreeCards) {

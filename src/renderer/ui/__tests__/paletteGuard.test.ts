@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { COLORS_HEX } from '../palette';
 
 /**
- * P2-4 可读性铁律守护：UI 层任何 hex 字面量必须来自 11 色板 + INK_SMALL。
+ * P2-4 可读性铁律守护：UI 层任何 hex 字面量必须来自 统一色板。
  * 防未来 UI 悄悄引入第 12+ 色相（Kimi 调研 A.7 + DeepSeek 审 v0.6 铁律的可执行化）。
  */
 
@@ -21,7 +21,7 @@ function walk(dir: string): string[] {
 }
 
 describe('P2-4 色板铁律守护（UI 层）', () => {
-  it('所有 hex 字面量 ∈ 11 色板 + INK_SMALL', () => {
+  it('所有 hex 字面量 ∈ 统一色板', () => {
     const allowed = new Set(Object.values(COLORS_HEX).map(c => c.toUpperCase()));
     const uiRoot = join(fileURLToPath(new URL('.', import.meta.url)), '..');
     const scenesRoot = join(uiRoot, '..', 'scenes');

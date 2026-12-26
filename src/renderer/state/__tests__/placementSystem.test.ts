@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { EventEmitter } from 'eventemitter3';
 import { GameStore } from '../gameStore';
 import type { IEventEmitter, GameState } from '../gameStore';
-import { canPlace } from '../placementSystem';
+import { canPlace, canPlaceFootprint } from '../placementSystem';
 import type { MapBounds } from '../placementSystem';
 import { getBuildingDef } from '../../data/buildingRegistry';
 import type { BuildingDef } from '../../data/schema';
@@ -174,5 +174,36 @@ describe('canPlace — unbuildable_terrain (Slice C)', () => {
     const state = makeState({ resources: { wood: 50, people: 20 } });
     const wm = new WorldMapAccessor(makeWorldMapWithRiverAt(8, 8)); // far from placement
     expect(canPlace(state.resources, state.buildings, farmDef(), 0, 0, bounds, wm)).toEqual({ ok: true });
+  });
+});
+
+
+describe('road footprint conflicts', () => {
+  it('rejects relocation onto a road without charging or moving the building', () => {
+    const map = allPlainAccessor().toRaw();
+    const roads = new Array<number>(100).fill(0);
+    roads[44] = 1;
+    const store = new GameStore(new EventEmitter() as unknown as IEventEmitter, {
+      worldMap: { ...map, roads }, currentDay: 80, resources: { wood: 1000, grain: 1000, people: 100 },
+      buildings: [{ defId: 'bld_farm', position: { x: 0, y: 0 }, status: 'working',
+        tier: 1, constructionProgress: 100, modifiers: [] }],
+    });
+    const before = structuredClone(store.getState());
+    expect(store.relocateBuilding(0, 4, 4)).toEqual({ ok: false, reason: 'overlap' });
+    expect(store.getState().buildings).toEqual(before.buildings);
+    expect(store.getState().resources).toEqual(before.resources);
+  });
+
+  it('blocks paid placement, blueprints and relocation even when ignoring the old building', () => {
+    const map = allPlainAccessor().toRaw();
+    const roads = new Array<number>(100).fill(0);
+    roads[11] = 2;
+    const accessor = new WorldMapAccessor({ ...map, roads });
+    expect(accessor.getRoad(1, 1)).toBe(2);
+    expect(accessor.getRoad(-1, 1)).toBe(0);
+    expect(accessor.hasRoad(0, 0, 2, 2)).toBe(true);
+    expect(canPlace({ wood: 1000 }, [], farmDef(), 0, 0, bounds, accessor)).toEqual({ ok: false, reason: 'overlap' });
+    expect(canPlaceFootprint([], farmDef(), 0, 0, bounds, accessor, 0)).toEqual({ ok: false, reason: 'overlap' });
+    expect(canPlaceFootprint([], farmDef(), 2, 0, bounds, accessor)).toEqual({ ok: true });
   });
 });

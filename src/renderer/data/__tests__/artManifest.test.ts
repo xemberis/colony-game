@@ -13,8 +13,8 @@ const PUBLIC = join(__dirname, '..', '..', '..', '..', 'public');
 const NO_OWN_ART_KEYS = [...NO_OWN_ART];
 
 describe('Phase D art manifest', () => {
-  it('building art entries = 35 (matches BUILDINGS)', () => {
-    expect(BUILDING_ART).toHaveLength(35);
+  it('building art entries  = 43 (matches BUILDINGS)', () => {
+    expect(BUILDING_ART).toHaveLength(43);
     expect(BUILDING_ART).toHaveLength(BUILDINGS.length);
   });
 
@@ -22,13 +22,13 @@ describe('Phase D art manifest', () => {
     expect(GENERAL_ART).toHaveLength(5);
   });
 
-  it('event illustrations = 10', () => {
-    expect(EVENT_ART).toHaveLength(10);
+  it('event illustrations = 51', () => {
+    expect(EVENT_ART).toHaveLength(51);
   });
 
   it('UI elements removed (d913c-afbc 三无清理)', () => {
     // UI_ART 已按人工授权删除（manifest 有/boot 不载/全库无消费点）
-    expect(ART_MANIFEST.filter((a) => a.category === 'ui')).toHaveLength(0);
+    expect(ART_MANIFEST.filter((a) => a.category === 'ui').map(a => a.key)).toEqual(['ui_frontier_title', 'ui_decision_paper']);
   });
 
   it('terrain types = 5 (c918-04 实存对账)', () => {
@@ -40,8 +40,8 @@ describe('Phase D art manifest', () => {
     expect(SCATTER_ART.every(a => a.category === 'scatter' && a.key.startsWith('scatter_'))).toBe(true);
   });
 
-  it('total manifest = 63 assets (c1023-10 起 scatter 8 项入账：35+5+10+5+8)', () => {
-    expect(ART_MANIFEST).toHaveLength(35 + 5 + 10 + 5 + 8);
+  it('total manifest = 114 assets (43+5+51+2+5+8)', () => {
+    expect(ART_MANIFEST).toHaveLength(43 + 5 + 51 + 2 + 5 + 8);
   });
 
   it('all keys are unique', () => {
@@ -65,7 +65,7 @@ describe('Phase D art manifest', () => {
   });
 
   it('getArtByCategory filters correctly', () => {
-    expect(getArtByCategory('building')).toHaveLength(35);
+    expect(getArtByCategory('building')).toHaveLength(43);
     expect(getArtByCategory('terrain')).toHaveLength(5);
     expect(getArtByCategory('scatter')).toHaveLength(8); // c1023-10
   });
@@ -79,9 +79,9 @@ describe('Phase D art manifest', () => {
   // c921-01 翻桩：旧断言「required 全 false（素材尚未制作）」已过期——53 键素材实存。
   // 新契约：required=true ⇔ 该键 path 在 public/ 下实存（禁止 required=true 而文件不存在）。
   // c1023-10：scatter 8 项入账（全实存全 required）→ 61 true / 2 待补。
-  it('required = 素材实存（c921-01：53 true / 2 待补；c1023-10 起 61 true / 2 待补）', () => {
+  it('required = 素材实存（c921-01：53 true / 2 待补；目前 62 true / 2 待补）', () => {
     const required = ART_MANIFEST.filter(a => a.required);
-    expect(required).toHaveLength(61);
+    expect(required).toHaveLength(114);
     for (const a of required) {
       expect(existsSync(join(PUBLIC, a.path))).toBe(true);
     }

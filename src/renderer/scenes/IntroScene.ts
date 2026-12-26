@@ -1,5 +1,7 @@
 import Phaser from 'phaser';
+import { FRONTIER_TITLE_ART } from '../data/artManifest';
 import { COLORS, COLORS_HEX, FONTS } from '../../shared/palette';
+import { VALID_COUNTRY_NAME, type Founding } from '../../shared/saveMeta';
 import { REGISTRY_KEYS, registryGet, registrySet } from '../ui/registry';
 import type { GameStore } from '../state/gameStore';
 import type { ModifierInstance } from '../data/schema';
@@ -24,7 +26,7 @@ import type { ModifierInstance } from '../data/schema';
  */
 
 interface IdentityChoice {
-  id: 'lord_minor' | 'exile_prince' | 'elected_leader';
+  id: Founding['identity'];
   name: string;
   prologueTitle: string;
   /** 楔子正文（春秋底层视角入；～180-220 字） */
@@ -47,9 +49,6 @@ const COUNTRY_POOL: string[] = [
 ];
 
 const CANDIDATE_COUNT = 6;
-
-/** 输入框允许的字符：限中文汉字（不允许英文/数字/符号），最多 3 字 */
-const VALID_NAME_RE = /^[一-鿿]{1,3}$/;
 
 const IDENTITIES: IdentityChoice[] = [
   {
@@ -155,6 +154,7 @@ interface IdentityButton {
 
 export class IntroScene extends Phaser.Scene {
   private bgGfx!: Phaser.GameObjects.Graphics;
+  private landscape: Phaser.GameObjects.Image | null = null;
   private titleText!: Phaser.GameObjects.Text;
   private subtitleText!: Phaser.GameObjects.Text;
   private bgStoryText!: Phaser.GameObjects.Text;
@@ -180,10 +180,25 @@ export class IntroScene extends Phaser.Scene {
   private startBtnLabel!: Phaser.GameObjects.Text;
   private startBtnZone!: Phaser.GameObjects.Zone;
 
-  private inputListener: (() => void) | null = null;
+  private inputListener: ((event: Event) => void) | null = null;
   private layoutTimer: number | null = null;
   /** 键盘确认（c1001-01 重落 c927-07）：守卫同源——邦名非法或未选身份时按 ENTER 不推进。 */
-  private keyboardEnterHandler = (): void => this.tryStart();
+  private keyboardEnterHandler = (event?: KeyboardEvent): void => {
+    // 输入法用回车确认候选字，不等于确认立邦。
+    if (event?.isComposing || event?.keyCode === 229 || event?.repeat) return;
+    this.tryStart();
+  };
+  private previousIdentity = (event?: KeyboardEvent): void => this.moveIdentity(-1, event);
+  private nextIdentity = (event?: KeyboardEvent): void => this.moveIdentity(1, event);
+
+  private moveIdentity(step: 1 | -1, event?: KeyboardEvent): void {
+    if (event?.isComposing || event?.keyCode === 229 || event?.repeat || event?.altKey || event?.ctrlKey || event?.metaKey) return;
+    const current = IDENTITIES.findIndex(identity => identity.id === this.selectedIdentityId);
+    const index = current < 0 ? (step > 0 ? 0 : IDENTITIES.length - 1)
+      : (current + step + IDENTITIES.length) % IDENTITIES.length;
+    event?.preventDefault?.();
+    this.selectIdentity(IDENTITIES[index]!.id);
+  }
 
   constructor() {
     super({ key: 'IntroScene' });
@@ -200,13 +215,16 @@ export class IntroScene extends Phaser.Scene {
     // 否则切场景后 scale 'resize' 监听残留、对已销毁文字跑 layout 崩溃（resize 崩真因）。
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, this.shutdown, this);
     // 背景
+    if (this.textures?.exists(FRONTIER_TITLE_ART.key)) {
+      this.landscape = this.add.image(0, 0, FRONTIER_TITLE_ART.key).setOrigin(0.5);
+    }
     this.bgGfx = this.add.graphics();
     this.bgGfx.fillStyle(COLORS.BG_INK, 1);
     this.bgGfx.fillRect(0, 0, this.scale.width, this.scale.height);
 
     this.titleText = this.add.text(0, 0, '邦国录', {
       ...FONTS.title,
-      fontSize: '46px',
+      fontSize: '40px',
       color: COLORS_HEX.GOLD,
     } as Phaser.Types.GameObjects.Text.TextStyle);
 
@@ -238,29 +256,34 @@ export class IntroScene extends Phaser.Scene {
 
     // DOM 输入框（c1001-01 重落 c927-07：补 autofocus＋进屏显式聚焦，键盘用户免点输入框）
     const inputHTML =
-      `<input type="text" maxlength="3" placeholder="自取邦名" autofocus ` +
-      `style="width:316px;height:44px;font-size:24px;text-align:center;` +
+      `<input type="text" maxlength="3" placeholder="自取邦名" aria-label="邦名，一至三个汉字" autofocus ` +
+      `style="width:316px;height:44px;font-size:21px;text-align:center;border-radius:3px;` +
       `background:${COLORS_HEX.BG_INK};color:${COLORS_HEX.PAPER};` +
       `border:2px solid ${COLORS_HEX.GOLD};outline:none;` +
       `font-family:'Noto Serif SC','Source Han Serif SC',serif;letter-spacing:6px;` +
       `caret-color:${COLORS_HEX.GOLD};box-sizing:border-box;padding:0;" />`;
     this.countryInputDom = this.add.dom(0, 0).createFromHTML(inputHTML);
     this.countryInputDom.setOrigin(0, 0);
-    const inputEl = this.countryInputDom.node as HTMLInputElement;
-    this.inputListener = () => {
-      // 过滤非汉字字符（直接清掉）
+    const inputEl = this.countryNameInput();
+    this.inputListener = (event) => {
+      // 候选字还在组合时不改输入框；提交后再过滤非汉字。
+      if ((event as InputEvent | undefined)?.isComposing) return;
       const cleaned = (inputEl.value || '').replace(/[^一-鿿]/g, '');
       if (cleaned !== inputEl.value) inputEl.value = cleaned;
       this.refreshAllVisuals();
     };
     inputEl.addEventListener('input', this.inputListener);
+    // Some Chromium IME commits end without a separate non-composing input event.
+    inputEl.addEventListener('compositionend', this.inputListener);
     // DOMElement 是运行中注入的节点，Chromium 的 autofocus 只对首次解析的 HTML 生效
     // ⇒ 显式 focus 才是真落点；测试 fake 的 node 无该方法，先验再调（node 环境零受影响）。
     if (typeof inputEl.focus === 'function') inputEl.focus();
 
     // 键盘入口（c1001-01 重落 c927-07）：ENTER＝与「立 邦」pointerdown 同一 tryStart；
-    // Phaser 键盘挂 window（本仓未配 inputKeyboardEventTarget），打字途中按 ENTER 仍可达＝期望行为。
+    // Phaser 键盘挂 window；输入框聚焦时普通 ENTER 仍可确认，输入法的回车除外。
     this.input.keyboard?.on('keydown-ENTER', this.keyboardEnterHandler);
+    this.input.keyboard?.on('keydown-UP', this.previousIdentity);
+    this.input.keyboard?.on('keydown-DOWN', this.nextIdentity);
 
     // 6 候选按钮
     this.currentCandidates = this.sampleCandidates();
@@ -293,7 +316,7 @@ export class IntroScene extends Phaser.Scene {
     this.rerollBtnZone.on('pointerdown', () => this.rerollCandidates());
 
     // 二、择 身 份
-    this.identitySectionLabel = this.add.text(0, 0, '二、择 身 份', {
+    this.identitySectionLabel = this.add.text(0, 0, '二、择 身 份　↑ / ↓ 切换　回车立邦', {
       ...FONTS.panelHeading,
       color: COLORS_HEX.GOLD,
     } as Phaser.Types.GameObjects.Text.TextStyle);
@@ -383,21 +406,27 @@ export class IntroScene extends Phaser.Scene {
     this.layout();
   }
 
+  private countryNameInput(): HTMLInputElement {
+    // createFromHTML mounts a wrapper; form state must live on the real input, not the wrapper.
+    const node = this.countryInputDom.node as HTMLElement;
+    return (node.querySelector?.('input') ?? node) as HTMLInputElement;
+  }
+
   private selectCandidate(name: string): void {
-    const inputEl = this.countryInputDom.node as HTMLInputElement;
+    const inputEl = this.countryNameInput();
     inputEl.value = name;
     this.refreshAllVisuals();
   }
 
   /** 读输入框，去前后空白 */
   private getCurrentCountryName(): string {
-    const inputEl = this.countryInputDom.node as HTMLInputElement;
+    const inputEl = this.countryNameInput();
     return (inputEl.value || '').trim();
   }
 
   private isCountryNameValid(): boolean {
     const name = this.getCurrentCountryName();
-    return name.length > 0 && VALID_NAME_RE.test(name);
+    return VALID_COUNTRY_NAME.test(name);
   }
 
   private selectIdentity(id: IdentityChoice['id']): void {
@@ -417,10 +446,10 @@ export class IntroScene extends Phaser.Scene {
     // 候选按钮：当前 input 值与按钮名相同则高亮
     for (const b of this.candidateButtons) {
       const selected = b.name.length > 0 && b.name === currentName;
-      this.paintBtnBg(b.bg, 88, 88, selected);
+      this.paintBtnBg(b.bg, b.zone.width, b.zone.height, selected);
       b.nameText.setColor(selected ? COLORS_HEX.PAPER : COLORS_HEX.GOLD);
-      const nameX = Math.floor((88 - b.nameText.width) / 2);
-      const nameY = Math.floor((88 - b.nameText.height) / 2);
+      const nameX = Math.floor((b.zone.width - b.nameText.width) / 2);
+      const nameY = Math.floor((b.zone.height - b.nameText.height) / 2);
       b.nameText.setPosition(nameX, nameY);
     }
 
@@ -436,7 +465,7 @@ export class IntroScene extends Phaser.Scene {
     // 身份按钮
     for (const b of this.identityButtons) {
       const selected = this.selectedIdentityId === b.choice.id;
-      this.paintBtnBg(b.bg, 252, 88, selected);
+      this.paintBtnBg(b.bg, b.zone.width, b.zone.height, selected);
       b.nameText.setColor(selected ? COLORS_HEX.PAPER : COLORS_HEX.GOLD);
     }
 
@@ -454,9 +483,9 @@ export class IntroScene extends Phaser.Scene {
 
   private paintBtnBg(bg: Phaser.GameObjects.Graphics, w: number, h: number, selected: boolean): void {
     bg.clear();
-    bg.fillStyle(selected ? COLORS.GOLD : COLORS.WOOD, selected ? 0.95 : 0.7);
+    bg.fillStyle(selected ? 0x4d4930 : 0x342a20, 0.98);
     bg.fillRect(0, 0, w, h);
-    bg.lineStyle(2, selected ? COLORS.GOLD : COLORS.GOLD_DIM, 1);
+    bg.lineStyle(selected ? 2 : 1, selected ? COLORS.GOLD : 0x806b4b, 1);
     bg.strokeRect(0, 0, w, h);
   }
 
@@ -464,21 +493,30 @@ export class IntroScene extends Phaser.Scene {
     const W = this.scale.width;
     const H = this.scale.height;
     this.bgGfx.clear();
-    this.bgGfx.fillStyle(COLORS.BG_INK, 1);
+    if (this.landscape) {
+      const ratio = Math.max(W / this.landscape.width, H / this.landscape.height);
+      this.landscape.setPosition(W / 2, H / 2).setScale(ratio);
+    }
+    this.bgGfx.fillStyle(COLORS.BG_INK, this.landscape ? 0.53 : 1);
     this.bgGfx.fillRect(0, 0, W, H);
+    const folioW = Math.min(W - 24, 866);
+    this.bgGfx.fillStyle(0x211b16, 0.95);
+    this.bgGfx.fillRect((W - folioW) / 2, 10, folioW, H - 20);
+    this.bgGfx.lineStyle(1, 0x806b4b, 0.8);
+    this.bgGfx.strokeRect((W - folioW) / 2, 10, folioW, H - 20);
 
     // 标题
     const titleX = Math.floor((W - this.titleText.width) / 2);
-    this.titleText.setPosition(titleX, 24);
+    this.titleText.setPosition(titleX, 18);
     const subX = Math.floor((W - this.subtitleText.width) / 2);
-    this.subtitleText.setPosition(subX, 78);
+    this.subtitleText.setPosition(subX, 65);
 
     // 背景故事
     const storyW = Math.min(760, W - 64);
     this.bgStoryText.setStyle({ wordWrap: { width: storyW, useAdvancedWrap: true } });
-    this.bgStoryText.setPosition(Math.floor((W - storyW) / 2), 108);
+    this.bgStoryText.setPosition(Math.floor((W - storyW) / 2), 92);
 
-    let cursorY = 108 + this.bgStoryText.height + 18;
+    let cursorY = 92 + this.bgStoryText.height + 15;
 
     // 国号 section 标题
     this.countrySectionLabel.setPosition(Math.floor((W - this.countrySectionLabel.width) / 2), cursorY);
@@ -505,9 +543,9 @@ export class IntroScene extends Phaser.Scene {
     cursorY += inputH + 14;
 
     // 6 候选按钮一行
-    const cBtnW = 88;
-    const cBtnH = 88;
-    const cGap = 14;
+    const cBtnW = 74;
+    const cBtnH = 64;
+    const cGap = 12;
     const cTotalW = cBtnW * CANDIDATE_COUNT + cGap * (CANDIDATE_COUNT - 1);
     let cx = Math.floor((W - cTotalW) / 2);
     for (const b of this.candidateButtons) {
@@ -515,14 +553,14 @@ export class IntroScene extends Phaser.Scene {
       b.zone.setSize(cBtnW, cBtnH).setPosition(0, 0);
       cx += cBtnW + cGap;
     }
-    cursorY += cBtnH + 22;
+    cursorY += cBtnH + 18;
 
     // 身份 section
     this.identitySectionLabel.setPosition(Math.floor((W - this.identitySectionLabel.width) / 2), cursorY);
     cursorY += this.identitySectionLabel.height + 8;
 
-    const iBtnW = 252;
-    const iBtnH = 88;
+    const iBtnW = Math.min(252, Math.floor((W - 76) / 3));
+    const iBtnH = 82;
     const iGap = 16;
     const iTotalW = iBtnW * IDENTITIES.length + iGap * (IDENTITIES.length - 1);
     let ix2 = Math.floor((W - iTotalW) / 2);
@@ -534,7 +572,7 @@ export class IntroScene extends Phaser.Scene {
       b.summaryText.setPosition(16, 38);
       ix2 += iBtnW + iGap;
     }
-    cursorY += iBtnH + 18;
+    cursorY += iBtnH + 14;
 
     // 楔子
     const prologueW = Math.min(740, W - 64);
@@ -542,11 +580,11 @@ export class IntroScene extends Phaser.Scene {
     cursorY += this.prologueTitleText.height + 6;
     this.prologueBodyText.setStyle({ wordWrap: { width: prologueW, useAdvancedWrap: true } });
     this.prologueBodyText.setPosition(Math.floor((W - prologueW) / 2), cursorY);
-    cursorY += Math.max(72, this.prologueBodyText.height) + 14;
+    cursorY += Math.max(58, this.prologueBodyText.height) + 14;
 
     // 立邦
     const btnX = Math.floor((W - 200) / 2);
-    const btnY = Math.min(cursorY, H - 76);
+    const btnY = Math.min(cursorY, H - 72);
     this.startBtnZone.setPosition(btnX, btnY);
     this.startBtnLabel.setPosition(
       btnX + Math.floor((200 - this.startBtnLabel.width) / 2),
@@ -568,6 +606,7 @@ export class IntroScene extends Phaser.Scene {
 
     const store = registryGet(this.registry, REGISTRY_KEYS.store);
     if (store) {
+      store.setFounding({ countryName, identity: identity.id });
       store.addModifier(structuredClone(identity.startingModifier));
       // Phase1/2：按 ModeSelectScene 选定的模式落进 state
       const mode = registryGet(this.registry, REGISTRY_KEYS.gameMode);
@@ -587,10 +626,14 @@ export class IntroScene extends Phaser.Scene {
 
   shutdown(): void {
     this.input.keyboard?.off('keydown-ENTER', this.keyboardEnterHandler); // 与绑定 1:1
+    this.input.keyboard?.off('keydown-UP', this.previousIdentity);
+    this.input.keyboard?.off('keydown-DOWN', this.nextIdentity);
     this.scale.off('resize', this.scheduleLayout);
     if (this.layoutTimer !== null) { window.clearTimeout(this.layoutTimer); this.layoutTimer = null; }
     if (this.inputListener && this.countryInputDom?.node) {
-      (this.countryInputDom.node as HTMLInputElement).removeEventListener('input', this.inputListener);
+      const inputEl = this.countryNameInput();
+      inputEl.removeEventListener('input', this.inputListener);
+      inputEl.removeEventListener('compositionend', this.inputListener);
       this.inputListener = null;
     }
   }

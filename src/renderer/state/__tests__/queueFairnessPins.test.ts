@@ -346,13 +346,14 @@ describe('E3 conversionQueue：严格 FIFO（先下单先完成，无插队）',
     expect(unique.filter(k => /conversion/i.test(k)).sort())
       .toEqual(['getConversionQueue', 'runConversionTick', 'startConversion']);
     // ② 🔴 否证锚点原文：bd0f 写「GameStore 上含 cancel|abort|remove|… 的公开方法 = 0 个」，
-    //    现值**不是 0**——store 上有 removeBuilding／removeModifier 两枚。它们与本策略无关，
+    //    当前可移除建筑、调整或商路。它们与转化队列无关，
     //    故本例把口径收窄到"转化队列"，并把这条否证登记在 result。
-    expect(unique.filter(k => /^remove/i.test(k)).sort()).toEqual(['removeBuilding', 'removeModifier']);
-    // ③ 行为旁证：这两枚 remove* 碰不到队列（队列项只能等 daysRemaining 归零自己出队）
+    expect(unique.filter(k => /^remove/i.test(k)).sort()).toEqual(['removeBuilding', 'removeModifier', 'removeTradeRoute']);
+    // ③ 队列项只能等 daysRemaining 归零自己出队
     const host = store as unknown as { removeBuilding: (x: number, y: number) => unknown; removeModifier: (id: string) => unknown };
     expect(() => host.removeBuilding(0, 0)).not.toThrow();
     expect(() => host.removeModifier('mod_not_there')).not.toThrow();
+    expect(store.removeTradeRoute('missing')).toBe(false);
     expect(store.getConversionQueue()).toHaveLength(1);
   });
 

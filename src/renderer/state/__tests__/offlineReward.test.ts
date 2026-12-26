@@ -1,6 +1,9 @@
 // c1028-04（OFFLINE_REWARD 甲案接线）：结算器钉桩（工单第二节测试 4-6 例）。
 // 数值红线：断言全部从 data/offline.ts 常量推导，不在测试里另写魔法数。
 import { describe, expect, it } from 'vitest';
+import { EventEmitter } from 'eventemitter3';
+import { GameStore, STATE_EVENTS } from '../gameStore';
+import { deserialize, serialize } from '../saveLoad';
 import { OFFLINE_REWARD } from '../../data/offline';
 import type { BuildingDef, BuildingInstance, ModifierInstance } from '../../data/schema';
 import { settleOfflineReward } from '../offlineReward';
@@ -35,6 +38,80 @@ function mkBuilding(): BuildingInstance {
 }
 
 const lookup = (defId: string) => (defId === 'bld_test_farm' ? FARM : undefined);
+
+describe('离线入仓与回执', () => {
+  function withFarms(grain: number) {
+    return new GameStore(new EventEmitter(), {
+      resources: { people: 20, grain }, lastSeenTimestamp: NOW - 48 * HOUR_MS,
+      buildings: [0, 3].map(x => ({
+        defId: 'bld_farm', position: { x, y: 0 }, status: 'working', tier: 1,
+        constructionProgress: 100, modifiers: [],
+      })),
+    });
+  }
+
+  it('剩余 1 格时，只入仓并通知 1。仓满或拆仓后超上限，保留原粮', () => {
+    const reference = withFarms(0);
+    const cap = reference.getResourceCap('grain');
+    const expected = reference.settleOfflineReward(NOW).towns[0]!.received.grain!;
+    expect(expected).toBeGreaterThan(1);
+    for (const stock of [cap - 1, cap, cap + 2451]) {
+      const store = withFarms(stock);
+      const events: number[] = [];
+      store.on(STATE_EVENTS.RESOURCES_CHANGED, event => events.push(event.deltas.grain ?? 0));
+      const report = store.settleOfflineReward(NOW);
+      const added = stock < cap ? 1 : 0;
+      expect(report.hours).toBe(OFFLINE_REWARD.maxOfflineHours);
+      expect(report.towns).toEqual([{ id: 'capital', received: added ? { grain: added } : {},
+        overflow: { grain: expected - added } }]);
+      expect(events).toEqual(added ? [added] : []);
+      expect(store.getResources().grain).toBe(stock + added);
+    }
+  });
+
+  it('计算与计时锚点使用相同的传入时钟，不重复结算，不因回拨回退锚点', () => {
+    const store = withFarms(150);
+    const now = Date.now() + 96 * HOUR_MS;
+    store.setLastSeenNow(now - 24 * HOUR_MS);
+    const report = store.settleOfflineReward(now);
+    const after = store.getResources().grain!;
+    expect(after).toBe(150 + report.towns[0]!.received.grain!);
+    expect(store.settleOfflineReward(now - 2 * HOUR_MS).towns).toEqual([]);
+    expect(store.settleOfflineReward(now).towns).toEqual([]);
+    expect(store.getState().lastSeenTimestamp).toBe(now);
+    expect(store.getResources().grain).toBe(after);
+  });
+
+  it('按各城自己的仓储结算，区分已入库与未收取，未解锁城邑不计入', () => {
+    const store = withFarms(0);
+    const data = structuredClone(store.getState());
+    const capital = data.settlements[0]!;
+    data.settlements.push({
+      ...structuredClone(capital), id: 'jiangnan_town', name: '江南', biome: 'jiangnan',
+      localStockpile: { grain: store.getResourceCap('grain') },
+    }, {
+      ...structuredClone(capital), id: 'mining_town', name: '矿邑', biome: 'mining', unlocked: false,
+    });
+    store.replaceState(deserialize(JSON.parse(JSON.stringify(serialize(data)))));
+    const report = store.settleOfflineReward(NOW);
+    expect(report.towns.map(t => t.id)).toEqual(['capital', 'jiangnan_town']);
+    expect(report.towns[0]!.received.grain).toBeGreaterThan(0);
+    expect(report.towns[1]!.received).toEqual({});
+    expect(report.towns[1]!.overflow.grain).toBeGreaterThan(0);
+    expect(store.getState().settlements[1]!.localStockpile.grain).toBe(store.getResourceCap('grain'));
+  });
+
+  it('无效时间不发收益，不从损坏的旧字段推算时长', () => {
+    const store = withFarms(1);
+    const blob = serialize(store.getState());
+    const state = deserialize({ ...blob, state: { ...blob.state, lastSeenTimestamp: { valueOf: 1 } } });
+    expect(state.lastSeenTimestamp).toBe(0);
+    store.replaceState(state);
+    expect(store.settleOfflineReward(NOW)).toEqual({ hours: 0, towns: [] });
+    expect(store.settleOfflineReward(Number.NaN)).toEqual({ hours: 0, towns: [] });
+    expect(store.getResources().grain).toBe(1);
+  });
+});
 
 describe('settleOfflineReward（纯函数面）', () => {
   it('正常结算：2h 离线 = 产量 × (2/24) × decayFactor，gold 不在快照集不结算', () => {

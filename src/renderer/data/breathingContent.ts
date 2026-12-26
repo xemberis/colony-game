@@ -4,6 +4,8 @@
  * 报文(bulletin)：3-5 句，NPC 动态/民间传闻/将领消息。
  */
 
+import type { ResourceId } from './resourceRegistry';
+
 export type BreathingKind = 'toast' | 'bulletin';
 
 export interface BreathingEntry {
@@ -20,6 +22,7 @@ export type BreathingCondition =
   | { type: 'resource_high'; resource: string; threshold: number }
   | { type: 'population_ratio'; min?: number; max?: number }
   | { type: 'has_building'; defId: string }
+  | { type: 'building_produced'; defId: string; resource: ResourceId }
   | { type: 'npc_hostile' }
   | { type: 'npc_friendly' }
   | { type: 'crisis_active' }
@@ -33,7 +36,7 @@ export const BREATHING_TOASTS: BreathingEntry[] = [
   { id: 'bt_05', kind: 'toast', text: '朔风凛冽，民居升起炊烟。', condition: { type: 'season', season: 3 } },
   { id: 'bt_06', kind: 'toast', text: '有游商路过，带来远方消息。', condition: { type: 'always' } },
   { id: 'bt_07', kind: 'toast', text: '孩童们在祖庙前追逐嬉戏。', condition: { type: 'has_building', defId: 'bld_ancestor_shrine' } },
-  { id: 'bt_08', kind: 'toast', text: '铜冶坊的烟囱日夜不歇。', condition: { type: 'has_building', defId: 'bld_smithy' } },
+  { id: 'bt_08', kind: 'toast', text: '铜冶坊今日开炉，烟囱升起青烟。', condition: { type: 'building_produced', defId: 'bld_smithy', resource: 'bronze' } },
   { id: 'bt_09', kind: 'toast', text: '粮仓充盈，百姓安心。', condition: { type: 'resource_high', resource: 'grain', threshold: 100 } },
   { id: 'bt_10', kind: 'toast', text: '库银渐丰，可图远事。', condition: { type: 'resource_high', resource: 'gold', threshold: 80 } },
   { id: 'bt_11', kind: 'toast', text: '民力紧张，宜缓建新屋。', condition: { type: 'population_ratio', max: 0.2 } },

@@ -41,6 +41,40 @@ afterEach(() => {
 });
 
 describe('saveToSlot 写档失败不再静默（返回值语义）', () => {
+  it('先同步取得不可变 JSON，再异步写入，写入中切城与过日不影响已捕获数据', async () => {
+    const store = new GameStore(new EventEmitter(), {
+      grade: 3, gradeReached: 3, resources: { people: 40, grain: 500, wood: 300, gold: 150 },
+    });
+    expect(store.createTradeRoute({ fromId: 'capital', toId: 'mining_town', mode: 'caravan',
+      name: '运粮', outboundCargo: [{ resource: 'grain', amount: 40 }], returnCargo: [] })).toBe(true);
+    store.switchSettlement('mining_town');
+    const now = 1_800_000_000_000;
+    const expected = JSON.stringify(serialize({ ...store.getState(), lastSeenTimestamp: now }, now));
+    const snapshots = vi.spyOn(store, 'getState');
+    const stamp = vi.spyOn(Date, 'now').mockReturnValue(now);
+    let complete!: (ok: boolean) => void;
+    const api = vi.fn(() => new Promise<boolean>(resolve => { complete = resolve; }));
+    installApi(api);
+    const pending = saveToSlot('slot1', store, 'before');
+    expect(api).toHaveBeenCalledExactlyOnceWith('slot1', expected, 'before');
+    expect(snapshots).not.toHaveBeenCalled();
+    expect(store.getLastSeenTimestamp()).toBe(0);
+    store.switchSettlement('capital');
+    store.tickDay();
+    store.addResource('grain', 10);
+    stamp.mockReturnValue(now + 100);
+    complete(true);
+    await pending;
+    expect(store.getLastSeenTimestamp()).toBe(now + 100);
+    expect(api).toHaveBeenCalledExactlyOnceWith('slot1', expected, 'before');
+    const saved = deserialize(JSON.parse(expected));
+    expect(saved.currentDay).toBe(0);
+    expect(saved.activeSettlementId).toBe('mining_town');
+    expect(saved.resources.grain).toBe(460);
+    expect(saved.tradeRoutes[0]!.daysRemaining).toBe(4);
+    expect(store.getTradeRoutes()[0]!.daysRemaining).toBe(3);
+  });
+
   it('saveGame 返回 false → rejects SaveLoadError（原实现整行丢弃返回值，静默成功）', async () => {
     installApi(vi.fn().mockResolvedValue(false));
     await expect(saveToSlot('save_1', makeStore())).rejects.toBeInstanceOf(SaveLoadError);
@@ -58,7 +92,7 @@ describe('saveToSlot 写档失败不再静默（返回值语义）', () => {
     expect(api).toHaveBeenCalledTimes(1);
     const [slot, json] = api.mock.calls[0] as [string, string];
     expect(slot).toBe('save_1');
-    expect((JSON.parse(json) as { schemaVersion: number }).schemaVersion).toBe(9);
+    expect((JSON.parse(json) as { schemaVersion: number }).schemaVersion).toBe(13);
   });
 
   it('undefined（老 preload 未返回布尔）不得被误判为失败——只认严格 false', async () => {
@@ -137,7 +171,7 @@ describe('向后兼容：v8 老档字节仍可读出、缺省字段合理、回�
 
   it('老档回写仍是 schemaVersion 9、字段集不缩水（写档路径改动未碰格式）', () => {
     const again = serialize(restored);
-    expect(again.schemaVersion).toBe(9);
+    expect(again.schemaVersion).toBe(13);
     const oldKeys = Object.keys(
       (JSON.parse(V8_ON_DISK_FIXTURE) as { state: Record<string, unknown> }).state,
     ).sort();

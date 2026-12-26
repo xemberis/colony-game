@@ -57,10 +57,56 @@ describe('TutorialModal', () => {
     expect(modal.isVisible()).toBe(true);
   });
 
+  it('shows an actionable first move and dismisses through the actual start button', () => {
+    modal = new TutorialModal(scene, store);
+    const add = (scene as unknown as { add: { text: ReturnType<typeof vi.fn> } }).add;
+    const copy = add.text.mock.calls.map((call) => call[2]).join('\n');
+    expect(copy).toMatch(/左侧「建造」.*「农田」.*地图/);
+    expect(copy).toMatch(/顶栏.*「粮」.*「每日出入」/);
+    expect(copy).toMatch(/国格徽章.*「升格之途」/);
+    expect(copy).toMatch(/「档」.*手动存档.*不会自动保存/);
+    expect(copy).not.toContain('授田');
+
+    const { btnZone } = modal as unknown as { btnZone: FakeZone };
+    expect(btnZone.handlers.pointerdown).toBeTypeOf('function');
+    btnZone.handlers.pointerdown!();
+    expect(modal.isVisible()).toBe(false);
+    expect(store.getTutorialStepId()).toBeNull();
+  });
+
   it('opening pauses the store', () => {
     expect(store.isPaused()).toBe(false);
     modal = new TutorialModal(scene, store);
     expect(store.isPaused()).toBe(true);
+  });
+
+  it('uses Enter once, ignores composition/repeat and reacquires its pause after a reload', () => {
+    const keyboard = new EventEmitter();
+    Object.assign(scene, { input: { keyboard } });
+    modal = new TutorialModal(scene, store);
+    store.replaceState(structuredClone(store.getState()));
+    expect(store.hasPauseHolder('tutorial')).toBe(true);
+    keyboard.emit('keydown-ENTER', { repeat: true });
+    keyboard.emit('keydown-ENTER', { isComposing: true });
+    expect(modal.isVisible()).toBe(true);
+    keyboard.emit('keydown-ENTER', {});
+    expect(store.hasPauseHolder('tutorial')).toBe(false);
+    expect(store.getTutorialStepId()).toBeNull();
+    expect(modal.isVisible()).toBe(false);
+    modal.destroy();
+    expect(keyboard.listenerCount('keydown-ENTER')).toBe(0);
+  });
+
+  it('keeps wrapped steps above the footer and the start button', () => {
+    modal = new TutorialModal(scene, store);
+    const steps = modal['stepsText'] as unknown as ReturnType<typeof makeFakeTextSized>;
+    const footer = modal['footerText'] as unknown as ReturnType<typeof makeFakeTextSized>;
+    steps.displayHeight = 149;
+    modal.layout();
+    const stepsY = steps.setPosition.mock.lastCall![1];
+    const footerY = footer.setPosition.mock.lastCall![1];
+    expect(stepsY + steps.displayHeight).toBeLessThan(footerY);
+    expect(footerY + footer.displayHeight).toBeLessThan(modal['btnZone'].y);
   });
 
   it('clickStart() hides modal and clears tutorialStepId', () => {
@@ -150,13 +196,7 @@ describe('TutorialModal', () => {
     expect(store.isPaused()).toBe(false);
   });
 
-  // ---- c924-03：displayHeight 布局输入的哨兵（补 c923-02 登记的失明面，判据按磁盘实况收窄）----
-  // 上游建议「layout 后的 container y／面板高度随 displayHeight 变化」**在本模态根本不成立**：
-  // PANEL_HEIGHT 是常量 380（TutorialModal.ts:25），panelY 恒 210，displayHeight 进不去高度算式。
-  // 真正吃 displayHeight 的是 :213/:218 的 introY/stepsY 累加，故哨兵钉那两行＋一条**反向对照**
-  // （footerText 走 PANEL_HEIGHT 常量，与 displayHeight 无关）——变异夹具时前者红、后者不动，
-  // 证明断言盯的是 displayHeight 而不是"所有坐标都在动"。
-  it('布局哨兵：intro/steps 的 y 累加 displayHeight，footer 不随其变（夹具 22→其它值即红）', () => {
+  it('短文本沿用最小面板高度，intro/steps 按实高排列，footer 距按钮 8 像素', () => {
     modal = new TutorialModal(scene, store); // 默认 tutorialStepId=tut_welcome → openModal → layout()（:128）
     const t = modal as unknown as {
       titleText: ReturnType<typeof makeFakeTextSized>;
@@ -164,12 +204,10 @@ describe('TutorialModal', () => {
       stepsText: ReturnType<typeof makeFakeTextSized>;
       footerText: ReturnType<typeof makeFakeTextSized>;
     };
-    // panelX=423=floor((1366-520)/2)、panelY=210=floor((800-380)/2)、padding=24；夹具 displayHeight=22
-    // 反向对照放**最前**（理由：vitest 首个失败即中止本例，排前面才能在变异态下被执行到）——
-    // btnY=210+380-24-44=522、footer=btnY-22=500，算式全程不含 displayHeight。
-    expect(t.footerText.setPosition).toHaveBeenLastCalledWith(447, 500);
-    expect(t.titleText.setPosition).toHaveBeenLastCalledWith(447, 234);
-    expect(t.introText.setPosition).toHaveBeenLastCalledWith(447, 268); // 234 + titleH(22) + 12
-    expect(t.stepsText.setPosition).toHaveBeenLastCalledWith(447, 306); // 268 + introH(22) + 16
+    // panelY=254，btnY=478，footer=478-22-8。
+    expect(t.footerText.setPosition).toHaveBeenLastCalledWith(447, 448);
+    expect(t.titleText.setPosition).toHaveBeenLastCalledWith(447, 278);
+    expect(t.introText.setPosition).toHaveBeenLastCalledWith(447, 312); // 278 + titleH(22) + 12
+    expect(t.stepsText.setPosition).toHaveBeenLastCalledWith(447, 350); // 312 + introH(22) + 16
   });
 });

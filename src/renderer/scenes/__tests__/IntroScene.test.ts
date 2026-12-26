@@ -29,7 +29,8 @@ function allPlainMap(): WorldMap {
 
 function makeStore(): GameStore {
   const ee = new EventEmitter() as unknown as IEventEmitter;
-  return new GameStore(ee, { worldMap: allPlainMap() }, { policies: [], decrees: [] });
+  return new GameStore(ee, { worldMap: allPlainMap(), resources: { ...BALANCE.startingResources } },
+    { policies: [], decrees: [] });
 }
 
 /** 立邦就绪场景：registry 预置 store＋mode=story，输入框 node 置合法邦名，身份选 lord_minor。 */
@@ -63,6 +64,7 @@ describe('IntroScene 立邦真实链路', () => {
 
     expect(registryStore.get(REGISTRY_KEYS.countryName)).toBe('大夏');
     expect(registryStore.get(REGISTRY_KEYS.identity)).toBe('lord_minor');
+    expect(store.getState().founding).toEqual({ countryName: '大夏', identity: 'lord_minor' });
     expect(registryStore.get(REGISTRY_KEYS.introDone)).toBe(true);
     expect(modSpy).toHaveBeenCalledTimes(1);
     expect((modSpy.mock.calls[0]![0] as { id: string }).id).toBe('mod_intro_lord_minor');
@@ -108,10 +110,7 @@ describe('IntroScene 立邦真实链路', () => {
   // IntroScene.tryStart 的 story 接线序列 = startStoryMode → startStoryRosterNpcs；种子随机 startNewGameNpcs 只属 sandbox 分支。
   it('立国序列断言：story 立国后 mode/序章 flags/固定 roster 与池一致/故事资源覆盖沙盒基线，接线次序 story→roster', () => {
     const store = makeStore();
-    // 模拟 main.ts Slice E：沙盒基线先行发放，证故事表是真覆盖而非「初始恰好为 0」
-    for (const [id, amount] of Object.entries(BALANCE.startingResources)) {
-      if (amount && amount > 0) store.addResource(id as ResourceId, amount);
-    }
+    expect(store.getPopulationClasses().farmer).toBe(BALANCE.startingResources.people);
     const storySpy = vi.spyOn(store, 'startStoryMode');
     const rosterSpy = vi.spyOn(store, 'startStoryRosterNpcs');
     const npcsSpy = vi.spyOn(store, 'startNewGameNpcs');
@@ -144,6 +143,21 @@ describe('IntroScene 立邦真实链路', () => {
     // ④ 接线次序：startStoryMode 先于 startStoryRosterNpcs（同一 tryStart 序列内）；story 分支不走种子随机
     expect(storySpy.mock.invocationCallOrder[0]!).toBeLessThan(rosterSpy.mock.invocationCallOrder[0]!);
     expect(npcsSpy).not.toHaveBeenCalled();
+  });
+
+  it.each(['sandbox', 'story'] as const)('%s 初始户籍与库存同步，首日不被空户籍覆盖', mode => {
+    const store = makeStore();
+    const scene = makeReadyScene(store);
+    registryStore.set(REGISTRY_KEYS.gameMode, mode);
+    scene['tryStart']();
+    const start = (mode === 'story' ? STORY_BALANCE : BALANCE).startingResources;
+    expect(store.getPopulationClasses().farmer).toBe(start.people);
+    expect(store.hasLaborForPlacement(4)).toBe(true);
+    expect(store.getDailyRates().grain?.net).toBeLessThan(0);
+    store.tickDay();
+    expect(store.getResources().people).toBeGreaterThanOrEqual(start.people!);
+    expect(store.getResources().people).toBe(store.getPopulationClasses().farmer);
+    expect(store.getResources().grain).toBeLessThan(start.grain!);
   });
 
   // c1023-06 补面：sandbox 立国序列 = setMode('sandbox') → startNewGameNpcs（种子随机保留），roster 注入不触发。

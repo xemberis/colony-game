@@ -1,7 +1,6 @@
 // c921-01：只读存在性断言——逐键检查 ART_MANIFEST 的 path 是否真在 public/ 下。
 // 用法：cd D:\code\colony-game && npx tsx scripts/art-exists-check.mts（或 npm run art:exists-check）
-// 判据（c930-21 固化，rc 语义）：rc=0 ⇔ required:true 全在盘 且 无 orphan 磁盘件；
-//   unresolved 只落在 required:false（待补素材清单）时不算失败。pre-commit/CI 接入属排程域未做。
+// 必需文件缺失时失败。没有独立原画的建筑、额外的历史清单只在报告中列出。
 // c921-02 复用本脚本做转码后回归。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,7 +16,8 @@ const norm = (p: string) => p.replace(/^[\\/]+/, '').split(path.sep).join('/');
 const unresolved: Def[] = [];
 
 for (const a of manifest) {
-  const ok = fs.existsSync(path.join(PUB, norm(a.path)));
+  const info = fs.statSync(path.join(PUB, norm(a.path)), { throwIfNoEntry: false });
+  const ok = !!info?.isFile() && info.size > 0;
   if (!ok) unresolved.push(a);
   console.log((ok ? 'OK  ' : 'MISS') + '  ' + a.key.padEnd(28) + ' required=' + String(a.required).padEnd(5) + ' ' + norm(a.path));
 }
@@ -36,7 +36,7 @@ walk(path.join(PUB, 'art'));
 const orphans = diskArt.filter(f => !declared.has(f));
 
 const requiredKeys = manifest.filter(a => a.required);
-const requiredMissing = requiredKeys.filter(a => !fs.existsSync(path.join(PUB, norm(a.path))));
+const requiredMissing = unresolved.filter(a => a.required);
 
 console.log('');
 console.log('manifestKeys=' + manifest.length);

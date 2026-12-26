@@ -1,29 +1,40 @@
-/**
- * ProductionSystem — 每天结束时计算所有 working 建筑的产出 / 维护开销，
- * 应用 country_<resource>_output / country_<resource>_consumption modifier，
- * 返回当日资源 deltas（正为产出，负为消耗）。
- *
- * 公式（per resource）：
- *   net_output  = (Σ building.output[r].perDay over working buildings) × mul(country_<r>_output)
- *               + add(country_<r>_output)                    （add 是绝对增量，作用于总产出）
- *   net_upkeep  = (Σ building.upkeep[r] over working buildings) × mul(country_<r>_consumption)
- *               + add(country_<r>_consumption)
- *   delta[r]    = round(net_output - net_upkeep)
- *
- * 设计取舍：
- *   - 只对 status === 'working' 的建筑计入产出（'constructing' / 'paused' / 'derelict' 不产）
- *   - upkeep 应用到 consumption modifier；output 应用到 output modifier。两组分开。
- *   - 取整：分数累加器（Slice G hardening 落地）。每个资源维护小数残差（caller 持有），
- *     本 tick 的 effOutput-effUpkeep 加上残差后取整为 delta；剩下的小数留给下一 tick。
- *     这样 grain 产出 0.4 持续 5 天就会变成 deltaSequence [0, 1, 0, 1, 0]（不再永远是 0）。
- */
-
+import { BUILDINGS } from '../data/buildings';
+import { BUILDING_REGISTRY } from '../data/buildingRegistry';
 import { RESOURCE_IDS } from '../data/resourceRegistry';
 import type { ResourceId, ResourceBag, ModifierTargetKey } from '../data/resourceRegistry';
 import type { BuildingDef, BuildingInstance, ModifierInstance } from '../data/schema';
+import type { WorldMap } from '../data/mapSchema';
+import type { BuildingLogistics, RoadStatus } from './roadNetwork';
+import { computeTerrainOutputMul } from './terrainOutput';
 import { getAddDelta, getMulFactor } from './modifierAggregator';
 
+export interface ProductionContext {
+  /** Missing resource entries mean zero stock. */
+  resources?: Readonly<ResourceBag>;
+  worldMap?: WorldMap;
+  logistics?: readonly BuildingLogistics[];
+  /** Full recipe catalog keeps tiers stable when an upstream building is absent. */
+  definitions?: readonly BuildingDef[];
+  fractionalCarry?: Readonly<ResourceBag>;
+  /** Local biome affects output only; missing resource entries default to one. */
+  settlementBiomeMul?: Readonly<ResourceBag>;
+}
+
+export interface BuildingProductionDetail {
+  buildingIndex: number;
+  logisticsFactor: number;
+  roadStatus: RoadStatus;
+  inputSupplyRatio: number;
+  /** Severe shortage badge threshold: supply below 10%. */
+  shortageResource: ResourceId | null;
+  limitingResource: ResourceId | null;
+  actualOutput: ResourceBag;
+  actualConsumption: ResourceBag;
+}
+
 export interface ProductionTickResult {
+  /** Aligned with the input building array; inactive buildings have zero output. */
+  buildingDetails: BuildingProductionDetail[];
   /** 当日要应用到 GameState.resources 的 deltas（正/负皆有） */
   deltas: Partial<Record<ResourceId, number>>;
   /** 用于诊断 / UI 显示的明细：每种资源的 raw 总产出 / 总维护 */
@@ -78,6 +89,7 @@ export function computeAdjacencyMul(
   resource: ResourceId,
   allBuildings: readonly BuildingInstance[],
   defLookup: (id: string) => BuildingDef | undefined,
+  workingByType?: ReadonlyMap<string, readonly BuildingInstance[]>,
 ): { mul: number; activeRule: { partnerDefId: string; description: string } | null } {
   if (!selfDef.adjacencyBonus || selfDef.adjacencyBonus.length === 0) return { mul: 1, activeRule: null };
   let bestMul = 1;
@@ -88,7 +100,8 @@ export function computeAdjacencyMul(
     if (ruleMul <= bestMul) continue;
     // 寻找一个 working 的相邻 partner
     let hit = false;
-    for (const other of allBuildings) {
+    const candidates = workingByType ? workingByType.get(rule.partnerDefId) ?? [] : allBuildings;
+    for (const other of candidates) {
       if (other === self) continue;
       if (other.defId !== rule.partnerDefId) continue;
       if (other.status !== 'working') continue;
@@ -107,46 +120,164 @@ export function computeAdjacencyMul(
   return { mul: bestMul, activeRule: bestRule };
 }
 
-/**
- * 共享累加：扫所有 working 建筑，汇总每种资源的 raw 产出（含相邻加成与阶层需求折扣）
- * 与 raw 维护/原料消耗（不含 country modifier、不含人口口粮）。computeProductionTick 与
- * computeDailyRates 共用，保证两个口径永不分裂。
+/** Resolve producer dependencies by definition, independent of placement/list order.
+ * Cycles settle together from opening stock; their own output cannot bootstrap inputs.
+ */
+function recipeDepths(definitions: ReadonlyMap<string, BuildingDef>) {
+  const producers = new Map<ResourceId, Set<string>>();
+  for (const def of definitions.values()) {
+    for (const output of def.output) {
+      if (output.perDay <= 0) continue;
+      const ids = producers.get(output.resource) ?? new Set<string>();
+      ids.add(def.id);
+      producers.set(output.resource, ids);
+    }
+  }
+  const dependencies = new Map<string, Set<string>>();
+  const depth = new Map<string, number>();
+  for (const def of definitions.values()) {
+    const parents = new Set<string>();
+    for (const [r, amount] of Object.entries(def.consumes ?? {}) as [ResourceId, number][]) {
+      if (r === 'people' || amount <= 0) continue;
+      for (const id of producers.get(r) ?? []) if (id !== def.id) parents.add(id);
+    }
+    dependencies.set(def.id, parents);
+    depth.set(def.id, Object.values(def.consumes ?? {}).some(n => n > 0) ? 1 : 0);
+  }
+  const pending = new Set(definitions.keys());
+  while (pending.size > 0) {
+    const ready = [...pending].filter(id => [...dependencies.get(id)!].every(parent => !pending.has(parent)));
+    if (ready.length === 0) {
+      // Cycles share a later layer and may use opening stock, never their own output.
+      const cycleDepth = Math.max(0, ...depth.values()) + 1;
+      for (const id of pending) depth.set(id, cycleDepth);
+      break;
+    }
+    for (const id of ready) {
+      for (const parent of dependencies.get(id)!) depth.set(id, Math.max(depth.get(id)!, depth.get(parent)! + 1));
+      pending.delete(id);
+    }
+  }
+  return depth;
+}
+
+// The built-in recipe catalog is static. Custom recipes still resolve against their supplied definitions.
+const standardRecipeDepths = recipeDepths(BUILDING_REGISTRY);
+
+function productionLayers(
+  entries: { index: number; building: BuildingInstance; def: BuildingDef }[],
+  catalog?: readonly BuildingDef[],
+) {
+  let depth = standardRecipeDepths;
+  if (catalog !== BUILDINGS || entries.some(({ def }) => BUILDING_REGISTRY.get(def.id) !== def)) {
+    const definitions = new Map((catalog ?? []).map(def => [def.id, def]));
+    for (const { def } of entries) definitions.set(def.id, def);
+    depth = recipeDepths(definitions);
+  }
+  const layers = Array.from({ length: 1 + Math.max(0, ...depth.values()) }, (): typeof entries => []);
+  for (const entry of entries) {
+    const rank = depth.get(entry.def.id)!;
+    layers[rank]!.push(entry);
+  }
+  return layers;
+}
+
+/** Shared settlement for the tick and live rates. Only recipe inputs gate production;
+ * upkeep remains a fixed cost, even while a workshop lacks raw materials.
  */
 function accumulateRawProduction(
   buildings: readonly BuildingInstance[],
   defLookup: (defId: string) => BuildingDef | undefined,
   buildingFactor: (defId: string) => number,
-): { rawOutput: Partial<Record<ResourceId, number>>; rawUpkeep: Partial<Record<ResourceId, number>> } {
-  const rawOutput: Partial<Record<ResourceId, number>> = {};
-  const rawUpkeep: Partial<Record<ResourceId, number>> = {};
-
-  for (const b of buildings) {
-    if (b.status !== 'working') continue;
-    const def = defLookup(b.defId);
-    if (!def) continue; // 损坏数据：跳过，不让 NaN 污染整体
-
-    for (const o of def.output) {
-      const r = o.resource;
-      // v1.0 #3：相邻加成（如农田旁有水井 +30%）
-      const adj = computeAdjacencyMul(b, def, r, buildings, defLookup);
-      const cur = rawOutput[r] ?? 0;
-      rawOutput[r] = cur + o.perDay * adj.mul * buildingFactor(b.defId);
-    }
-    for (const id of RESOURCE_IDS) {
-      if (id === 'people') continue; // 民=占用制劳力，不作为消耗品 upkeep 扣减（否则人口被持续吃空）
-      const u = def.upkeep[id];
-      if (u === undefined || u <= 0) continue;
-      const cur = rawUpkeep[id] ?? 0;
-      rawUpkeep[id] = cur + u;
-    }
-    // B3：原料消耗（consumes）与维护合并进同一净额（麻→布、锡→青铜、铜金→礼器的链条输入）
-    for (const [rid, amount] of Object.entries(def.consumes ?? {}) as [ResourceId, number][]) {
-      if (amount === undefined || amount <= 0) continue;
-      const cur = rawUpkeep[rid] ?? 0;
-      rawUpkeep[rid] = cur + amount;
-    }
+  modifiers: readonly ModifierInstance[],
+  context: ProductionContext,
+  carry: Readonly<ResourceBag> = {},
+) {
+  const rawOutput: ResourceBag = {};
+  const rawUpkeep: ResourceBag = {};
+  const available: ResourceBag = {};
+  const buildingDetails: BuildingProductionDetail[] = buildings.map((_, buildingIndex) => ({
+    logisticsFactor: context.logistics?.[buildingIndex]?.logisticsFactor ?? 1,
+    roadStatus: context.logistics?.[buildingIndex]?.roadStatus ?? 'unrestricted',
+    buildingIndex, inputSupplyRatio: 0, shortageResource: null, limitingResource: null,
+    actualOutput: {}, actualConsumption: {},
+  }));
+  const workingByType = new Map<string, BuildingInstance[]>();
+  const entries = buildings.flatMap((building, index) => {
+    const def = building.status === 'working' ? defLookup(building.defId) : undefined;
+    if (!def) return [];
+    const group = workingByType.get(building.defId);
+    if (group) group.push(building);
+    else workingByType.set(building.defId, [building]);
+    return [{ index, building, def }];
+  });
+  for (const r of RESOURCE_IDS) {
+    const target = outputTargetFor(r);
+    const upkeepTarget = consumptionTargetFor(r);
+    // A negative carry or national output penalty offsets today's harvest before workshops draw on it.
+    // Clamp only when computing a supply ratio, after adding the preceding layers' output.
+    available[r] = (context.resources?.[r] ?? 0) + (carry[r] ?? 0)
+      + (target ? getAddDelta(target, modifiers) : 0)
+      - (upkeepTarget ? getAddDelta(upkeepTarget, modifiers) : 0);
   }
-  return { rawOutput, rawUpkeep };
+  const consumptionMul = (r: ResourceId) => {
+    const target = consumptionTargetFor(r);
+    return target ? getMulFactor(target, modifiers) : 1;
+  };
+  for (const layer of productionLayers(entries, context.definitions)) {
+    const demand: ResourceBag = {};
+    for (const { def } of layer) {
+      for (const [r, amount] of Object.entries(def.consumes ?? {}) as [ResourceId, number][]) {
+        if (r !== 'people' && amount > 0) demand[r] = (demand[r] ?? 0) + amount * consumptionMul(r);
+      }
+    }
+    // Snapshot ratios before any member settles: equal recipes get equal supply.
+    const ratios: ResourceBag = {};
+    for (const r of RESOURCE_IDS) {
+      if ((demand[r] ?? 0) > 0) ratios[r] = Math.min(1, Math.max(0, available[r] ?? 0) / demand[r]!);
+    }
+    const layerOutput: ResourceBag = {};
+    for (const { building, def, index } of layer) {
+      const detail = buildingDetails[index]!;
+      let ratio = 1;
+      let limiting: ResourceId | null = null;
+      for (const [r, amount] of Object.entries(def.consumes ?? {}) as [ResourceId, number][]) {
+        if (r !== 'people' && amount > 0 && (ratios[r] ?? 1) < ratio) {
+          ratio = ratios[r]!;
+          limiting = r;
+        }
+      }
+      detail.inputSupplyRatio = ratio;
+      detail.limitingResource = limiting;
+      detail.shortageResource = ratio < 0.1 ? limiting : null;
+      const terrainMul = context.worldMap
+        ? computeTerrainOutputMul(def, building.position.x, building.position.y, context.worldMap) : 1;
+      for (const output of def.output) {
+        const r = output.resource;
+        const amount = output.perDay * computeAdjacencyMul(building, def, r, buildings, defLookup, workingByType).mul
+          * buildingFactor(building.defId) * terrainMul * ratio * detail.logisticsFactor
+          * (context.settlementBiomeMul?.[r] ?? 1);
+        rawOutput[r] = (rawOutput[r] ?? 0) + amount;
+        const target = outputTargetFor(r);
+        const actual = amount * (target ? getMulFactor(target, modifiers) : 1);
+        detail.actualOutput[r] = (detail.actualOutput[r] ?? 0) + actual;
+        layerOutput[r] = (layerOutput[r] ?? 0) + actual;
+      }
+      for (const r of RESOURCE_IDS) {
+        if (r === 'people') continue;
+        const recipe = Math.max(0, def.consumes?.[r] ?? 0) * ratio;
+        const upkeep = Math.max(0, def.upkeep[r] ?? 0);
+        if (recipe === 0 && upkeep === 0) continue;
+        rawUpkeep[r] = (rawUpkeep[r] ?? 0) + recipe + upkeep;
+        const actual = (recipe + upkeep) * consumptionMul(r);
+        detail.actualConsumption[r] = actual;
+        available[r] = (available[r] ?? 0) - actual;
+      }
+    }
+    // A layer cannot consume its own newly created output.
+    for (const r of RESOURCE_IDS) available[r] = (available[r] ?? 0) + (layerOutput[r] ?? 0);
+  }
+  return { rawOutput, rawUpkeep, buildingDetails };
 }
 
 /**
@@ -161,9 +292,12 @@ export function computeProductionTick(
   prevCarry: Readonly<Partial<Record<ResourceId, number>>> = {},
   /** A2：按建筑阶层需求满足度给的产出系数（0.5..1）；缺省 1 = 不启用 */
   buildingFactor: (defId: string) => number = () => 1,
+  context: ProductionContext = {},
 ): ProductionTickResult {
   // 1) 累加 raw output / upkeep（不含 country modifier，但已应用相邻加成）
-  const { rawOutput, rawUpkeep } = accumulateRawProduction(buildings, defLookup, buildingFactor);
+  const { rawOutput, rawUpkeep, buildingDetails } = accumulateRawProduction(
+    buildings, defLookup, buildingFactor, modifiers, context, prevCarry,
+  );
 
   // 2) 对每种资源：计算 effective output / upkeep，得到 net delta（带分数累加器）
   const deltas: Partial<Record<ResourceId, number>> = {};
@@ -202,7 +336,7 @@ export function computeProductionTick(
     detail[r] = { rawOutput: ro, rawUpkeep: ru, net: intNet };
   }
 
-  return { deltas, detail, fractionalCarry };
+  return { deltas, detail, fractionalCarry, buildingDetails };
 }
 
 /** 便利函数：把 ProductionTickResult.deltas 加到一个现有 ResourceBag（用于 dry-run / UI 预览）。 */
@@ -250,8 +384,11 @@ export function computeDailyRates(
   modifiers: readonly ModifierInstance[],
   populationConsumption: PopulationDailyConsumption,
   buildingFactor: (defId: string) => number = () => 1,
+  context: ProductionContext = {},
 ): Partial<Record<ResourceId, DailyRateRow>> {
-  const { rawOutput, rawUpkeep } = accumulateRawProduction(buildings, defLookup, buildingFactor);
+  const { rawOutput, rawUpkeep } = accumulateRawProduction(
+    buildings, defLookup, buildingFactor, modifiers, context, context.fractionalCarry,
+  );
   const popConsumeOf: Partial<Record<ResourceId, number>> = {
     grain: populationConsumption.grain,
     cloth: populationConsumption.cloth,

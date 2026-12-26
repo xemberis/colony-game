@@ -5,6 +5,7 @@
 import { describe, expect, it } from 'vitest';
 import { deserialize, serialize } from '../saveLoad';
 import type { GameState } from '../gameStore';
+import { generateMap } from '../mapGen';
 
 function makeState(overrides: Record<string, unknown> = {}): GameState {
   return {
@@ -22,6 +23,7 @@ function makeState(overrides: Record<string, unknown> = {}): GameState {
     lastPlayerActionDay: 0,
     lastSeenTimestamp: 0,
     rngSeed: 42,
+    worldMap: generateMap({ width: 8, height: 8, seed: 42 }),
     paused: false,
     speed: 1,
     currentDay: 40,

@@ -50,6 +50,15 @@ export function resourceNodeColor(k: ResourceNodeKind): number {
   }
 }
 
+/** Same silhouettes on the map and in the legend; all vertices stay in the marker's original radius. */
+export function resourceNodePoints(kind: ResourceNodeKind, cx: number, cy: number, radius: number): { x: number; y: number }[] {
+  const offsets: ReadonlyArray<readonly [number, number]> = kind === 'forest_node' ? [[0, -1], [0.94, 0.70], [-0.94, 0.70]]
+    : kind === 'river_node' ? [[-0.52, -0.82], [0.52, -0.82], [0.82, -0.52], [0.82, 0.52],
+        [0.52, 0.82], [-0.52, 0.82], [-0.82, 0.52], [-0.82, -0.52]]
+      : [[0, -1], [1, 0], [0, 1], [-1, 0]];
+  return offsets.map(([x, y]) => ({ x: cx + x * radius, y: cy + y * radius }));
+}
+
 /** Tile rendering size in CSS pixels.
  *  v0.9 hotfix：16 → 24，应用户「像素太低看不清」。地图 80×80 在 24 下是 1920×1920，
  *  视口 mask 已在 v0.9 装好，超出部分被精确裁掉，不会渗到 HUD/侧栏。 */

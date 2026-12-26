@@ -1,4 +1,7 @@
 import { describe, it, expect } from 'vitest';
+import { EventEmitter } from 'eventemitter3';
+import { GameStore, STATE_EVENTS, type IEventEmitter } from '../gameStore';
+import type { ProductionTickResult } from '../productionSystem';
 import { computeProductionTick, applyDeltasToBag, computeDailyRates, formatRate } from '../productionSystem';
 import type { BuildingDef, BuildingInstance, ModifierInstance } from '../../data/schema';
 import type { ResourceId } from '../../data/resourceRegistry';
@@ -52,7 +55,7 @@ describe('computeProductionTick — output basics', () => {
   it('consumes 原料按栋数进净额（麻→布链）', () => {
     const loom = def('loom', [{ resource: 'cloth', perDay: 4 }]);
     loom.consumes = { hemp: 2 };
-    const result = computeProductionTick([inst('loom')], lookup([loom]), []);
+    const result = computeProductionTick([inst('loom')], lookup([loom]), [], {}, () => 1, { resources: { hemp: 2 } });
     expect(result.deltas.cloth).toBe(4);
     expect(result.deltas.hemp).toBe(-2);
   });
@@ -331,4 +334,127 @@ describe('applyDeltasToBag', () => {
     applyDeltasToBag(bag, { grain: 5 });
     expect(bag.grain).toBe(100);
   });
+});
+
+
+describe('M1-A rigid production chains', () => {
+  const producer = def('hemp_field', [{ resource: 'hemp', perDay: 2 }]);
+  const loom = { ...def('loom', [{ resource: 'cloth', perDay: 4 }]), consumes: { hemp: 2 } };
+  const rite = { ...def('rite', [{ resource: 'rite', perDay: 2 }]), consumes: { cloth: 4, gold: 1 } };
+
+  it('empty upstream stock really stops production and input consumption', () => {
+    const result = computeProductionTick([inst('loom')], lookup([loom]), []);
+    expect(result.deltas).toEqual({});
+    expect(result.buildingDetails[0]).toMatchObject({
+      inputSupplyRatio: 0, shortageResource: 'hemp', actualConsumption: {},
+    });
+  });
+
+  it('same-day producers feed all downstream layers regardless of input order', () => {
+    const result = computeProductionTick([inst('rite'), inst('loom'), inst('hemp_field')],
+      lookup([producer, loom, rite]), [], {}, () => 1, { resources: { gold: 1 } });
+    expect(result.deltas.rite).toBe(2);
+    expect(result.deltas.gold).toBe(-1);
+    expect(result.deltas.hemp ?? 0).toBe(0);
+    expect(result.deltas.cloth ?? 0).toBe(0);
+    expect(result.buildingDetails.every(b => b.inputSupplyRatio === 1)).toBe(true);
+  });
+
+  it('competing workshops share material proportionally without list-order priority', () => {
+    const result = computeProductionTick([inst('loom'), inst('loom')], lookup([loom]), [],
+      {}, () => 1, { resources: { hemp: 2 } });
+    expect(result.buildingDetails.map(b => b.inputSupplyRatio)).toEqual([0.5, 0.5]);
+    expect(result.buildingDetails.map(b => b.actualOutput.cloth)).toEqual([2, 2]);
+    expect(result.buildingDetails.map(b => b.shortageResource)).toEqual([null, null]);
+    expect(result.deltas).toEqual({ hemp: -2, cloth: 4 });
+  });
+
+  it('the scarcest recipe input limits both output and every input consumed', () => {
+    const result = computeProductionTick([inst('rite')], lookup([rite]), [], {}, () => 1,
+      { resources: { cloth: 20, gold: 0.05 } });
+    expect(result.buildingDetails[0]!.inputSupplyRatio).toBeCloseTo(0.05);
+    expect(result.buildingDetails[0]!.shortageResource).toBe('gold');
+    expect(result.buildingDetails[0]!.actualConsumption.cloth).toBeCloseTo(0.2);
+    expect(result.buildingDetails[0]!.actualConsumption.gold).toBeCloseTo(0.05);
+    expect(result.buildingDetails[0]!.actualOutput.rite).toBeCloseTo(0.1);
+  });
+
+  it('only flags shortages strictly below ten percent supply', () => {
+    const atThreshold = computeProductionTick([inst('loom')], lookup([loom]), [], {}, () => 1,
+      { resources: { hemp: 0.2 } });
+    expect(atThreshold.buildingDetails[0]).toMatchObject({ inputSupplyRatio: 0.1, shortageResource: null });
+  });
+
+  it('production modifiers affect the same-day stock available downstream', () => {
+    const farm = def('farm', [{ resource: 'grain', perDay: 2 }]);
+    const brewer = { ...def('brewer', [{ resource: 'cloth', perDay: 4 }]), consumes: { grain: 4 } };
+    const modifiers: ModifierInstance[] = [{
+      id: 'double', name: '', category: 'economy', stackable: true,
+      effects: [{ target: 'country_grain_output', op: 'mul', value: 2 }],
+      visualBadge: null, remainingDays: -1, description: '', descPlain: '',
+    }];
+    const result = computeProductionTick([inst('brewer'), inst('farm')], lookup([farm, brewer]), modifiers);
+    expect(result.buildingDetails[0]!.inputSupplyRatio).toBe(1);
+    expect(result.deltas.cloth).toBe(4);
+    expect(result.deltas.grain ?? 0).toBe(0);
+    const penalty: ModifierInstance = { ...modifiers[0]!, effects: [{ target: 'country_grain_output', op: 'add', value: -1 }] };
+    const short = computeProductionTick([inst('brewer'), inst('farm')], lookup([farm, brewer]), [penalty]);
+    expect(short.buildingDetails[0]!.inputSupplyRatio).toBe(0.25);
+    expect(short.deltas).toEqual({ cloth: 1 });
+  });
+
+  it('live rates use the same shortage and consumption as settlement', () => {
+    const context = { resources: { hemp: 1 } };
+    const result = computeProductionTick([inst('loom')], lookup([loom]), [], {}, () => 1, context);
+    const rates = computeDailyRates([inst('loom')], lookup([loom]), [],
+      { grain: 0, cloth: 0, bronze: 0, gold: 0 }, () => 1, context);
+    expect(rates.cloth?.produced).toBe(result.buildingDetails[0]!.actualOutput.cloth);
+    expect(rates.hemp?.consumed).toBe(result.buildingDetails[0]!.actualConsumption.hemp);
+  });
+
+  it('absent catalog producers keep competing consumers in the same tier', () => {
+    const charcoal = { ...def('kiln', [{ resource: 'charcoal', perDay: 3 }]), consumes: { wood: 6 } };
+    const potter = { ...def('potter', [{ resource: 'cloth', perDay: 2 }]), consumes: { charcoal: 1 } };
+    const forge = { ...def('forge', [{ resource: 'bronze', perDay: 2 }]), consumes: { charcoal: 1, tin: 1 } };
+    const mine = def('mine', [{ resource: 'tin', perDay: 1 }]);
+    const catalog = [charcoal, potter, forge, mine];
+    const result = computeProductionTick([inst('potter'), inst('forge'), inst('mine')], lookup(catalog),
+      [], {}, () => 1, { resources: { charcoal: 1 }, definitions: catalog });
+    expect(result.buildingDetails.map(b => b.inputSupplyRatio)).toEqual([0.5, 0.5, 1]);
+    expect(result.deltas.charcoal).toBe(-1);
+  });
+
+  it('recipe cycles cannot create their own first input from an empty stockpile', () => {
+    const a = { ...def('a', [{ resource: 'hemp', perDay: 2 }]), consumes: { cloth: 1 } };
+    const b = { ...def('b', [{ resource: 'cloth', perDay: 2 }]), consumes: { hemp: 1 } };
+    const result = computeProductionTick([inst('a'), inst('b')], lookup([a, b]), []);
+    expect(result.deltas).toEqual({});
+    expect(result.buildingDetails.map(b => b.inputSupplyRatio)).toEqual([0, 0]);
+  });
+});
+
+
+it('GameStore.tickDay gates actual workshop output against live stock', () => {
+  const emitter = new EventEmitter();
+  const results: ProductionTickResult[] = [];
+  emitter.on(STATE_EVENTS.PRODUCTION_TICK, result => results.push(result));
+  const store = new GameStore(emitter as unknown as IEventEmitter, {
+    buildings: [inst('bld_loom_house')],
+    resources: { hemp: 0, grain: 100, people: 20, gold: 100 },
+  });
+  expect(store.getDailyRates().cloth?.produced ?? 0).toBe(0);
+  expect(store.getProductionForecast().buildingDetails[0]?.shortageResource).toBe('hemp');
+  store.tickDay();
+  expect(results).toHaveLength(1);
+  expect(results[0]!.buildingDetails[0]).toMatchObject({
+    inputSupplyRatio: 0, shortageResource: 'hemp',
+  });
+  expect(store.getState().resources.cloth ?? 0).toBe(0);
+  store.addResource('hemp', 1);
+  expect(store.getProductionForecast().buildingDetails[0]?.inputSupplyRatio).toBe(0.5);
+  expect(store.getDailyRates().cloth!.produced).toBeGreaterThan(0);
+  store.tickDay();
+  expect(results[1]!.buildingDetails[0]!.inputSupplyRatio).toBe(0.5);
+  expect(results[1]!.buildingDetails[0]!.actualConsumption.hemp).toBe(1);
+  expect(store.getState().resources.hemp).toBe(0);
 });

@@ -64,15 +64,15 @@ describe('断链消息与 future-version 消息字段口径一致', () => {
   it('future-version 既有格式一字不回退（saveLoadIo.test.ts:46 依赖其前缀）', () => {
     // c1006-03：SaveLoadError 消息前缀化（[saveLoad] 横幅）——正则子串锚
     // （saveLoadIo.test.ts:46 /future schema version/）不受影响，逐字锚随前缀同步。
-    expect(futureMessage(10)).toBe(
-      `[saveLoad] Save created with future schema version 10 (current: ${SAVE_SCHEMA_VERSION})`,
+    expect(futureMessage(SAVE_SCHEMA_VERSION + 1)).toBe(
+      `[saveLoad] Save created with future schema version ${SAVE_SCHEMA_VERSION + 1} (current: ${SAVE_SCHEMA_VERSION})`,
     );
   });
 
   it('两处消息字段顺序一致：主句报该档，括号收尾报 current', () => {
     const pair: ReadonlyArray<readonly [string, string]> = [
       [gapMessage({ schemaVersion: 5.5, state: { rngSeed: 1, speed: 1 } }), '5.5'],
-      [futureMessage(10), '10'],
+      [futureMessage(SAVE_SCHEMA_VERSION + 1), String(SAVE_SCHEMA_VERSION + 1)],
     ];
     for (const [msg, origin] of pair) {
       const originAt = msg.indexOf(`schema version ${origin}`);
@@ -85,7 +85,7 @@ describe('断链消息与 future-version 消息字段口径一致', () => {
 });
 
 describe('消息拼装静态模板判据（判别性场景只能静态钉）', () => {
-  const src = readFileSync('src/renderer/state/saveLoad.ts', 'utf8');
+  const src = readFileSync('src/renderer/state/saveLoad.ts', 'utf8').replace(/\r\n/g, '\n');
   const start = src.indexOf('function runMigrations');
   const end = src.indexOf('\n}\n', start);
   if (start === -1 || end === -1) throw new Error('runMigrations not found in saveLoad.ts');

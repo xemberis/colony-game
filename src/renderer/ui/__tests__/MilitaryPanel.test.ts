@@ -14,6 +14,7 @@ import type { WorldMap } from '../../data/mapSchema';
 import { EXPEDITION_DAYS, UNIT_DEFS } from '../../data/military';
 import { computeGrainCost } from '../../state/militarySystem';
 import { MilitaryPanel } from '../MilitaryPanel';
+import { COLORS_HEX } from '../palette';
 import { makeFakeGraphics, makeFakeScene, makeFakeText } from './fakeScene';
 
 // ---- 夹具层（c927-75）-----------------------------------------------------
@@ -140,6 +141,32 @@ describe('MilitaryPanel 夹具批一（c927-75）：真构造与真路径开关'
     expect(internals.closeZone.setSize).toHaveBeenLastCalledWith(32, 32); // layout 的 ✕ 命中区常量
   });
 
+  it('keeps the target and moves its controls when an open panel is resized', () => {
+    const { scene, store, panel, internals } = makeRig();
+    const makeZone = scene.add.zone;
+    scene.add.zone = (x: number, y: number, w: number, h: number) =>
+      makeZone().setPosition(x, y).setSize(w, h);
+    store.startNewGameNpcs(7);
+    panel.open();
+    const find = (text: string) => internals.dynBtns.find((entry: { txt: { text: string } }) => entry.txt.text === text);
+    find('▶').zone.handlers.pointerup();
+    const old = find('◀');
+    const target = internals.targetIdx;
+    const day = store.getCurrentDay();
+    const res = store.getResources();
+
+    scene.scale.width += 160;
+    scene.scale.height += 180;
+    panel.layout();
+    const next = find('◀');
+    expect([next.zone.x - old.zone.x, next.zone.y - old.zone.y]).toEqual([80, 90]);
+    expect(old.zone.destroy).toHaveBeenCalledOnce();
+    expect(internals.targetIdx).toBe(target);
+    expect(store.hasPauseHolder('military')).toBe(true);
+    expect(store.getCurrentDay()).toBe(day);
+    expect(store.getResources()).toEqual(res);
+  });
+
   it('真路径：点 ✕ zone 的 pointerup → 面板关闭并释放时停；关闭态重放不复活也不多还；遮罩 zone 同效', () => {
     const { store, panel, internals } = makeRig();
 
@@ -172,28 +199,37 @@ describe('MilitaryPanel 夹具批一（c927-75）：真构造与真路径开关'
 
 // ---- c930-16 立绘面收口（本地可控 textures，共享件零改动）----
 describe('c930-16 立绘面收口（本地可控 textures）', () => {
-  it('将领画廊分支：textures.exists=true ⇒ portrait 走 add.image+setScale（非缺图回退 graphics）', () => {
+  it('centers portraits without stretching and uses readable text on the dark gallery', () => {
     const { scene, store, panel, internals } = makeRig();
     (scene as unknown as Record<string, unknown>).textures = {
       exists: vi.fn((k: string) => k.startsWith('portrait_')),
-      get: vi.fn(() => ({ getSourceImage: () => ({ width: 64, height: 96 }) })),
+      get: vi.fn(() => ({ getSourceImage: () => ({ width: 720, height: 1280 }) })),
     };
     // 主班修复（TS2322）：原类型 Record<string, ReturnType<typeof vi.fn>> 与 vi.fn(() => im)
     // 推得的 Mock<[], Record<string, unknown>> 不兼容。本处只用 add.image 换一个替身，
     // 放宽成可调用签名即可，断言面（下方 extras 检查）不受影响。
     const addAny = (scene as unknown as { add: Record<string, (...args: unknown[]) => unknown> }).add;
-    addAny.image = vi.fn(() => {
-      const im: Record<string, unknown> = {};
+    const makeImage = vi.fn(() => {
+      const im: Record<string, ReturnType<typeof vi.fn>> = {};
       for (const meth of ['setOrigin', 'setScale', 'setVisible', 'setDepth', 'setPosition', 'destroy']) {
         im[meth] = vi.fn().mockReturnThis();
       }
       im.setScale = vi.fn().mockReturnThis();
       return im;
     });
-    store.recruitGeneral('gen_pei_shao');
-    panel.open(); // refresh 有 isOpen 闸（:147），先开门再刷
-    internals.refresh(); // 画廊环吃 getGenerals()＝裴绍 ⇒ 走 portrait 分支
-    const extras = internals.extras as Array<Record<string, unknown>>;
-    expect(extras.some((x) => typeof x.setScale === 'function')).toBe(true); // 立绘 image 入列
+    addAny.image = makeImage;
+    store.addResource('gold', 40);
+    expect(store.recruitGeneral('gen_pei_shao')).toBe(true);
+    panel.open();
+    const instance = makeImage.mock.results[0]?.value;
+    expect(instance?.setOrigin).toHaveBeenCalledWith(0.5, 0.5);
+    expect(instance?.setScale).toHaveBeenCalledWith(75 / 1280);
+    expect(internals.extras).toContain(instance);
+
+    const addText = (scene.add as unknown as { text: ReturnType<typeof vi.fn> }).text;
+    const label = addText.mock.calls.find(([, , text]) => text === '裴绍');
+    const stats = addText.mock.calls.find(([, , text]) => typeof text === 'string' && text.startsWith('指15'));
+    expect(label?.[3]).toMatchObject({ color: COLORS_HEX.PAPER });
+    expect(stats?.[3]).toMatchObject({ color: COLORS_HEX.PAPER_DIM });
   });
 });

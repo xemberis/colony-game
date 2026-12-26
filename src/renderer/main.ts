@@ -12,7 +12,6 @@ import type { IEventEmitter } from './state/gameStore';
 import { BuildMode } from './state/buildMode';
 import { POLICIES, EVENTS, DECREES, validateStaticData } from './data';
 import { BALANCE } from './data/balanceConfig';
-import type { ResourceId } from './data/resourceRegistry';
 import { REGISTRY_KEYS, registrySet } from './ui/registry';
 import { installErrorBoundary } from './data/ErrorBoundary';
 
@@ -160,7 +159,9 @@ validateStaticData();
 
 // Slice D/E/F：把 GameStore + BuildMode 单例放到 game.registry，供所有 scene 取用
 const emitter = new EventEmitter() as unknown as IEventEmitter;
-const store = new GameStore(emitter, undefined, {
+// 构造时同时初始化库存、王都与人口阶层。事后逐项加库存会漏掉初始农户，
+// 造成开局无口粮消耗、第一天又按空户籍把人口覆盖掉。
+const store = new GameStore(emitter, { resources: { ...BALANCE.startingResources } }, {
   policies: POLICIES,
   events: EVENTS,
   decrees: DECREES,
@@ -171,10 +172,3 @@ registrySet(game.registry, REGISTRY_KEYS.buildMode, buildMode);
 
 // 开局暂停：新游戏时暂停等玩家第一次操作；autoUnpause 会在首次 placeBuilding/adoptPolicy/setSpeed 时恢复
 store.setPaused(true);
-
-// Slice E：一次性初始资源（数值集中在 balanceConfig.BALANCE.startingResources）。
-// 放在这里而不是 GameScene.create 里：scene 重启或 STATE_REPLACED 加载存档不会再次触发，
-// 避免污染玩家的合法存档（包括资源恰好为 0 的临时存档）。
-for (const [id, amount] of Object.entries(BALANCE.startingResources)) {
-  if (amount && amount > 0) store.addResource(id as ResourceId, amount);
-}

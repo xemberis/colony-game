@@ -34,7 +34,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
-import { ART_MANIFEST, EVENT_ART, SCATTER_ART, TERRAIN_ART, eventArtUrl, getBootLoadList } from '../src/renderer/data/artManifest';
+import { ART_MANIFEST, DECISION_PAPER_ART, FRONTIER_TITLE_ART, EVENT_ART, SCATTER_ART, TERRAIN_ART, eventArtUrl, getBootLoadList } from '../src/renderer/data/artManifest';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const GUARD_TEST = join(ROOT, 'src', 'renderer', 'data', '__tests__', 'bootLoadList.test.ts');
@@ -43,9 +43,9 @@ type Def = { key: string; path: string; category: string; required: boolean };
 const manifest = ART_MANIFEST as Def[];
 const manifestKeys = new Set(manifest.map((a) => a.key));
 
-// boot 加载面：按 BootScene.preload 的原文复刻这五个源（与 c922-04 守卫同口径的复刻，
-// 复刻风险与交叉核对见下方 X1——不要在这里"顺手补第六源"，音频面不在 ART_MANIFEST 语义内）。
+// 两个场景分别加载纸底和首页图。按实际加载项核对，不把 UI_ART 中未来的占位项当成已加载。
 const LOAD_SOURCES: Array<{ site: string; items: Array<{ key: string; url: string }> }> = [
+  { site: 'UI: BootScene and ModeSelectScene', items: [DECISION_PAPER_ART, FRONTIER_TITLE_ART].map(a => ({ key: a.key, url: a.path })) },
   { site: 'building: getBootLoadList(building)', items: getBootLoadList('building') },
   { site: 'terrain: TERRAIN_ART 直取 asset.path', items: TERRAIN_ART.map((a) => ({ key: a.key, url: a.path })) },
   { site: 'scatter: SCATTER_ART 直取 asset.path（c1023-10 权威化）', items: SCATTER_ART.map((a) => ({ key: a.key, url: a.path })) },
@@ -97,6 +97,8 @@ console.log(`   未解释单边 n=${unexplainedLoaded.length} ${JSON.stringify(u
 console.log(`   注册例外本次未见于加载面 n=${registeredButAbsent.length} ${JSON.stringify(registeredButAbsent)}`);
 
 const problems: string[] = [];
+if (consumed.size !== scriptTotal) problems.push('不同加载项使用了相同的 key');
+if (manifestKeys.size !== manifest.length) problems.push('ART_MANIFEST 含有重复的 key');
 if (declaredNotLoaded.length) problems.push(`A 向死项 ${declaredNotLoaded.length} 条：manifest 有键却无加载源消费`);
 if (unexplainedLoaded.length) problems.push(`B 向未解释单边 ${unexplainedLoaded.length} 条：加载了但 ART_MANIFEST 无登记`);
 if (registeredButAbsent.length) problems.push(`注册例外失配 ${registeredButAbsent.length} 条：scatter 集合里有键却没被加载`);

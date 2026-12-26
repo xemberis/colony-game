@@ -43,7 +43,7 @@ describe('GameScene 生命周期 characterization', () => {
     expect(SOURCE).toContain('store.on(STATE_EVENTS.BUILDING_UPGRADED, this.upgradedListener)');
   });
 
-  it('shutdown：store.off 反注册 10 个事件（9 订阅 + SEASON_TICK；c1002-25 +DECREE_STALLED）', () => {
+  it('shutdown：store.off 完整反注册建筑、预估与剧情事件', () => {
     const scene = makeScene() as unknown as Record<string, unknown>;
     const offs: string[] = [];
     const store = {
@@ -55,8 +55,11 @@ describe('GameScene 生命周期 characterization', () => {
     (scene as unknown as { shutdown: () => void }).shutdown();
 
     const expected = [
+      STATE_EVENTS.ROAD_CHANGED,
       STATE_EVENTS.BUILDING_PLACED, STATE_EVENTS.BUILDING_COMPLETED, STATE_EVENTS.BUILDING_REMOVED,
-      STATE_EVENTS.STATE_REPLACED, STATE_EVENTS.PANEL_COLLAPSED_CHANGED, STATE_EVENTS.BUILDING_UPGRADED,
+      STATE_EVENTS.BLUEPRINT_PLACED, STATE_EVENTS.BLUEPRINT_BATCH_FINISHED, STATE_EVENTS.BUILDING_RELOCATED, STATE_EVENTS.RESOURCES_CHANGED, STATE_EVENTS.DAY_TICK,
+      STATE_EVENTS.STATE_REPLACED, STATE_EVENTS.SETTLEMENT_SWITCHED, STATE_EVENTS.SETTLEMENT_UNLOCKED,
+      STATE_EVENTS.PANEL_COLLAPSED_CHANGED, STATE_EVENTS.BUILDING_UPGRADED,
       STATE_EVENTS.STORY_UNIFIED, STATE_EVENTS.STORY_ENDING, STATE_EVENTS.SEASON_TICK,
       STATE_EVENTS.DECREE_STALLED, // c1002-25：朝令停滞 toast 反馈接线（第 10 订阅）
     ];
@@ -81,5 +84,41 @@ describe('GameScene 生命周期 characterization', () => {
     (scene as unknown as { shutdown: () => void }).shutdown();
     expect(off).toHaveBeenCalledTimes(1);
     expect(scene['offBuildModeChange']).toBeNull();
+  });
+});
+
+
+describe('GameScene settlement switch', () => {
+  it('disposes the old map, cancels previews and dragging, then builds the active map', () => {
+    const scene = makeScene() as unknown as Record<string, any>;
+    const oldMap = { destroy: vi.fn(), setHoverPreview: vi.fn(), setRoadPreview: vi.fn() };
+    const store = {};
+    scene.store = store;
+    scene.mapRenderer = oldMap;
+    scene.buildMode = { cancel: vi.fn() };
+    scene.buildingPopover = { hide: vi.fn() };
+    scene.createMapRenderer = vi.fn();
+    scene.clearPreview = vi.fn();
+    scene.roadStart = { x: 1, y: 1 };
+    scene.isPanning = scene.isLeftPanning = scene.leftPanDragging = true;
+    scene.selectedLogisticsHub = true;
+    scene.forecastDirty = false;
+    scene.settlementSwitchedListener({ from: 'capital', to: 'mining_town' });
+    expect(scene.buildMode.cancel).toHaveBeenCalledOnce();
+    expect(scene.buildingPopover.hide).toHaveBeenCalledOnce();
+    expect(scene.clearPreview).toHaveBeenCalledOnce();
+    expect(oldMap.destroy).toHaveBeenCalledOnce();
+    expect(scene.createMapRenderer).toHaveBeenCalledWith(store);
+    expect(scene.roadStart).toBeNull();
+    expect(scene.isPanning || scene.isLeftPanning || scene.leftPanDragging || scene.selectedLogisticsHub).toBe(false);
+    expect(scene.forecastDirty).toBe(true);
+  });
+  it('announces a newly unlocked settlement', () => {
+    const scene = makeScene() as unknown as Record<string, any>;
+    const show = vi.fn();
+    scene.registry = { get: (key: string) => key === REGISTRY_KEYS.toast ? { show } : undefined };
+    scene.store = { getSettlements: () => [{ id: 'mining_town', name: '山野矿邑' }] };
+    scene.settlementUnlockedListener({ id: 'mining_town' });
+    expect(show).toHaveBeenCalledWith('新邑开辟：山野矿邑，可在顶栏切换', 'info');
   });
 });

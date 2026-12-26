@@ -17,7 +17,7 @@ describe('n916d-23 artManifest 建筑条项资源解析', () => {
   it('① BUILDING_ART 全部条项经复用表后均可解析（0 缺图）', () => {
     const missing = BUILDING_ART.map(a => a.key).filter(key => !resolvable(key));
     expect(missing).toEqual([]);
-    expect(BUILDING_ART.length).toBe(35);
+    expect(BUILDING_ART.length).toBe(43);
   });
 
   it('② 复用表目标贴图实存（同族等价，不新增资产）', () => {
@@ -33,7 +33,16 @@ describe('n916d-23 artManifest 建筑条项资源解析', () => {
     const broken = list.filter(item => !existsSync(resolve(process.cwd(), 'public', item.url)));
     expect(broken).toEqual([]);
     // c921-02：URL 模板随整批转码改指 .webp（复用目标本身也已转码；原 png 已按授权删除，回滚件在 D:/attic/colony-art-backup-20260920/）
-    expect(list.find(item => item.key === 'bld_tin_mine')?.url).toBe('art/buildings/bld_quarry.webp');
-    expect(list.find(item => item.key === 'bld_hemp_field')?.url).toBe('art/buildings/bld_mulberry_grove.webp');
+    expect(list.find(item => item.key === 'bld_tin_mine')?.url).toBe('art/buildings/bld_tin_mine.webp');
+    expect(list.find(item => item.key === 'bld_hemp_field')?.url).toBe('art/buildings/bld_hemp_field.webp');
+    expect(list.find(item => item.key === 'bld_charcoal_kiln')?.url).toBe('art/buildings/bld_charcoal_kiln.webp');
+    expect(list.find(item => item.key === 'bld_pottery_kiln')?.url).toBe('art/buildings/bld_pottery_kiln.webp');
+    expect(list.find(item => item.key === 'bld_ward_arch')?.url).toBe('art/buildings/bld_ward_arch.webp');
+    expect(list.find(item => item.key === 'bld_stone_plaza')?.url).toBe('art/buildings/bld_stone_plaza.webp');
+    expect(list.find(item => item.key === 'bld_willow_pavilion')?.url).toBe('art/buildings/bld_willow_pavilion.webp');
+    expect(list.find(item => item.key === 'bld_bamboo_garden')?.url).toBe('art/buildings/bld_bamboo_garden.webp');
+    expect(list.find(item => item.key === 'bld_brewery')?.url).toBe('art/buildings/bld_brewery.webp');
+    expect(list.find(item => item.key === 'bld_tile_house')?.url).toBe('art/buildings/bld_tile_house.webp');
+    expect(list.find(item => item.key === 'bld_manor')?.url).toBe('art/buildings/bld_manor.webp');
   });
 });

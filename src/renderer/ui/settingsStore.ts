@@ -18,8 +18,8 @@ function load(): AudioSettings {
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<AudioSettings>;
       cache = {
-        bgmVolume: clamp(parsed.bgmVolume ?? DEFAULTS.bgmVolume),
-        sfxVolume: clamp(parsed.sfxVolume ?? DEFAULTS.sfxVolume),
+        bgmVolume: clamp(parsed.bgmVolume, DEFAULTS.bgmVolume),
+        sfxVolume: clamp(parsed.sfxVolume, DEFAULTS.sfxVolume),
         muted: typeof parsed.muted === 'boolean' ? parsed.muted : DEFAULTS.muted,
       };
       return cache;
@@ -33,7 +33,8 @@ function persist(): void {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(cache)); } catch { /* quota/disabled */ }
 }
 
-function clamp(v: number): number {
+function clamp(v: unknown, fallback: number): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
   return Math.max(0, Math.min(100, Math.round(v)));
 }
 
@@ -42,22 +43,26 @@ export function getAudioSettings(): AudioSettings {
 }
 
 export function setBgmVolume(v: number): void {
-  load();
-  cache!.bgmVolume = clamp(v);
-  persist();
-  notify();
+  setVolume('bgmVolume', v);
 }
 
 export function setSfxVolume(v: number): void {
-  load();
-  cache!.sfxVolume = clamp(v);
+  setVolume('sfxVolume', v);
+}
+
+function setVolume(key: 'bgmVolume' | 'sfxVolume', value: number): void {
+  const current = load();
+  const next = clamp(value, current[key]);
+  if (current[key] === next) return;
+  current[key] = next;
   persist();
   notify();
 }
 
 export function setMuted(m: boolean): void {
-  load();
-  cache!.muted = m;
+  const current = load();
+  if (current.muted === m) return;
+  current.muted = m;
   persist();
   notify();
 }

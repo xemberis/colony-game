@@ -28,6 +28,21 @@ export class WorldMapAccessor {
     return true;
   }
 
+  getRoad(x: number, y: number): 0 | 1 | 2 {
+    if (!this.inBounds(x, y)) return 0;
+    const value = this.map.roads?.[y * this.map.width + x];
+    return value === 1 || value === 2 ? value : 0;
+  }
+
+  hasRoad(x: number, y: number, w = 1, h = 1): boolean {
+    for (let dy = 0; dy < h; dy++) {
+      for (let dx = 0; dx < w; dx++) {
+        if (this.getRoad(x + dx, y + dy) !== 0) return true;
+      }
+    }
+    return false;
+  }
+
   getDimensions(): { width: number; height: number } {
     return { width: this.map.width, height: this.map.height };
   }

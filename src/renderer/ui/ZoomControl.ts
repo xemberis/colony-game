@@ -3,6 +3,7 @@ import { COLORS, COLORS_HEX, FONTS, UI } from './palette';
 import type { GameStore } from '../state/gameStore';
 import { STATE_EVENTS } from '../state/gameStore';
 import { MAP_ZOOM_STEP_FACTOR, type MapRenderer } from '../render/MapRenderer';
+import { bindPanelClick } from './panelClick';
 
 /**
  * v1.0 #5：地图缩放小工具条（视口右下角）。三键：+ / - / ⊙ 重置。
@@ -35,6 +36,7 @@ export class ZoomControl {
   private btnZoomIn: Btn;
   private btnZoomOut: Btn;
   private btnReset: Btn;
+  private screenOrigin: { x: number; y: number } | null = null;
   /** 250ms 同步 zoom 数字的循环定时器；destroy 时必须移除，否则回调会打到已销毁的 zoomText */
   private zoomTimer?: Phaser.Time.TimerEvent;
 
@@ -93,7 +95,7 @@ export class ZoomControl {
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0.5);
     const z = this.scene.add.zone(0, 0, BTN_SIZE, BTN_SIZE).setOrigin(0, 0)
       .setInteractive({ useHandCursor: true });
-    z.on('pointerup', onClick);
+    bindPanelClick(z, onClick);
     z.on('pointerover', () => { bg.alpha = 0.6; });
     z.on('pointerout', () => { bg.alpha = 1; });
     this.container.add([bg, t, z]);
@@ -119,6 +121,7 @@ export class ZoomControl {
     const rightPanelW = 28;
     const x = W - rightPanelW - 8 - PANEL_W - 12;
     const y = H - PANEL_H - 12;
+    this.screenOrigin = { x, y };
     this.container.setPosition(x, y);
 
     this.bgGfx.clear();
@@ -141,6 +144,11 @@ export class ZoomControl {
     this.refreshZoomText();
   }
 
+  coversMapPoint(x: number, y: number): boolean {
+    const origin = this.screenOrigin;
+    return !!origin && x >= origin.x && x < origin.x + PANEL_W && y >= origin.y && y < origin.y + PANEL_H;
+  }
+
   private refreshZoomText(): void {
     const r = this.getRenderer();
     if (!r) return;
@@ -150,10 +158,13 @@ export class ZoomControl {
     const min = z <= r.getMinZoom() + 1e-3;
     const max = z >= r.getMaxZoom() - 1e-3;
     const tag = min ? '（最远）' : max ? '（最近）' : '';
-    this.zoomText.setText(`×${z.toFixed(1)}${tag}`);
+    // At far zoom, one decimal can merge adjacent 20% steps (0.17 and 0.204).
+    const digits = z < 0.5 ? 2 : 1;
+    this.zoomText.setText(`×${z.toFixed(digits)}${tag}`);
   }
 
   destroy(): void {
+    this.screenOrigin = null;
     this.zoomTimer?.remove();
     this.zoomTimer = undefined;
     this.store.off(STATE_EVENTS.PANEL_COLLAPSED_CHANGED, this.onPanelCollapsed);

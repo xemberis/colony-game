@@ -8,29 +8,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>邦国录</title>
     <style>
-      /* Kimi 反审 #7e：字体放 public/fonts/ 而非 src/，避免 Vite 打包后 file:// 路径错位 */
-      @font-face {
-        font-family: 'Noto Serif SC';
-        src: url('/fonts/NotoSerifSC-Regular.otf') format('opentype');
-        font-weight: 400;
-        font-style: normal;
-        font-display: swap;
-      }
-      @font-face {
-        font-family: 'Noto Serif SC';
-        src: url('/fonts/NotoSerifSC-Bold.otf') format('opentype');
-        font-weight: 700;
-        font-style: normal;
-        font-display: swap;
-      }
-      @font-face {
-        font-family: 'Noto Sans SC';
-        src: url('/fonts/NotoSansSC-Regular.otf') format('opentype');
-        font-weight: 400;
-        font-style: normal;
-        font-display: swap;
-      }
-
+      /* 安装包未附带字体。优先用本机 Noto，避免 file 协议访问不存在的磁盘根目录。 */
       html,
       body {
         margin: 0;
@@ -40,7 +18,7 @@
         overflow: hidden;
         background-color: #1a1410;
         color: #c9a84c;
-        font-family: 'Noto Sans SC', system-ui, sans-serif;
+        font-family: 'Noto Sans SC', 'Microsoft YaHei', 'PingFang SC', system-ui, sans-serif;
       }
 
       #game-container {

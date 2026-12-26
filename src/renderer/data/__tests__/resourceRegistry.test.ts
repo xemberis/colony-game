@@ -58,3 +58,11 @@ describe('isValidResourceId / isValidModifierTarget', () => {
     expect(isValidModifierTarget('country_grane_output')).toBe(false);
   });
 });
+
+describe('charcoal intermediate compatibility', () => {
+  it('registers charcoal and treats missing legacy stock as zero', () => {
+    expect(isValidResourceId('charcoal')).toBe(true);
+    expect(canAfford({ wood: 50 }, { charcoal: 1 })).toBe(false);
+    expect(addBags({ wood: 50 }, { charcoal: 3 })).toEqual({ wood: 50, charcoal: 3 });
+  });
+});

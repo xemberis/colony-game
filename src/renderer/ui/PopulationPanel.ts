@@ -1,8 +1,13 @@
 import Phaser from 'phaser';
-import { COLORS, FONTS } from './palette';
+import { panelRefresh } from './panelRefresh';
+import { bindPanelClick } from './panelClick';
+import { COLORS, COLORS_HEX, FONTS } from './palette';
+import { isValidResourceId, RESOURCE_LABEL } from '../data/resourceRegistry';
+import { DEFAULT_STARVATION } from '../data/populationClass';
 import type { GameStore } from '../state/gameStore';
 import { STATE_EVENTS } from '../state/gameStore';
-import { drawDecorativePanelFrame } from './panelDecoration';
+import { applyStarvation } from '../state/populationClassSystem';
+import { bindPanelBackdrop, centeredPanel, drawDecorativePanelFrame } from './panelDecoration';
 
 /**
  * 人口详情面板（中央模态）——2026-06-17 加。
@@ -18,7 +23,26 @@ import { drawDecorativePanelFrame } from './panelDecoration';
  */
 
 const PANEL_WIDTH = 560;
-const PANEL_HEIGHT = 440;
+const PANEL_HEIGHT = 464;
+
+function shortageWarning(s: ReturnType<GameStore['getPopulationStatus']>): string {
+  if (!s.shortageDays) return '王都空仓，若明日口粮不足将开始计缺粮日数';
+  const days = s.shortageDays;
+  const prefix = `连续缺粮 ${days} 日`;
+  const left = DEFAULT_STARVATION.graceDays - days;
+  if (left > 1) return `${prefix}　再缺 ${left} 日将减员或损民心`;
+  // 按当前人数且下次仍缺粮预演，沿用结算中的最低人口、分段流散和民心规则。
+  const { peopleLost, moralePenalty } = applyStarvation(s.classes, days + 1);
+  const risk = [peopleLost ? `约流散 ${peopleLost} 人` : '', moralePenalty ? `民心 -${moralePenalty}` : ''];
+  return `${prefix}　明日若仍缺粮，${risk.filter(Boolean).join('、')}`;
+}
+const MISSING_LABELS: Record<string, string> = {
+  market: '市集未及', well: '水井未及', culture: '学宫或祖庙未及', elegance: '清雅不足',
+};
+const HOUSING_EVENTS = [
+  STATE_EVENTS.ROAD_CHANGED, STATE_EVENTS.BUILDING_COMPLETED, STATE_EVENTS.BUILDING_RELOCATED,
+  STATE_EVENTS.BUILDING_UPGRADED, STATE_EVENTS.BUILDING_REMOVED,
+];
 
 const CLASS_ROWS: { key: 'farmer' | 'worker' | 'soldier' | 'scholar'; name: string; verb: string }[] = [
   { key: 'farmer', name: '农 民', verb: '耕作' },
@@ -40,17 +64,26 @@ export class PopulationPanel {
   private readonly tableHeader: Phaser.GameObjects.Text;
   private readonly rowTexts: Phaser.GameObjects.Text[] = [];
   private readonly footerText: Phaser.GameObjects.Text;
+  private readonly eleganceText: Phaser.GameObjects.Text;
+  private readonly housingText: Phaser.GameObjects.Text;
+  private readonly upgradeLabel: Phaser.GameObjects.Text;
+  private readonly upgradeZone: Phaser.GameObjects.Zone;
+  private readonly planLabel: Phaser.GameObjects.Text;
+  private readonly planZone: Phaser.GameObjects.Zone;
+  private readonly supplyButton?: Phaser.GameObjects.Text;
+  private readonly cancelSupplyPress?: () => void;
+  private upgrading = false;
+  private eligibleCount = 0;
   private readonly closeBg: Phaser.GameObjects.Graphics;
   private readonly closeLabel: Phaser.GameObjects.Text;
   private readonly closeZone: Phaser.GameObjects.Zone;
   private isOpen = false;
   private destroyed = false;
 
-  private onResources = (): void => { if (this.isOpen) this.refresh(); };
-  private onDayTick = (): void => { if (this.isOpen) this.refresh(); };
+  private readonly schedule = panelRefresh(() => this.isOpen, () => this.refresh());
   private onReplaced = (): void => { if (this.isOpen) this.refresh(); };
 
-  constructor(scene: Phaser.Scene, store: GameStore) {
+  constructor(scene: Phaser.Scene, store: GameStore, private readonly onFarmPlan?: () => void, onGrainSupply?: () => void) {
     this.scene = scene;
     this.store = store;
     this.container = scene.add.container(0, 0).setScrollFactor(0).setDepth(2000).setVisible(false);
@@ -58,7 +91,7 @@ export class PopulationPanel {
     // 半透黑遮罩 + 点击外区关闭
     this.overlayBg = scene.add.graphics();
     this.overlayZone = scene.add.zone(0, 0, 1, 1).setOrigin(0, 0).setInteractive();
-    this.overlayZone.on('pointerdown', () => this.close());
+    bindPanelBackdrop(this.overlayZone, scene.scale, PANEL_WIDTH, PANEL_HEIGHT, () => this.close());
     this.container.add([this.overlayBg, this.overlayZone]);
 
     this.bgGfx = scene.add.graphics();
@@ -79,7 +112,23 @@ export class PopulationPanel {
     this.footerText = scene.add.text(0, 0, '', {
       ...FONTS.body, color: '#E6DCC3',
     } as Phaser.Types.GameObjects.Text.TextStyle);
-    this.container.add([this.titleText, this.summaryText, this.trendText, this.tableHeader, this.footerText]);
+    this.eleganceText = scene.add.text(0, 0, '', { ...FONTS.body, color: COLORS_HEX.PAPER_DIM });
+    this.housingText = scene.add.text(0, 0, '', { ...FONTS.small, color: COLORS_HEX.PAPER_DIM });
+    this.upgradeLabel = scene.add.text(0, 0, '', { ...FONTS.body, color: COLORS_HEX.GOLD }).setOrigin(0.5);
+    this.upgradeZone = scene.add.zone(0, 0, 240, 36).setOrigin(0.5).setInteractive({ useHandCursor: true });
+    this.upgradeZone.on('pointerdown', (_p: unknown, _x: unknown, _y: unknown, event?: Phaser.Types.Input.EventData) => {
+      event?.stopPropagation();
+      if (this.eligibleCount === 0 || this.upgrading) return;
+      this.upgrading = true;
+      try {
+        this.store.upgradeAllEligibleHousing();
+      } finally {
+        this.upgrading = false;
+        this.refresh();
+      }
+    });
+    this.container.add([this.titleText, this.summaryText, this.trendText, this.tableHeader, this.footerText,
+      this.eleganceText, this.housingText, this.upgradeLabel, this.upgradeZone]);
 
     for (let i = 0; i < CLASS_ROWS.length; i++) {
       const t = scene.add.text(0, 0, '', {
@@ -101,11 +150,36 @@ export class PopulationPanel {
     });
     this.container.add([this.closeBg, this.closeLabel, this.closeZone]);
 
+    this.planLabel = scene.add.text(0, 0, '', { ...FONTS.body, color: COLORS_HEX.GOLD }).setOrigin(0.5);
+    this.planZone = scene.add.zone(0, 0, 180, 36).setOrigin(0.5).setInteractive({ useHandCursor: true });
+    this.planZone.on('pointerdown', (_p: unknown, _x: unknown, _y: unknown, e?: Phaser.Types.Input.EventData) => {
+      e?.stopPropagation();
+      if (!this.isOpen || this.destroyed || !this.onFarmPlan || this.store.getActiveSettlementId() !== 'capital') return;
+      this.close();
+      this.onFarmPlan();
+    });
+    this.container.add([this.planLabel, this.planZone]);
+    if (onGrainSupply) {
+      this.supplyButton = scene.add.text(0, 0, '', {
+        ...FONTS.small, color: COLORS_HEX.PAPER, backgroundColor: '#5D4037', padding: { x: 10, y: 8 },
+      } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(1, 0.5).setVisible(false).setInteractive({ useHandCursor: true });
+      this.cancelSupplyPress = bindPanelClick(this.supplyButton, () => {
+        if (!this.isOpen || this.destroyed || !this.store.getCapitalGrainSupply()) return;
+        this.close();
+        onGrainSupply();
+      });
+      this.container.add(this.supplyButton);
+    }
+
     this.layout();
 
-    store.on(STATE_EVENTS.RESOURCES_CHANGED, this.onResources);
-    store.on(STATE_EVENTS.DAY_TICK, this.onDayTick);
+    store.on(STATE_EVENTS.RESOURCES_CHANGED, this.schedule.onResources);
+    store.on(STATE_EVENTS.DAY_TICK, this.schedule.afterSettlement);
     store.on(STATE_EVENTS.STATE_REPLACED, this.onReplaced);
+    store.on(STATE_EVENTS.SETTLEMENT_SWITCHED, this.onReplaced);
+    store.on(STATE_EVENTS.TRADE_ROUTE_CHANGED, this.schedule.afterSettlement);
+    store.on(STATE_EVENTS.SETTLEMENT_UNLOCKED, this.schedule.afterSettlement);
+    for (const event of HOUSING_EVENTS) store.on(event, this.schedule.afterSettlement);
   }
 
   open(): void {
@@ -119,6 +193,8 @@ export class PopulationPanel {
   close(): void {
     if (!this.isOpen) return;
     this.isOpen = false;
+    this.cancelSupplyPress?.();
+    this.schedule.cancel();
     this.container.setVisible(false);
   }
 
@@ -139,15 +215,13 @@ export class PopulationPanel {
     this.overlayBg.fillRect(0, 0, sw, sh);
     this.overlayZone.setPosition(0, 0).setSize(sw, sh);
 
-    const w = Math.min(PANEL_WIDTH, sw - 40);
-    const h = Math.min(PANEL_HEIGHT, sh - 40);
-    const x = Math.floor((sw - w) / 2);
-    const y = Math.floor((sh - h) / 2);
+    const { x, y, w, h } = centeredPanel(this.scene.scale, PANEL_WIDTH, PANEL_HEIGHT);
 
     this.bgGfx.clear();
     drawDecorativePanelFrame(this.bgGfx, x, y, w, h, 'left');
 
     this.titleText.setPosition(x + 20, y + 16);
+    this.supplyButton?.setPosition(x + w - 60, y + 29);
 
     const closeSize = 28;
     const closeX = x + w - closeSize - 14;
@@ -167,26 +241,50 @@ export class PopulationPanel {
     for (const t of this.rowTexts) { t.setPosition(x + 24, cy); cy += 30; }
     cy += 10;
     this.footerText.setPosition(x + 20, cy);
+    this.eleganceText.setPosition(x + 20, cy + 32);
+    this.housingText.setPosition(x + 20, cy + 62);
+    const buttonY = y + h - 38;
+    const upgradeX = x + w / 2 + (this.onFarmPlan ? 100 : 0);
+    this.upgradeZone.setPosition(upgradeX, buttonY);
+    this.upgradeLabel.setPosition(upgradeX, buttonY);
+    this.bgGfx.lineStyle(1, COLORS.GOLD_DIM, 1);
+    this.bgGfx.strokeRect(upgradeX - 120, buttonY - 18, 240, 36);
+    if (this.onFarmPlan) {
+      const planX = x + w / 2 - 130;
+      this.planZone.setPosition(planX, buttonY);
+      this.planLabel.setPosition(planX, buttonY);
+      this.bgGfx.strokeRect(planX - 90, buttonY - 18, 180, 36);
+    }
   }
 
   private refresh(): void {
-    if (this.destroyed) return;
+    this.schedule.cancel();
+    if (this.destroyed || this.upgrading) return;
     const s = this.store.getPopulationStatus();
+    if (this.supplyButton) {
+      const supply = this.store.getCapitalGrainSupply();
+      this.supplyButton.setVisible(!!supply);
+      if (supply) this.supplyButton.setText(`调粮至王都预览 · ${supply.name}粮 ${supply.available} ›`);
+    }
 
-    this.summaryText.setText(`总口：${s.total} 人　　居室：${s.total} / ${s.cap} 间`);
+    const labor = s.laborGap > 0 ? `用工缺 ${s.laborGap} 人` : `闲置 ${s.idle} 人`;
+    this.summaryText.setText(`全国总口 ${s.total} 人　${labor}　可安居 ${s.cap} 人`);
 
     let trend: string;
     let trendColor: string;
-    if (s.reason === 'grow') {
+    if (s.shortageDays > 0 || s.reason === 'starve') {
+      trend = shortageWarning(s);
+      trendColor = COLORS_HEX.LACQUER_ALERT;
+    } else if (s.reason === 'grow') {
       const d = Math.round(s.dailyRaw * 10) / 10;
       trend = `今日：▲ 约 +${d} 口（仓有余粮，生养渐旺）`;
       trendColor = '#F5ECD7';
+    } else if (s.reason === 'overflow') {
+      trend = `今日：▼ 约 ${s.dailyRaw} 口（居室不足，宜增建或晋升住宅）`;
+      trendColor = COLORS_HEX.GOLD;
     } else if (s.reason === 'cap') {
       trend = '今日：━ 居室已满，须广厦方能纳新民';
       trendColor = '#C9A84C';
-    } else if (s.reason === 'starve') {
-      trend = '今日：▼ 仓廪将罄，民心浮动、恐有流散';
-      trendColor = '#B71C1C';
     } else {
       trend = '今日：─ 暂无增减';
       trendColor = '#E6DCC3';
@@ -194,33 +292,63 @@ export class PopulationPanel {
     this.trendText.setText(trend);
     this.trendText.setColor(trendColor);
 
+    const needs = this.store.getClassNeedsGaps();
     for (let i = 0; i < CLASS_ROWS.length; i++) {
       const row = CLASS_ROWS[i]!;
       const total = s.classes[row.key] ?? 0;
       const occ = s.occupation[row.key] ?? 0;
       const idle = Math.max(0, total - occ);
       // A2：阶层需求缺口直显（缺安居/市集/营伍/教化/礼器/足食）
-      const gaps = this.store.getClassNeedsGaps()[row.key];
+      const gaps = needs[row.key] ?? [];
       const gapText = gaps.length > 0 ? `　缺：${gaps.join('·')}` : '';
+      const jobs = occ > total ? `岗位 ${occ} · 缺工 ${occ - total}` : `${row.verb} ${occ} · 闲 ${idle}`;
       this.rowTexts[i]!.setText(
-        `${row.name}　　${String(total).padStart(3, ' ')}　　${row.verb} ${occ} · 闲 ${idle}${gapText}`,
+        `${row.name}　　${String(total).padStart(3, ' ')}　　${jobs}${gapText}`,
       );
     }
 
-    const room = Math.max(0, s.cap - s.total);
-    const grainLine = Number.isFinite(s.grainDays)
-      ? `粮储：约够 ${Math.floor(s.grainDays)} 日`
-      : '粮储：充盈';
-    this.footerText.setText(`${grainLine}　　居室余量：${room} 间`);
-    this.footerText.setColor(Number.isFinite(s.grainDays) && s.grainDays < 3 ? '#B71C1C' : '#E6DCC3');
+    const room = s.cap - s.total;
+    const grainLine = !Number.isFinite(s.grainDays) ? '暂无口粮消耗'
+      : s.grainDays <= 0 ? '王都粮储已空'
+      : s.grainDays < 1 ? '王都粮储不足一日'
+      : `王都储粮可供 ${Math.floor(s.grainDays)} 整日`;
+    const housing = room < 0 ? `尚缺 ${-room} 人居室` : `尚可安居 ${room} 人`;
+    const charge = s.grainCharge ? `口粮 ${s.grainCharge}/日　` : '';
+    this.footerText.setText(`${charge}${grainLine}　${housing}`);
+    const canPlan = this.onFarmPlan && this.store.getActiveSettlementId() === 'capital';
+    this.planZone.setVisible(!!canPlan);
+    this.planLabel.setText(canPlan ? '备粮试算' : this.onFarmPlan ? '回王都后可试算' : '');
+    this.planLabel.setColor(canPlan ? COLORS_HEX.GOLD : COLORS_HEX.LACQUER_MUTED);
+    this.footerText.setColor(Number.isFinite(s.grainDays) && s.grainDays < 3 ? COLORS_HEX.LACQUER_ALERT : COLORS_HEX.PAPER_DIM);
+    const summary = this.store.getCityEleganceSummary();
+    this.eleganceText.setText(`本邑清雅：${summary.total}　每旬名望 +${summary.influencePerTenDays}`);
+    const { eligible, candidates, missing } = this.store.getHousingUpgradeSummary();
+    this.eligibleCount = eligible;
+    // 同数时保留各条件首次出现的顺序，只在展示时排列。
+    const blockers = [...missing].sort((a, b) => b.count - a.count).slice(0, 2).map(({ reason, count }) => {
+      const label = isValidResourceId(reason) ? `缺${RESOURCE_LABEL[reason]}` : MISSING_LABELS[reason] ?? '条件未足';
+      return `${label} ${count} 栋`;
+    });
+    this.housingText.setText(!candidates ? '本邑暂无可晋升的在役住宅。'
+      : blockers.length ? `本邑晋升受阻：${blockers.join('、')}（逐项计数）`
+      : '本邑住宅逐户达标，开工时依次扣料。');
+    this.upgradeLabel.setText(this.eligibleCount
+      ? `一键晋升达标住宅（${this.eligibleCount}）`
+      : '× 暂不可晋升');
+    this.upgradeLabel.setColor(this.eligibleCount ? COLORS_HEX.GOLD : COLORS_HEX.PAPER_DIM);
   }
 
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    this.store.off(STATE_EVENTS.RESOURCES_CHANGED, this.onResources);
-    this.store.off(STATE_EVENTS.DAY_TICK, this.onDayTick);
+    this.schedule.cancel();
+    this.store.off(STATE_EVENTS.RESOURCES_CHANGED, this.schedule.onResources);
+    this.store.off(STATE_EVENTS.DAY_TICK, this.schedule.afterSettlement);
     this.store.off(STATE_EVENTS.STATE_REPLACED, this.onReplaced);
+    this.store.off(STATE_EVENTS.SETTLEMENT_SWITCHED, this.onReplaced);
+    this.store.off(STATE_EVENTS.TRADE_ROUTE_CHANGED, this.schedule.afterSettlement);
+    this.store.off(STATE_EVENTS.SETTLEMENT_UNLOCKED, this.schedule.afterSettlement);
+    for (const event of HOUSING_EVENTS) this.store.off(event, this.schedule.afterSettlement);
     this.container.destroy(true);
   }
 }

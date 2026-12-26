@@ -1,5 +1,5 @@
 import Phaser from 'phaser';
-import { COLORS, FONTS } from './palette';
+import { COLORS, COLORS_HEX, FONTS } from './palette';
 import type { GameStore } from '../state/gameStore';
 import { STATE_EVENTS } from '../state/gameStore';
 import { drawDecorativePanelFrame } from './panelDecoration';
@@ -54,6 +54,7 @@ export class ScoreCardPanel {
   private readonly container: Phaser.GameObjects.Container;
   private readonly overlayBg: Phaser.GameObjects.Graphics;
   private readonly overlayZone: Phaser.GameObjects.Zone;
+  private readonly bodyZone: Phaser.GameObjects.Zone;
   private readonly bgGfx: Phaser.GameObjects.Graphics;
   private readonly titleText: Phaser.GameObjects.Text;
   private readonly verdictText: Phaser.GameObjects.Text;
@@ -81,7 +82,13 @@ export class ScoreCardPanel {
     this.container.add([this.overlayBg, this.overlayZone]);
 
     this.bgGfx = scene.add.graphics();
-    this.container.add(this.bgGfx);
+    // Only the area outside the card dismisses it. The body sits above
+    // the backdrop but below the explicit close control.
+    this.bodyZone = scene.add.zone(0, 0, 1, 1).setOrigin(0, 0).setInteractive();
+    this.bodyZone.on('pointerdown', (_p: Phaser.Input.Pointer, _x: number, _y: number, e: Phaser.Types.Input.EventData) => {
+      e.stopPropagation();
+    });
+    this.container.add([this.bgGfx, this.bodyZone]);
 
     this.titleText = scene.add.text(0, 0, '功业 · 记分牌', {
       ...FONTS.panelHeading, color: '#C9A84C',
@@ -102,7 +109,7 @@ export class ScoreCardPanel {
         ...FONTS.body, color: '#E6DCC3',
       } as Phaser.Types.GameObjects.Text.TextStyle);
       const points = scene.add.text(0, 0, '', {
-        ...FONTS.body, color: '#4A7C59',
+        ...FONTS.body, color: COLORS_HEX.LACQUER_POSITIVE,
       } as Phaser.Types.GameObjects.Text.TextStyle);
       this.rows.push({ label, value, points });
       this.container.add([label, value, points]);
@@ -169,6 +176,7 @@ export class ScoreCardPanel {
 
     this.bgGfx.clear();
     drawDecorativePanelFrame(this.bgGfx, x, y, w, h, 'left');
+    this.bodyZone.setPosition(x, y).setSize(w, h);
 
     this.titleText.setPosition(x + 20, y + 16);
 
@@ -216,7 +224,7 @@ export class ScoreCardPanel {
     if (!best || score.total > best.total) {
       saveBestScore({ total: score.total, day });
       this.bestText.setText('此为当前最高功业（第 ' + (day + 1) + ' 日）。');
-      this.bestText.setColor('#4A7C59');
+      this.bestText.setColor(COLORS_HEX.LACQUER_POSITIVE);
     } else {
       this.bestText.setText('历史最高 ' + best.total + '（第 ' + (best.day + 1) + ' 日）。再进一步，改写青史。');
       this.bestText.setColor('#E6DCC3');

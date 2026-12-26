@@ -53,6 +53,32 @@ describe('ScoreCardPanel — 终局记分牌', () => {
     panel.destroy();
   });
 
+  it('keeps inner clicks on the score card and fits the click shield after resizing', () => {
+    const scene = makeFakeScene();
+    scene.scale = { width: 1280, height: 720 };
+    const panel = new ScoreCardPanel(scene as never, makeStore());
+    const [outside, body, close] = scene.add.zone.mock.results.map(r => r.value as FakeZone);
+    expect(body?.setPosition).toHaveBeenLastCalledWith(350, 60);
+    expect(body?.setSize).toHaveBeenLastCalledWith(580, 600);
+
+    panel.open();
+    const event = { stopPropagation: vi.fn() };
+    body?.handlers.pointerdown?.({}, 10, 10, event);
+    expect(event.stopPropagation).toHaveBeenCalledOnce();
+    expect(panel.isVisible()).toBe(true);
+
+    scene.scale = { width: 1440, height: 900 };
+    panel.layout();
+    expect(body?.setPosition).toHaveBeenLastCalledWith(430, 150);
+    expect(outside?.setSize).toHaveBeenLastCalledWith(1440, 900);
+    close?.handlers.pointerdown?.({}, 4, 4, event);
+    expect(panel.isVisible()).toBe(false);
+    panel.open();
+    outside?.handlers.pointerdown?.({});
+    expect(panel.isVisible()).toBe(false);
+    panel.destroy();
+  });
+
   it('store.getScoreCard 返回有效多维条目', () => {
     const store = makeStore();
     const card = store.getScoreCard();

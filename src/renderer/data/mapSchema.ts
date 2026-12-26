@@ -31,6 +31,8 @@ export interface WorldMap {
   /** length === width * height；row-major（idx = y*width + x） */
   tiles: MapTile[];
   resourceNodes: ResourceNode[];
+  /** Row-major road cells: 0 = none, 1 = dirt, 2 = paved. Missing means empty. */
+  roads?: number[];
   /** 生成种子；存档迁移 / 调试用 */
   seed: number;
 }

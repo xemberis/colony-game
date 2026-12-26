@@ -65,6 +65,50 @@ describe('DiplomacyPanel', () => {
     expect(panel.isVisible()).toBe(false);
   });
 
+  it('repaints the card and button together with their hit zones after resizing', () => {
+    store.startNewGameNpcs(7);
+    panel.open();
+    const id = store.getNpcCountries()[0]!.id;
+    const card = (panel as unknown as { cards: Map<string, {
+      tradeBg: ReturnType<typeof makeFakeGraphics>;
+      tradeZone: ReturnType<typeof makeFakeZone>;
+    }> }).cards.get(id)!;
+    const z = card.tradeZone;
+    const [x, y] = [z.x, z.y];
+    const scale = (scene as { scale: { width: number; height: number } }).scale;
+    scale.width += 160;
+    scale.height += 180;
+    panel.layout();
+    expect([z.x, z.y]).toEqual([x + 80, y + 90]);
+    expect(card.tradeBg.fillRect).toHaveBeenLastCalledWith(z.x, z.y, z.width, z.height);
+  });
+
+  it('多张卡共用一次国库余额，同步资源通知合为一次重绘，不复制全图', async () => {
+    store.startNewGameNpcs(20261212);
+    const template = store.getState();
+    const full = vi.spyOn(store, 'getState');
+    const treasury = vi.spyOn(store, 'getTreasuryResources');
+    panel.open();
+    expect(store.getNpcCountries().length).toBeGreaterThan(1);
+    expect(treasury).toHaveBeenCalledOnce();
+    for (let n = 0; n < 6; n++) store.addResource('gold', 1);
+    await Promise.resolve();
+    expect(treasury).toHaveBeenCalledTimes(2);
+    expect(full).not.toHaveBeenCalled();
+    store.replaceState({ ...template, npcCountries: template.npcCountries.slice(0, 1) });
+    expect((panel as unknown as { cards: Map<string, unknown> }).cards.size).toBe(1);
+    const refreshed = treasury.mock.calls.length;
+    store.addResource('gold', 1);
+    panel.close();
+    await Promise.resolve();
+    expect(treasury).toHaveBeenCalledTimes(refreshed);
+    panel.open();
+    store.addResource('gold', 1);
+    panel.destroy();
+    await Promise.resolve();
+    expect(treasury).toHaveBeenCalledTimes(refreshed + 1);
+  });
+
   it('open/close：isOpen 翻转，且 close 幂等', () => {
     panel.open();
     expect(panel.isVisible()).toBe(true);
@@ -148,6 +192,40 @@ describe('DiplomacyPanel', () => {
     expect(targetNpcId).toBeTruthy();
     const npcState = inner.state.npcCountries.find((s) => s.id === targetNpcId)!;
     expect(npcState.lastEnvoyDay).toBe(10); // 出使冷却日已落账＝store 真实状态变化
+  });
+
+  it('shows and advances envoy cooldown before the player clicks again', () => {
+    store.startNewGameNpcs(7);
+    store.addResource('gold', 180);
+    store.addResource('cloth', 30);
+    panel.open();
+
+    const npcId = store.getNpcCountries()[0]!.id;
+    const card = (panel as unknown as {
+      cards: Map<string, {
+        envoyLabel: ReturnType<typeof makeFakeText>;
+        envoyZone: ReturnType<typeof makeFakeZone>;
+      }>;
+    }).cards.get(npcId)!;
+    const showLabel = () => card.envoyLabel.text;
+    const send = () => card.envoyZone.handlers.pointerdown!(null, 0, 0, eventStub());
+    expect(showLabel()).toBe('出使(金30布5)');
+
+    send();
+    expect(store.getNpcCountries().find(({ id }) => id === npcId)?.lastEnvoyDay).toBe(store.getCurrentDay());
+    expect(showLabel()).toBe('× 出使 · 等14日');
+    expect(card.envoyLabel.color).toBe('#E6DCC3');
+    const goldAfterSend = store.getResources().gold;
+    send();
+    expect(store.getResources().gold).toBe(goldAfterSend);
+
+    for (let i = 0; i < 13; i++) store.tickDay();
+    expect(showLabel()).toBe('× 出使 · 等1日');
+    store.tickDay();
+    expect(showLabel()).toBe('出使(金30布5)');
+    expect(card.envoyLabel.color).toBe('#1A1410');
+    send();
+    expect(showLabel()).toBe('× 出使 · 等14日');
   });
 
   it('c919-05 ≥70 强档合纵两态渲染：≥70 副标题现「同仇敌忾」，<70 不出现', () => {

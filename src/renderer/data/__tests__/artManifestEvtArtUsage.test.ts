@@ -82,10 +82,10 @@ const EVENT_FACE = [...new Set(EVENTS.map(e => e.illustrationKey).filter((k): k 
 const DYNAMIC_FACE = Object.keys(ENDING_NARRATION).map(s => `evt_art_ending_${s}`).sort();
 
 describe('c922-10 evt_art 键用量对账', () => {
-  it('① 覆盖面自证：清单 10 键、public/art/events 10 图、EVENTS 含全部故事事件', () => {
-    expect(MANIFEST_KEYS).toHaveLength(10);
-    expect(new Set(MANIFEST_KEYS).size).toBe(10); // 无重名，否则下面的集合差会失真
-    expect(readdirSync(EVENTS_DIR).filter(f => f.endsWith('.webp'))).toHaveLength(10);
+  it('① 覆盖面自证：清单 51 键、public/art/events 51 图、EVENTS 含全部故事事件', () => {
+    expect(MANIFEST_KEYS).toHaveLength(51);
+    expect(new Set(MANIFEST_KEYS).size).toBe(51); // 无重名，否则下面的集合差会失真
+    expect(readdirSync(EVENTS_DIR).filter(f => f.endsWith('.webp'))).toHaveLength(51);
     const storyIds = STORY_EVENTS.map(e => e.id);
     expect(EVENTS.length).toBeGreaterThan(STORY_EVENTS.length);
     expect(EVENTS.filter(e => storyIds.includes(e.id))).toHaveLength(STORY_EVENTS.length);
@@ -98,8 +98,8 @@ describe('c922-10 evt_art 键用量对账', () => {
     const fromData = EVENTS
       .map(e => e.illustrationKey)
       .filter((k): k is string => typeof k === 'string' && k.length > 0);
-    expect(fromData).toHaveLength(5);            // 钉死 5 处，防「全量扫」退化成扫空气
-    expect(new Set(fromData).size).toBe(4);      // 去重 4 键（flood 被基础事件与故事事件各引一次）
+    expect(fromData).toHaveLength(44);            // 钉死 44 处，防「全量扫」退化成扫空气
+    expect(new Set(fromData).size).toBe(44);      // 剧情决堤与沙盒水灾使用独立插画
     for (const k of fromData) expect(MANIFEST_KEYS).toContain(k);
     // 数据轨等式原样保留：data 层里的 'evt_art_*' 字面量 == 数据表挂出的键。
     // 多一个＝有人绕过数据层硬写；少一个＝扫描轨空转（路径写错/降噪过头把真引用也滤了）。
@@ -113,6 +113,224 @@ describe('c922-10 evt_art 键用量对账', () => {
     expect(SCENE_FACE).toEqual(['evt_art_unification']);
     // 两面互斥（独立轨推导，非减法）：同一张图既挂事件又在场景硬写＝语义被两个粒度抢。
     expect(SCENE_FACE.filter(k => EVENT_FACE.includes(k))).toEqual([]);
+  });
+
+  it('binds dedicated wide art to six ordinary event fixtures', () => {
+    const expected = {
+      evt_artisan_offer: 'ordinary_artisan_offer',
+      evt_b_merchant_caravan: 'ordinary_merchant_caravan',
+      evt_b_granary_fire: 'ordinary_granary_fire',
+      evt_b_harvest_bumper: 'ordinary_harvest_bumper',
+      evt_b_silk_demand: 'ordinary_silk_demand',
+      evt_b_trade_route: 'ordinary_trade_route',
+    };
+    for (const [id, name] of Object.entries(expected)) {
+      const event = EVENTS.find(row => row.id === id);
+      expect(STORY_EVENTS.some(row => row.id === id)).toBe(false);
+      expect(event?.illustrationKey).toBe('evt_art_' + name);
+      expect(event?.illustrationLayout).toBe('wide');
+      expect(event?.choices).toHaveLength(2);
+      expect(existsSync(join(EVENTS_DIR, name + '.webp'))).toBe(true);
+    }
+  });
+
+  it('binds one distinct wide illustration in every story chapter', () => {
+    const expected = {
+      evt_s_ch1_dike: 'story_dike_breach',
+      evt_s_ch2_stele: 'story_public_stele',
+      evt_s_ch3_mirror: 'story_mirror',
+      evt_s_ch4_patent: 'story_workshop',
+      evt_s_ch5_lighthouse: 'story_coast',
+      evt_s_ch6_term_limit: 'story_council',
+      evt_s_ch7_charter: 'story_charter',
+    };
+    for (const [id, asset] of Object.entries(expected)) {
+      const event = STORY_EVENTS.find(row => row.id === id);
+      expect(event?.illustrationLayout).toBe('wide');
+      expect(event?.illustrationKey).toBe(`evt_art_${asset}`);
+      const art = EVENT_ART.find(entry => entry.key === event?.illustrationKey);
+      expect(art?.path).toBe(`art/events/${asset}.webp`);
+      expect(existsSync(join(EVENTS_DIR, `${asset}.webp`))).toBe(true);
+    }
+  });
+
+  it('uses a dedicated illustrated scene for every Chapter 1 event', () => {
+    const expected = {
+      evt_s_ch1_dike: 'story_dike_breach',
+      evt_s_ch1_cadre: 'story_crew',
+      evt_s_ch1_arrest: 'story_live_arrest',
+      evt_s_ch1_oath: 'story_bread_oath',
+      evt_s_ch1_stand: 'story_help_to_stand',
+    };
+    const chapter = STORY_EVENTS.filter(row => row.id.startsWith('evt_s_ch1_'));
+    expect(chapter.map(row => row.id).sort()).toEqual(Object.keys(expected).sort());
+    expect(chapter.find(row => row.id === 'evt_s_ch1_oath')?.illustrationCropY).toBeLessThan(0.3);
+    expect(chapter.find(row => row.id === 'evt_s_ch1_stand')?.illustrationCropY).toBeLessThan(0.3);
+    expect(new Set(chapter.map(row => row.illustrationKey)).size).toBe(chapter.length);
+    for (const [id, art] of Object.entries(expected)) {
+      const scene = chapter.find(row => row.id === id);
+      expect(scene?.illustrationKey).toBe(`evt_art_${art}`);
+      expect(scene?.illustrationLayout).toBe('wide');
+    }
+  });
+
+  it('binds all five Chapter 2 events to distinct required wide illustrations', () => {
+    const assets = {
+      grievance: 'story_grievance',
+      stele: 'story_public_stele',
+      shen: 'story_shen_earth',
+      zhou: 'story_zhou_school',
+      night_watch: 'story_night_watch',
+    }
+    const chapter = STORY_EVENTS.filter(event => event.id.startsWith('evt_s_ch2_'))
+    expect(chapter.map(event => event.id).sort()).toEqual(
+      Object.keys(assets).map(key => 'evt_s_ch2_' + key).sort(),
+    )
+    for (const [key, asset] of Object.entries(assets)) {
+      const event = chapter.find(row => row.id === 'evt_s_ch2_' + key)
+      expect(event?.illustrationLayout).toBe('wide')
+      expect(event?.illustrationKey).toBe('evt_art_' + asset)
+      expect(EVENT_ART.find(row => row.key === event?.illustrationKey)).toMatchObject({
+        path: 'art/events/' + asset + '.webp', required: true,
+      })
+      expect(existsSync(join(EVENTS_DIR, asset + '.webp'))).toBe(true)
+    }
+  });
+
+  it('binds all five Chapter 3 events to distinct required wide illustrations', () => {
+    const assets = {
+      corruption: 'story_grain_account',
+      arrest: 'story_cart_letter',
+      wang: 'story_accountability',
+      last_drink: 'story_last_toast',
+      mirror: 'story_mirror',
+    }
+    const chapter = STORY_EVENTS.filter(event => event.id.startsWith('evt_s_ch3_'))
+    expect(chapter.map(event => event.id).sort()).toEqual(
+      Object.keys(assets).map(key => 'evt_s_ch3_' + key).sort(),
+    )
+    for (const [key, asset] of Object.entries(assets)) {
+      const event = chapter.find(row => row.id === 'evt_s_ch3_' + key)
+      expect(event?.illustrationLayout).toBe('wide')
+      expect(event?.illustrationKey).toBe('evt_art_' + asset)
+      expect(EVENT_ART.find(row => row.key === event?.illustrationKey)).toMatchObject({
+        path: 'art/events/' + asset + '.webp', required: true,
+      })
+      expect(existsSync(join(EVENTS_DIR, asset + '.webp'))).toBe(true)
+    }
+  });
+
+  it('binds all five Chapter 4 events to distinct required wide illustrations', () => {
+    const assets = {
+      patent: 'story_workshop',
+      smith: 'story_steam_furnace',
+      spy: 'story_open_knowledge',
+      rail: 'story_steam_freight',
+      frontier: 'story_frontier_mine',
+    }
+    const chapter = STORY_EVENTS.filter(event => event.id.startsWith('evt_s_ch4_'))
+    expect(chapter.map(event => event.id).sort()).toEqual(
+      Object.keys(assets).map(key => 'evt_s_ch4_' + key).sort(),
+    )
+    for (const [key, asset] of Object.entries(assets)) {
+      const event = chapter.find(row => row.id === 'evt_s_ch4_' + key)
+      expect(event?.illustrationLayout).toBe('wide')
+      expect(event?.illustrationKey).toBe('evt_art_' + asset)
+      expect(EVENT_ART.find(row => row.key === event?.illustrationKey)).toMatchObject({
+        path: 'art/events/' + asset + '.webp', required: true,
+      })
+      expect(existsSync(join(EVENTS_DIR, asset + '.webp'))).toBe(true)
+    }
+  });
+
+  it('binds all five Chapter 5 events to distinct required wide illustrations', () => {
+    const assets = {
+      lighthouse: 'story_coast',
+      gu: 'story_shared_water',
+      ruan: 'story_rice_memorial',
+      cabinet: 'story_sidehall_meal',
+      watcher: 'story_keeper_brush',
+    }
+    const chapter = STORY_EVENTS.filter(event => event.id.startsWith('evt_s_ch5_'))
+    expect(chapter.map(event => event.id).sort()).toEqual(
+      Object.keys(assets).map(key => 'evt_s_ch5_' + key).sort(),
+    )
+    for (const [key, asset] of Object.entries(assets)) {
+      const event = chapter.find(row => row.id === 'evt_s_ch5_' + key)
+      expect(event?.illustrationLayout).toBe('wide')
+      expect(event?.illustrationKey).toBe('evt_art_' + asset)
+      expect(EVENT_ART.find(row => row.key === event?.illustrationKey)).toMatchObject({
+        path: 'art/events/' + asset + '.webp', required: true,
+      })
+      expect(existsSync(join(EVENTS_DIR, asset + '.webp'))).toBe(true)
+    }
+  });
+
+  it('binds all five Chapter 6 events to distinct required wide illustrations', () => {
+    const assets = {
+      term_limit: 'story_council',
+      shen: 'story_first_rotation',
+      yifa: 'story_hoe_at_council',
+      sickbed: 'story_bedside_question',
+      title: 'story_public_clerk',
+    }
+    const chapter = STORY_EVENTS.filter(event => event.id.startsWith('evt_s_ch6_'))
+    expect(chapter.map(event => event.id).sort()).toEqual(
+      Object.keys(assets).map(key => 'evt_s_ch6_' + key).sort(),
+    )
+    for (const [key, asset] of Object.entries(assets)) {
+      const event = chapter.find(row => row.id === 'evt_s_ch6_' + key)
+      expect(event?.illustrationLayout).toBe('wide')
+      expect(event?.illustrationKey).toBe('evt_art_' + asset)
+      expect(EVENT_ART.find(row => row.key === event?.illustrationKey)).toMatchObject({
+        path: 'art/events/' + asset + '.webp', required: true,
+      })
+      expect(existsSync(join(EVENTS_DIR, asset + '.webp'))).toBe(true)
+    }
+  });
+
+  it('binds all five Chapter 7 events to distinct required wide illustrations', () => {
+    const assets = {
+      charter: 'story_charter',
+      debate: 'story_seven_day_debate',
+      war_vote: 'story_council_vote',
+      stele: 'story_communal_field_marker',
+      throne: 'story_empty_chair',
+    }
+    const chapter = STORY_EVENTS.filter(event => event.id.startsWith('evt_s_ch7_'))
+    expect(chapter.map(event => event.id).sort()).toEqual(
+      Object.keys(assets).map(key => 'evt_s_ch7_' + key).sort(),
+    )
+    for (const [key, asset] of Object.entries(assets)) {
+      const event = chapter.find(row => row.id === 'evt_s_ch7_' + key)
+      expect(event?.illustrationLayout).toBe('wide')
+      expect(event?.illustrationKey).toBe('evt_art_' + asset)
+      expect(EVENT_ART.find(row => row.key === event?.illustrationKey)).toMatchObject({
+        path: 'art/events/' + asset + '.webp', required: true,
+      })
+      expect(existsSync(join(EVENTS_DIR, asset + '.webp'))).toBe(true)
+    }
+  });
+
+  it('binds one distinct required wide illustration for each of the 35 story events', () => {
+    expect(STORY_EVENTS).toHaveLength(35);
+    const keys = STORY_EVENTS.map(event => {
+      expect(event.illustrationLayout, event.id).toBe('wide');
+      expect(event.illustrationKey, event.id).toBeTruthy();
+      expect(EVENT_ART.find(entry => entry.key === event.illustrationKey), event.id)
+        .toMatchObject({ required: true });
+      return event.illustrationKey;
+    });
+    expect(new Set(keys).size).toBe(35);
+  });
+
+  it('keeps the story dike illustration isolated from the sandbox flood', () => {
+    const story = STORY_EVENTS.find(event => event.id === 'evt_s_ch1_dike')!;
+    const flood = EVENTS.find(event => event.id === 'evt_river_flood')!;
+    expect(story.illustrationKey).toBe('evt_art_story_dike_breach');
+    expect(story.illustrationLayout).toBe('wide');
+    expect(flood.illustrationKey).toBe('evt_art_flood');
+    expect(flood.illustrationLayout).toBeUndefined();
   });
 
   it('③ 动态前缀 × 三结局后缀均在清单内', () => {
@@ -135,9 +353,9 @@ describe('c922-10 evt_art 键用量对账', () => {
       ...Object.keys(ENDING_NARRATION).map(s => `evt_art_ending_${s}`),
     ]);
     const zeroRef = MANIFEST_KEYS.filter(k => !referenced.has(k)).sort();
-    // unification 已接进 GameScene 的过场面 ⇒ 本清单**只准收缩不准长大**：
+    // unification 已接进 GameScene 的过场面 ⇒ 此处只保留已解释的旧图；第二章专属图接线后，旧 rebellion 暂无消费者：
     // 谁往清单里加一张不接线的图，它就漂进这一面并当场变红（比 c922-10 的三键版更强）。
-    expect(zeroRef).toEqual(['evt_art_coronation', 'evt_art_feast']);
+    expect(zeroRef).toEqual(['evt_art_coronation', 'evt_art_feast', 'evt_art_rebellion']);
     // 有图有清单纯没消费者：退役判定要区分「资产缺失」与「资产在而引用缺」
     for (const k of zeroRef) {
       const entry = EVENT_ART.find(a => a.key === k)!;
@@ -145,10 +363,10 @@ describe('c922-10 evt_art 键用量对账', () => {
       expect(existsSync(join(ROOT, 'public', entry.path))).toBe(true);
     }
     // 接线进度自证：三面并集 ＋ 零引用面 == 清单，缺一即上面的和式失真
-    expect(new Set([...EVENT_FACE, ...SCENE_FACE, ...DYNAMIC_FACE, ...zeroRef]).size).toBe(10);
+    expect(new Set([...EVENT_FACE, ...SCENE_FACE, ...DYNAMIC_FACE, ...zeroRef]).size).toBe(51);
   });
 
-  it('⑤ 用量对账合计：10 键 = 事件面 4 + 过场面 1 + 动态后缀面 3 + 零引用 2（四面互斥无遗漏）', () => {
+  it('⑤ 用量对账合计：51 键 = 事件面 44 + 过场面 1 + 动态后缀面 3 + 零引用 3（四面互斥无遗漏）', () => {
     const eventUnion = new Set(EVENT_FACE);
     const sceneUnion = new Set(SCENE_FACE);
     const dynamicUnion = new Set(DYNAMIC_FACE);
@@ -156,10 +374,10 @@ describe('c922-10 evt_art 键用量对账', () => {
       k => !eventUnion.has(k) && !sceneUnion.has(k) && !dynamicUnion.has(k),
     );
     // c922-10 的三面 [4,3,3] 在此升为四面；unification 从"零引用"搬到"过场面"，总数恒为 10。
-    expect([eventUnion.size, sceneUnion.size, dynamicUnion.size, zeroRef.length]).toEqual([4, 1, 3, 2]);
+    expect([eventUnion.size, sceneUnion.size, dynamicUnion.size, zeroRef.length]).toEqual([44, 1, 3, 3]);
     expect(eventUnion.size + sceneUnion.size + dynamicUnion.size + zeroRef.length).toBe(MANIFEST_KEYS.length);
     // 并集大小 == 各面之和 ⇒ 任一键跨面重复即漂红（互斥性不靠减法白拿）
-    expect(new Set([...eventUnion, ...sceneUnion, ...dynamicUnion, ...zeroRef]).size).toBe(10);
+    expect(new Set([...eventUnion, ...sceneUnion, ...dynamicUnion, ...zeroRef]).size).toBe(51);
     // 过场面不得混进动态轨：ending 模板展开出的键不许再被硬写一次
     expect([...sceneUnion].filter(k => dynamicUnion.has(k))).toEqual([]);
   });

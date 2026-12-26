@@ -247,6 +247,20 @@ describe('PolicyTreePanel', () => {
     expect(panel.getCurrentTab()).toBe('policy');
   });
 
+  it('marks only the active tab without relying on color', () => {
+    panel.open();
+    const tabs = panel as unknown as Record<'tabPolicyText' | 'tabDecreeText', ReturnType<typeof makeFakeText>>;
+    const labels = () => [tabs.tabPolicyText.text, tabs.tabDecreeText.text];
+    expect(labels()).toEqual(['▸ 国策', '朝令']);
+    tabZoneOf(panel, 'tabDecreeZone').handlers.pointerup!();
+    expect(labels()).toEqual(['国策', '▸ 朝令']);
+    const writes = [tabs.tabPolicyText.setText, tabs.tabDecreeText.setText].map(fn => fn.mock.calls.length);
+    panel.layout();
+    expect([tabs.tabPolicyText.setText, tabs.tabDecreeText.setText].map(fn => fn.mock.calls.length)).toEqual(writes);
+    tabZoneOf(panel, 'tabPolicyZone').handlers.pointerup!();
+    expect(labels()).toEqual(['▸ 国策', '朝令']);
+  });
+
   it('真实路径：点 × 的 pointerup → isOpen／时停／treePanelOpen 三处状态一起复位', () => {
     panel.open();
     expect(panel.isVisible()).toBe(true);

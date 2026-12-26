@@ -8,7 +8,7 @@
  *   ⇒ 越「A 档不得往用户目录写真文件」的线。本仓既有先例（saveIoSemantics.test.ts:71-89）对同一段
  *   主进程码用的是**源码静态钉桩**。本件把两面都做：
  *     组 1：**真文件系统**（os.tmpdir() 下 mkdtemp，afterAll 只删自己那一个目录）跑四个失败点注入——
- *            写盘序列是 handler 正文的逐字复刻（writeFile tmp → existsSync? copyFile target→bak → rename tmp→target）。
+ *            写盘序列镜像 handler，并复用生产备份轮换（writeFile tmp → rotateSaveBackup → rename tmp→target）。
  *     组 2：直接读 src/main/index.ts 字节，钉住「顺序 / 命名 / 不许对 target 直写 / 上限校验先于写盘」，
  *            让组 1 的复刻件一旦与产品码漂移即红。
  *   已知限制（写进 result 遗留问题）：组 2 钉的是**顺序与名字**，不是整段控制流；
@@ -16,12 +16,13 @@
  *   隔离自证：本班**不 import** src/main/index.ts（只 readFileSync 取字节），真用户数据目录全程不存在。
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { copyFile, rename, writeFile } from 'node:fs/promises';
+import { rename, writeFile } from 'node:fs/promises';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { rotateSaveBackup } from '../../../main/saveRotation';
 
-// ---------- 组 1 被测件：主进程写盘序列的逐字复刻 ----------
+// ---------- 组 1 被测件：主进程写盘顺序，复用真实备份轮换 ----------
 
 type FailurePoint = 'before-any-write' | 'torn-tmp-write' | 'after-tmp-write' | 'after-bak-copy';
 
@@ -54,7 +55,7 @@ async function saveGameSequence(
     }
     await writeFile(tmp, json, 'utf-8');
     if (crashAt === 'after-tmp-write') return boom('after-tmp-write');
-    if (existsSync(target)) await copyFile(target, bak);
+    await rotateSaveBackup(target, bak, 10 * 1024 * 1024);
     if (crashAt === 'after-bak-copy') return boom('after-bak-copy');
     await rename(tmp, target);
     return { crashed: null };
@@ -77,7 +78,7 @@ function saveFor(day: number, savedAt: number): string {
   return JSON.stringify({
     schemaVersion: 9,
     savedAt,
-    state: { currentDay: day, resources: { grain: day * 3 }, buildings: [] },
+    state: { currentDay: day, resources: { grain: day * 3 }, buildings: [], rngSeed: 7, eventHistory: [] },
   });
 }
 
@@ -208,7 +209,7 @@ describe('乙 多次保存与版本可辨识', () => {
     expect(restored.savedAt).toBe(1300);
   });
 
-  it('🔴 登记（未改产品码）：死在 copyFile 之后 ⇒ 上一代 .bak 被同代覆盖，两代回退退化成一代', async () => {
+  it('在可读主档轮换至 .bak 后中断 ⇒ 主档和备份暂时为同一可读版本', async () => {
     const slot = 's_lost';
     await saveGameSequence(saves, slot, saveFor(80, 2000)); // gen1
     await saveGameSequence(saves, slot, saveFor(81, 2010)); // gen2，bak=gen1
@@ -232,9 +233,9 @@ describe('组 2 src/main/index.ts 写盘结构钉桩（复刻件漂移即红）'
   if (start === -1 || end === -1) throw new Error('save-game handler not found in src/main/index.ts');
   const body = mainSrc.slice(start, end);
 
-  it('三步顺序＝writeFile(tmp) → 有 target 才 copyFile(target→bak) → rename(tmp→target)', () => {
+  it('三步顺序＝writeFile(tmp) → 校验并轮换备份 → rename(tmp→target)', () => {
     const iWrite = body.indexOf('await writeFile(tmp, json');
-    const iCopy = body.indexOf('await copyFile(target, bak)');
+    const iCopy = body.indexOf('await rotateSaveBackup(target, bak, MAX_SAVE_BYTES)');
     const iRename = body.indexOf('await rename(tmp, target)');
     expect(iWrite).toBeGreaterThan(-1);
     expect(iCopy).toBeGreaterThan(iWrite);

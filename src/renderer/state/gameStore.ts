@@ -1,3 +1,7 @@
+import { SETTLEMENT_DEFS, type SettlementId, type SettlementState } from '../data/settlements';
+import * as freight from './tradeRouteSystem';
+import { warehouseLedger } from './warehouseLedger';
+import type { ResourceBag } from '../data/resourceRegistry';
 import { RESOURCE_IDS } from '../data/resourceRegistry';
 import type { ResourceId, ModifierTargetKey } from '../data/resourceRegistry';
 import type { ModifierInstance, BuildingDef, BuildingInstance, PolicyNode, RoyalDecree, CourtEvent, CourtEventContext, NpcCountryState } from '../data/schema';
@@ -11,20 +15,29 @@ import {
 import type { WorldMap } from '../data/mapSchema';
 import { validateModifierInstance } from '../data/modifierValidator';
 import { getBuildingDef } from '../data/buildingRegistry';
-import { dayToCalendar, SEASON_NAMES } from './calendar';
-import { canPlace } from './placementSystem';
+import { dayToCalendar, SEASON_NAMES, MAX_CALENDAR_DAY } from './calendar';
+import type { RoadCell } from './roadPath';
+import { computeElegance, tileElegance } from './eleganceSystem';
+import { computeRoadNetwork } from './roadNetwork';
+import { farmYieldAt, planFarms } from './farmPlan';
+import { evaluateHousing, housingCoverage, housingTarget, isAdvancedHousing } from './housingEvolution';
+import { planRoadBatch, roadUndoBlocker, stoneDebit, type RoadBatchPreview, type RoadBatchResult, type RoadEdit } from './roadPlacement';
+import { aabbOverlap, canPlace, canPlaceFootprint } from './placementSystem';
+import { meetsTerrainPlacement } from './terrainOutput';
 import type { MapBounds, PlacementResult } from './placementSystem';
-import { generateMap } from './mapGen';
+import { DEFAULT_MAP_SIZE, generateMap } from './mapGen';
+import { serialize } from './saveLoad';
 import { WorldMapAccessor } from './worldMap';
-import { type DailyRateRow } from './productionSystem';
+import type { DailyRateRow, ProductionTickResult } from './productionSystem';
 // c1023-01：域一（经济/资源）逻辑外迁——纯计算件收进 domains/resourceDomain，GameStore 保持薄委托
 import {
-  RESOURCE_CAP_BASE, resourceCapFor, clampResourceValue, applyResourceDeltas, dailyRatesSnapshot,
+  RESOURCE_CAP_BASE, resourceCapFor, clampResourceValue, applyResourceDeltas, dailyRatesSnapshot, type DailyRatesInput,
+  planStockDeposit,
 } from './domains/resourceDomain';
 // c1023-02：域二（人口/社会）逻辑外迁——纯计算件收进 domains/populationDomain，GameStore 保持薄委托
 import {
-  housingCapFor, employedLaborOf, idleLaborOf, recruitToClasses, shrinkClasses,
-  tryStartConversion, populationTickStep, starvationTickStep, classNeedsGaps,
+  housingCapFor, employedLaborOf, routeLaborOf, idleLaborOf, recruitToClasses, shrinkClasses,
+  tryStartConversion, populationTickStep, starvationTickStep, classNeedsGaps, type PopulationTickOutcome,
 } from './domains/populationDomain';
 // c1023-03：域三（军事/外交）逻辑外迁——纯计算件收进 domains/militaryDomain，GameStore 保持薄委托
 import {
@@ -35,9 +48,10 @@ import {
 import {
   buildingUnlocked, buildingUnlockInfo, policyUnlocked, normalizeUpgradeTargets,
   costUnaffordable, chargeBuildingCost, buildingRefundDeltas, cedableBuildings as cedableWorkingBuildings,
-  constructionSpeedMultiplier, advanceConstruction, productionTick as productionTickCore,
+  constructionSpeedMultiplier, advanceConstruction, productionTick as productionTickCore, relocationCost,
+  planBlueprintBatch, type UnlockInput, type BlueprintBatchPreview,
 } from './domains/constructionDomain';
-import { settleOfflineReward } from './offlineReward';
+import { offlineDeposit, settleOfflineReward, type OfflineReport } from './offlineReward';
 // c1023-05：域五（回合/系统）逻辑外迁——纯计算件收进 domains/turnDomain，GameStore 保持薄委托
 import {
   expireModifiersStep, seasonTransitionStep, advanceDecrees,
@@ -88,8 +102,10 @@ import {
   shouldFireEndgameWave, pickEndgameWave,
 } from './endgameEscalation';
 import type { GameStateEventMap } from './stateEvents';
+import { summarizeSave, type Founding } from '../../shared/saveMeta';
 import type { PopulationClasses, PopulationClass, ConversionOrder } from '../data/populationClass';
-import { createDefaultPopulation, totalPopulation } from '../data/populationClass';import { computeClassOccupation, getIdleByClass, tickConversionQueue, applyConversion, computeClassConsumption, type ClassOccupation } from './populationClassSystem';
+import { createDefaultPopulation, totalPopulation } from '../data/populationClass';
+import { computeClassOccupation, getIdleByClass, tickConversionQueue, applyConversion, residentStockCharges, type ClassOccupation } from './populationClassSystem';
 import { type FactionState, createFactionState, tickFaction, resolveDemand, scheduleFactionEvent } from './factionSystem';
 import { FACTION_NAMES } from '../data/factions';
 import { type MegaProjectProgress, tickProject, getProjectReward, canAffordPhase } from './megaProjectSystem';
@@ -117,6 +133,15 @@ export interface IEventEmitter {
 // c-13：类型化事件名（由 STATE_EVENTS 派生，新增事件自动收进联合类型）
 export type StateEventName = typeof STATE_EVENTS[keyof typeof STATE_EVENTS];
 
+export type ConstructionOperationResult = PlacementResult
+  | { ok: false; reason: 'unknown_building' | 'unknown_def' | 'not_blueprint' | 'locked' | 'invalid_status' };
+
+export interface BlueprintCommitSummary {
+  committed: number;
+  skipped: number;
+  results: { index: number; result: ConstructionOperationResult }[];
+}
+
 // 泛型 on/off/emit：event 参数收窄到 STATE_EVENTS 的值域（拼错事件名在编译期报错）
 export interface IStateEventEmitter {
   on<E extends StateEventName>(event: E, fn: (...args: unknown[]) => void): void;
@@ -126,14 +151,23 @@ export interface IStateEventEmitter {
 }
 
 export const STATE_EVENTS = {
+  SETTLEMENT_SWITCHED: 'state:settlementSwitched',
+  SETTLEMENT_UNLOCKED: 'state:settlementUnlocked',
+  TRADE_ROUTE_CHANGED: 'state:tradeRouteChanged',
+  TRADE_ROUTE_DELIVERED: 'state:tradeRouteDelivered',
+  TRADE_ROUTE_RAIDED: 'state:tradeRouteRaided',
   RESOURCES_CHANGED: 'state:resourcesChanged',
   DAY_TICK: 'state:dayTick',
   SEASON_TICK: 'state:seasonTick',
   YEAR_TICK: 'state:yearTick',
   MODIFIER_ADDED: 'state:modifierAdded',
   MODIFIER_REMOVED: 'state:modifierRemoved',
+  ROAD_CHANGED: 'state:roadChanged',
   BUILDING_PLACED: 'state:buildingPlaced',
   BUILDING_COMPLETED: 'state:buildingCompleted',
+  BLUEPRINT_PLACED: 'state:blueprintPlaced',
+  BLUEPRINT_BATCH_FINISHED: 'state:blueprintBatchFinished',
+  BUILDING_RELOCATED: 'state:buildingRelocated',
   PAUSED_CHANGED: 'state:pausedChanged',
   SPEED_CHANGED: 'state:speedChanged',
   STATE_REPLACED: 'state:replaced',
@@ -206,7 +240,32 @@ export const STATE_EVENTS = {
 
 export type PanelSide = 'left' | 'right';
 
+type FreightStocks = Pick<freight.TradeRouteTickResult, 'stockDeltas' | 'resourceDeltas'>;
+
+/** Treasury and the capital ledger share storage. Combine both deltas before the one capped write. */
+function updateFreightStocks(towns: readonly SettlementState[], change: FreightStocks, activeId?: SettlementId): ResourceBag {
+  const activeDelta: ResourceBag = {};
+  for (const town of towns) {
+    const stock = town.localStockpile;
+    for (const key of RESOURCE_IDS) {
+      const delta = (change.stockDeltas[town.id]?.[key] ?? 0)
+        + (town.id === 'capital' ? change.resourceDeltas[key] ?? 0 : 0);
+      if (!delta || !Number.isFinite(delta)) continue;
+      const before = stock[key] ?? 0;
+      // Freight already moves whole crates. Preserve older fractional balances
+      // and charge only the actual debit after a warehouse was dismantled.
+      const cap = Math.max(before, resourceCapFor(key, town.buildings));
+      stock[key] = Math.max(0, Math.min(cap, before + delta));
+      if (town.id === activeId) activeDelta[key] = stock[key]! - before;
+    }
+  }
+  return activeDelta;
+}
+
 export interface GameState {
+  tradeRoutes: freight.TradeRoute[];
+  activeSettlementId: SettlementId;
+  settlements: SettlementState[];
   resources: Partial<Record<ResourceId, number>>;
   buildings: BuildingInstance[];
   policies: { id: string; adopted: boolean }[];
@@ -275,8 +334,11 @@ export interface GameState {
   crisisRecoverDays: number;
   /** Phase1 模式外壳：sandbox（无限经营）/ story（Phase2 叙事） */
   mode: 'sandbox' | 'story';
+  founding?: Founding;
   /** Phase1 人口增长的小数残差累加器（独立于 productionCarry） */
   populationCarry: number;
+  /** 本日结算提示。旧档可缺省，显示用，不参与下日结算。 */
+  populationTrend?: Pick<PopulationTickOutcome, 'reason' | 'rawNet'> & { day: number };
   /** §7 防刷：已经历的危机次数（惩罚随之递增） */
   crisisCount: number;
   /** §7 纳贡附庸：附庸于哪个 NPC id（null=独立）；每季被抽成，可赎身 */
@@ -323,9 +385,7 @@ export interface StoryFlags {
   ending: EndingId | null;
 }
 
-// J-3a v0.8 缺陷 #8：地图扩 32×32(1024 tile) → 80×80(6400 tile)，承载 ~3 小时单次游玩
-// 80² 在 mapGen MAX_DIM=200 内；DEFAULT_MAP_SIZE² × DEFAULT_TILE_SIZE_PX 不影响 viewport（相机随玩家拖）
-export const DEFAULT_MAP_SIZE = 80;
+export { DEFAULT_MAP_SIZE };
 
 function makeDefaultState(): GameState {
   const seed = 12345;
@@ -384,6 +444,9 @@ function makeDefaultState(): GameState {
     generals: [],
     activeExpeditions: [],
     defenseAlerts: [],
+    settlements: [],
+    tradeRoutes: [],
+    activeSettlementId: 'capital',
   };
 }
 
@@ -396,6 +459,20 @@ export interface GameStoreContent {
 export class GameStore implements IStateEventEmitter {
   private state: GameState;
   private readonly emitter: IEventEmitter;
+  private readonly fields = new WeakMap<SettlementState, {
+    elegance?: ReturnType<typeof computeElegance>;
+    roadNetwork?: ReturnType<typeof computeRoadNetwork>;
+    housingServices?: ReturnType<typeof housingCoverage>;
+  }>();
+  private active!: SettlementState;
+  private readonly roadEdits = new Map<SettlementId, RoadEdit>();
+  // A snapshot may be held across a town switch, relocation or replacement.
+  // Keep identity out of the save format and never match an arbitrary coordinate.
+  private snapshotBuildings = new WeakMap<BuildingInstance, BuildingInstance>();
+  // The result is indexed by town.buildings and belongs to this runtime only.
+  private lastTownProduction = new WeakMap<SettlementState, ProductionTickResult>();
+  // Entire capital stock change during the last completed day, including consumption and freight.
+  private lastCapitalBronzeDelta?: number;
   private worldMapAccessor: WorldMapAccessor;
   private readonly policies: readonly PolicyNode[];
   private readonly decrees: readonly RoyalDecree[];
@@ -406,7 +483,7 @@ export class GameStore implements IStateEventEmitter {
    * Slice G UI 暂停 refcount：模态（EventModal / TutorialModal）通过 holder 名注册暂停，
    * 多模态嵌套时不会互相覆盖玩家手动暂停状态。
    * - state.paused 仅由 setPaused 写（HUD 速度按钮）
-   * - effective isPaused = state.paused || pauseHolders.size > 0
+   * - 手动暂停、模态暂停或到达日历上限均使时间停走
    * - 不持久化（模态生命周期外应该没有 holder；hot reload 时由 destroy 释放）
    */
   private pauseHolders: Set<string> = new Set();
@@ -430,6 +507,7 @@ export class GameStore implements IStateEventEmitter {
   constructor(emitter: IEventEmitter, initialState?: Partial<GameState>, content?: GameStoreContent) {
     this.emitter = emitter;
     this.state = Object.assign(makeDefaultState(), initialState ?? {});
+    this.initializeSettlements(initialState);
     // B-0：如果外部传了 people 但没传 populationClasses，同步到 farmer
     const peoplePassed = this.state.resources['people'] ?? 0;
     if (peoplePassed > 0 && totalPopulation(this.state.populationClasses) === 0) {
@@ -448,6 +526,254 @@ export class GameStore implements IStateEventEmitter {
     this.decrees = content?.decrees ?? [];
     this.baseEvents = content?.events ?? [];
     this.events = [...this.baseEvents, ...this.buildRelicEvents()];
+  }
+
+  private initializeSettlements(input?: Partial<GameState>): void {
+    this.roadEdits.clear();
+    this.snapshotBuildings = new WeakMap();
+    this.lastTownProduction = new WeakMap();
+    this.lastCapitalBronzeDelta = undefined;
+    const state = this.state;
+    state.settlements ??= [];
+    state.tradeRoutes ??= [];
+    state.activeSettlementId ??= 'capital';
+    let capital = state.settlements.find(town => town.id === 'capital');
+    if (!capital) {
+      capital = { id: 'capital', name: SETTLEMENT_DEFS.capital.name, biome: 'heartland', unlocked: true,
+        worldMap: state.worldMap, buildings: state.buildings, productionCarry: state.productionCarry,
+        localStockpile: state.resources };
+      state.settlements.unshift(capital);
+    }
+    state.resources = input?.resources ?? capital.localStockpile;
+    state.populationCarry = input?.populationCarry ?? capital.populationCarry ?? 0;
+    capital.localStockpile = state.resources;
+    capital.populationCarry = state.populationCarry;
+    this.active = state.settlements.find(town => town.id === state.activeSettlementId && town.unlocked) ?? capital;
+    state.activeSettlementId = this.active.id;
+    // Explicit legacy fields take precedence; new callers may supply just the settlements.
+    state.worldMap = input?.worldMap ?? this.active.worldMap;
+    state.buildings = input?.buildings ?? this.active.buildings;
+    state.productionCarry = input?.productionCarry ?? this.active.productionCarry;
+    this.syncActiveSettlement();
+    for (const town of state.settlements) this.fields.set(town, {});
+    this.unlockSettlements(false);
+  }
+
+  private syncActiveSettlement(): void {
+    this.active.worldMap = this.state.worldMap;
+    this.active.buildings = this.state.buildings;
+    this.active.productionCarry = this.state.productionCarry;
+  }
+
+  private unlockSettlements(notify: boolean): void {
+    for (const def of Object.values(SETTLEMENT_DEFS)) {
+      if (def.grade > Math.max(this.state.grade, this.state.gradeReached)) continue;
+      let town = this.state.settlements.find(s => s.id === def.id);
+      if (town?.unlocked) continue;
+      if (!town) {
+        const seed = (this.state.rngSeed ^ (def.id === 'mining_town' ? 0x3c6ef372 : 0x6a09e667)) >>> 0;
+        town = { id: def.id, name: def.name, biome: def.biome, unlocked: true,
+          worldMap: generateMap({ width: DEFAULT_MAP_SIZE, height: DEFAULT_MAP_SIZE, seed, biome: def.biome }),
+          buildings: [], localStockpile: {}, productionCarry: {} };
+        this.state.settlements.push(town);
+        this.fields.set(town, {});
+      } else town.unlocked = true;
+      if (notify) this.emit(STATE_EVENTS.SETTLEMENT_UNLOCKED, { id: def.id });
+    }
+  }
+
+  getSettlements(): readonly Readonly<SettlementState>[] { return this.state.settlements.slice(); }
+
+  getTradeRoutes(): readonly freight.TradeRoute[] { return structuredClone(this.state.tradeRoutes); }
+
+  getWarehouseLedger() {
+    return warehouseLedger(this.state.settlements, this.state.tradeRoutes);
+  }
+
+  getTradeRoutePage(filter: freight.TradeRouteFilter, page: number, pageSize: number) {
+    return freight.tradeRoutePage(this.state.tradeRoutes, filter, page, pageSize);
+  }
+
+  getCapitalGrainSupply() {
+    const plan = freight.capitalGrainSupply(this.state.settlements, this.state.tradeRoutes);
+    return plan && { ...plan, ration: residentStockCharges(this.state.populationClasses).totalGrain };
+  }
+
+  private tradeContext(): freight.TradeRouteContext {
+    return {
+      settlements: this.state.settlements, resources: this.state.resources,
+      availableLabor: this.getIdleLabor(), availableSoldiers: this.availableSoldiers(),
+      militaryPower: this.computeCurrentMilitaryPower(), worldWariness: this.state.worldWariness,
+      npcs: this.state.npcCountries, day: this.state.currentDay,
+    };
+  }
+
+  /** Price and load a draft on a scratch ledger, including any old route refund.
+   * The confirmation reruns this plan against current stock before committing. */
+  previewTradeRoute(draft: freight.TradeRouteDraft, replacingId: string | null = null): freight.TradeRouteActionResult {
+    if (replacingId !== null) {
+      const old = this.state.tradeRoutes.find(route => route.id === replacingId);
+      if (!old) return { ok: false, reason: 'route_missing' };
+      return this.planReroute(old, draft);
+    }
+    const ids = new Set(this.state.tradeRoutes.map(route => route.id));
+    let serial = 1;
+    while (ids.has(`route-${serial}`)) serial++;
+    return freight.createTradeRoute(draft, this.tradeContext(), `route-${serial}`);
+  }
+
+  createTradeRoute(draft: freight.TradeRouteDraft): boolean {
+    const result = this.previewTradeRoute(draft);
+    if (!result.ok || !result.route) return false;
+    return this.commitRouteAction(result.route, result);
+  }
+
+  private commitRouteAction(route: freight.TradeRoute, result: freight.TradeRouteActionResult): boolean {
+    if (!result.ok) return false;
+    const index = this.state.tradeRoutes.findIndex(r => r.id === route.id);
+    if (result.route) {
+      if (index < 0) this.state.tradeRoutes.push(result.route);
+      else this.state.tradeRoutes[index] = result.route;
+    } else if (index >= 0) this.state.tradeRoutes.splice(index, 1);
+    this.state.lastPlayerActionDay = this.state.currentDay;
+    this.applyFreightStocks(result);
+    this.emit(STATE_EVENTS.TRADE_ROUTE_CHANGED, { id: route.id, name: result.route?.name ?? route.name });
+    return true;
+  }
+
+  previewTradeRouteRemoval(id: string): freight.TradeRouteRemovalPreview | null {
+    const route = this.state.tradeRoutes.find(r => r.id === id);
+    return route ? freight.previewTradeRouteRemoval(route, this.state) : null;
+  }
+
+  removeTradeRoute(id: string, expected?: freight.TradeRouteRemovalPreview): boolean {
+    const route = this.state.tradeRoutes.find(r => r.id === id);
+    return !!route && this.commitRouteAction(route, freight.removeTradeRoute(route, this.tradeContext(), expected));
+  }
+
+  toggleTradeRoutePause(id: string): boolean {
+    const route = this.state.tradeRoutes.find(r => r.id === id);
+    if (!route || (route.paused && this.getIdleLabor() < freight.TRADE_TRANSPORT_CONFIG[route.mode].labor)) return false;
+    return this.commitRouteAction(route, { ok: true, route: freight.setTradeRoutePaused(route, !route.paused),
+      stockDeltas: {}, resourceDeltas: {} });
+  }
+
+  toggleEscort(id: string): boolean {
+    const route = this.state.tradeRoutes.find(r => r.id === id);
+    return !!route && this.commitRouteAction(route, freight.setTradeRouteEscort(route, !route.escorted, this.tradeContext()));
+  }
+
+  clearRaidWithMilitary(id: string): boolean {
+    const route = this.state.tradeRoutes.find(r => r.id === id);
+    return !!route && this.commitRouteAction(route, freight.clearTradeRouteRaid(route, this.tradeContext()));
+  }
+
+  rerouteTradeRoute(id: string, draft: freight.TradeRouteDraft): boolean {
+    const result = this.previewTradeRoute(draft, id);
+    return !!(result.ok && result.route && this.commitRouteAction(result.route, result));
+  }
+
+  private planReroute(old: freight.TradeRoute, draft: freight.TradeRouteDraft): freight.TradeRouteActionResult {
+    const ctx = this.tradeContext();
+    const refund = freight.removeTradeRoute(old, ctx);
+    if (!refund.ok) return refund;
+    // Simulate both legs of the replacement before publishing any inventory or route change.
+    const settlements = ctx.settlements.map(town => ({ ...town, localStockpile: { ...town.localStockpile } }));
+    updateFreightStocks(settlements, refund);
+    const replacement = freight.createTradeRoute(draft, { ...ctx, settlements,
+      resources: settlements.find(t => t.id === 'capital')!.localStockpile,
+      availableLabor: ctx.availableLabor + routeLaborOf([old]) }, old.id);
+    if (!replacement.ok || !replacement.route) return replacement;
+    updateFreightStocks(settlements, replacement);
+    const stockDeltas: freight.TradeStockDeltas = {};
+    settlements.forEach((town, index) => {
+      const previous = ctx.settlements[index]!.localStockpile;
+      const delta: ResourceBag = {};
+      for (const key of RESOURCE_IDS) {
+        const change = (town.localStockpile[key] ?? 0) - (previous[key] ?? 0);
+        if (change) delta[key] = change;
+      }
+      stockDeltas[town.id] = delta;
+    });
+    return { ...replacement, stockDeltas, resourceDeltas: {} };
+  }
+
+  private applyFreightStocks(change: FreightStocks): void {
+    const activeDelta = updateFreightStocks(this.state.settlements, change, this.active.id);
+    if (Object.keys(activeDelta).length) this.emit(STATE_EVENTS.RESOURCES_CHANGED, { deltas: activeDelta, reason: 'trade_route' });
+  }
+
+  private advanceTradeRoutes(harassed: boolean, worldWariness: number): void {
+    const context = this.tradeContext();
+    context.availableSoldiers = availableSoldiersOf(this.state.populationClasses.soldier, this.state.activeExpeditions);
+    const rng = createRng(this.state.rngSeed ^ Math.imul(context.day, 0x9e3779b1) ^ 0x74726164);
+    const result = freight.tickTradeRoutes(this.state.tradeRoutes, { ...context, harassed, worldWariness, rng: rng.next });
+    this.state.tradeRoutes = result.routes;
+    this.applyFreightStocks(result);
+    const names = new Map(result.routes.map(route => [route.id, route.name]));
+    for (const { routeId, settlementId, cargo } of result.deliveries) {
+      this.emit(STATE_EVENTS.TRADE_ROUTE_DELIVERED, { id: routeId, name: names.get(routeId)!, to: settlementId, cargo });
+    }
+    for (const { routeId, cargo } of result.raids) {
+      this.emit(STATE_EVENTS.TRADE_ROUTE_RAIDED, { id: routeId, name: names.get(routeId)!, cargo });
+    }
+    for (const route of result.routes) {
+      if (!route.paused) this.emit(STATE_EVENTS.TRADE_ROUTE_CHANGED, { id: route.id, name: route.name });
+    }
+  }
+  getActiveSettlementId(): SettlementId { return this.active.id; }
+
+  switchSettlement(id: SettlementId): boolean {
+    const target = this.state.settlements.find(town => town.id === id && town.unlocked);
+    if (!target) return false;
+    if (target === this.active) return true;
+    const from = this.active.id;
+    this.syncActiveSettlement();
+    this.active = target;
+    this.state.activeSettlementId = id;
+    this.state.worldMap = target.worldMap;
+    this.state.buildings = target.buildings;
+    this.state.productionCarry = target.productionCarry;
+    this.worldMapAccessor = new WorldMapAccessor(target.worldMap);
+    this.emit(STATE_EVENTS.SETTLEMENT_SWITCHED, { from, to: id });
+    return true;
+  }
+
+  private nationalBuildings(): BuildingInstance[] {
+    return this.state.settlements.length === 1 ? this.active.buildings
+      : this.state.settlements.filter(s => s.unlocked).flatMap(s => s.buildings);
+  }
+
+  getTreasuryResources() { return Object.freeze({ ...this.state.resources }); }
+
+  getConstructionResources(): Readonly<SettlementState['localStockpile']> {
+    const funds = this.getResources();
+    if (this.active.id === 'capital') return funds;
+    const available = { ...this.state.resources };
+    for (const id of RESOURCE_IDS) {
+      if (id !== 'people' && funds[id]) available[id] = (available[id] ?? 0) + funds[id]!;
+    }
+    return available;
+  }
+
+  /** 开工先扣本邑，不足由王都补齐。王都自身只使用国库，民力另按岗位占用。 */
+  getConstructionSplit(id: ResourceId, amount: number) {
+    const need = id !== 'people' && Number.isFinite(amount) ? Math.max(0, amount) : 0;
+    const local = this.active.id === 'capital' ? 0 : Math.max(0, Math.min(this.active.localStockpile[id] ?? 0, need));
+    const treasury = Math.max(0, Math.min(this.state.resources[id] ?? 0, need - local));
+    return { local, treasury, missing: need - local - treasury };
+  }
+
+  private payConstructionCost(cost: SettlementState['localStockpile'] | undefined) {
+    const available = this.getConstructionResources();
+    return chargeBuildingCost(available, cost, (id, balance) => {
+      const needed = (available[id] ?? 0) - balance;
+      const { local, treasury } = this.getConstructionSplit(id, needed);
+      if (local) this.active.localStockpile[id] = this.active.localStockpile[id]! - local;
+      // A debit can never increase stock. Reapplying the storage cap here
+      // would silently consume excess materials left after a granary removal.
+      if (treasury) this.state.resources[id] = this.state.resources[id]! - treasury;
+    });
   }
 
   /** C1：把古迹链的每一阶段物化为一条合成事件（trigger 概率 0，只由 pendingEventId 显式唤起）。 */
@@ -473,34 +799,50 @@ export class GameStore implements IStateEventEmitter {
 
   // full snapshot for UI rendering; per-frame hot paths should use lightweight getters below
   getState(): Readonly<GameState> {
-    return Object.freeze(structuredClone(this.state));
+    const snapshot = structuredClone(this.state);
+    // structuredClone preserves the shared active-town and top-level array.
+    for (let t = 0; t < snapshot.settlements.length; t++) {
+      const originals = this.state.settlements[t]!.buildings;
+      const copies = snapshot.settlements[t]!.buildings;
+      for (let i = 0; i < copies.length; i++) this.snapshotBuildings.set(copies[i]!, originals[i]!);
+    }
+    return Object.freeze(snapshot);
+  }
+
+  /** Capture immutable bytes before any asynchronous write. No reference to live state leaves this call. */
+  captureSaveJson(now: number): string {
+    return JSON.stringify(serialize({ ...this.state, lastSeenTimestamp: now }, now));
   }
 
   // lightweight getters: zero / shallow copy, safe to call every frame
   getSpeed(): 0 | 1 | 2 | 3 { return this.state.speed; }
   // Slice G：含模态 holder 的有效暂停态；timeSystem / HUD 都读这一份
-  isPaused(): boolean { return this.state.paused || this.pauseHolders.size > 0; }
+  isAtCalendarLimit(): boolean { return this.state.currentDay >= MAX_CALENDAR_DAY; }
+  isPaused(): boolean { return this.state.paused || this.pauseHolders.size > 0 || this.isAtCalendarLimit(); }
 
   /** 模态等系统的软暂停持有引用数 >0（区别于用户 space 暂停；c930-02 键盘守卫读取口）。 */
   hasPauseHolders(): boolean { return this.pauseHolders.size > 0; }
+  hasPauseHolder(holder: string): boolean { return this.pauseHolders.has(holder); }
+  isSolePauseHolder(holder: string): boolean { return this.pauseHolders.size === 1 && this.pauseHolders.has(holder); }
   /** 仅用于诊断 / 测试：玩家手动暂停标志（不含模态 holder） */
   getUserPaused(): boolean { return this.state.paused; }
   getCurrentDay(): number { return this.state.currentDay; }
+  getSaveProgress() { return summarizeSave(this.state); }
   // returns a frozen shallow copy; safe to hold but not safe to mutate (callers shouldn't try)
   getActiveModifiers(): readonly ModifierInstance[] { return Object.freeze([...this.state.activeModifiers]); }
   getBuildings(): readonly BuildingInstance[] { return Object.freeze([...this.state.buildings]); }
   // shallow copy of resources dict; ~8 keys, cheap enough for per-frame use (Slice E Critical)
-  getResources(): Readonly<Partial<Record<ResourceId, number>>> { return Object.freeze({ ...this.state.resources }); }
+  getResources(): Readonly<Partial<Record<ResourceId, number>>> { return Object.freeze({ ...this.active.localStockpile }); }
   /** 当前住房上限（人口可增长到的最大值）= 基数 + working 建筑 housingCapacity，经 country_population_cap modifier 聚合。
    *  与 runPopulationTick 同口径，供 HUD 把"民"显示为 现有/上限（纪元式）。
    *  c1023-02：主体外迁 housingCapFor。 */
   getHousingCap(): number {
-    return housingCapFor(this.state.mode, this.state.buildings, this.state.activeModifiers);
+    return housingCapFor(this.state.mode, this.nationalBuildings(), this.state.activeModifiers);
   }
   /** 占用制：在役建筑(constructing+working)占用的劳力总和 = Σ def.cost.people。paused/derelict 不占编制。
    *  c1023-02：主体外迁 employedLaborOf。 */
   getEmployedLabor(): number {
-    return employedLaborOf(this.state.buildings);
+    return employedLaborOf(this.nationalBuildings(), this.state.tradeRoutes);
   }
   /** 占用制：闲置劳力 = 总人口 − 已占用，clamp≥0。HUD 显示"民 闲置/总人口"，建造门槛用它。 */
   getIdleLabor(): number {
@@ -509,7 +851,7 @@ export class GameStore implements IStateEventEmitter {
   /** B-0：各阶层当前人口 */
   getPopulationClasses(): Readonly<PopulationClasses> { return { ...this.state.populationClasses }; }
   /** B-0：各阶层占用详情 */
-  getClassOccupation() { return computeClassOccupation(this.state.buildings, getBuildingDef); }
+  getClassOccupation() { return computeClassOccupation(this.nationalBuildings(), getBuildingDef); }
   /** B-0：各阶层闲置人口 */
   getIdleByClass() { return getIdleByClass(this.state.populationClasses, this.getClassOccupation()); }
   /** B-0：转化队列 */
@@ -518,7 +860,7 @@ export class GameStore implements IStateEventEmitter {
   startConversion(from: PopulationClass, to: PopulationClass, count: number): boolean {
     return tryStartConversion(
       {
-        buildings: this.state.buildings,
+        buildings: this.nationalBuildings(),
         populationClasses: this.state.populationClasses,
         conversionQueue: this.state.conversionQueue,
       },
@@ -527,7 +869,7 @@ export class GameStore implements IStateEventEmitter {
   }
   /** c1023-04：解锁判定共用输入快照（原三方法各自内联组装的同一组集合同源化）。 */
   private unlockInput() {
-    const built = new Set(this.state.buildings.filter(b => b.status === 'working').map(b => b.defId));
+    const built = new Set(this.nationalBuildings().filter(b => b.status === 'working').map(b => b.defId));
     return {
       grade: this.state.grade,
       adoptedPolicyIds: this.getAdoptedPolicyIds(),
@@ -541,8 +883,14 @@ export class GameStore implements IStateEventEmitter {
     return buildingUnlocked(this.unlockInput(), def);
   }
   /** 建筑解锁详情（供 BuildPanel 区分展示）。c1023-04：主体外迁 buildingUnlockInfo。 */
-  getBuildingUnlockInfo(def: BuildingDef): { state: 'buildable' | 'grade_locked' | 'prereq_locked'; reason: string } {
-    return buildingUnlockInfo(this.unlockInput(), def);
+  getBuildingUnlockInfo(def: BuildingDef, input = this.unlockInput()): { state: 'buildable' | 'grade_locked' | 'prereq_locked'; reason: string } {
+    return buildingUnlockInfo(input, def);
+  }
+
+  /** One short-lived snapshot for a complete pass through the building list. */
+  getBuildingUnlockSnapshot() {
+    const input = this.unlockInput();
+    return (def: BuildingDef) => this.getBuildingUnlockInfo(def, input);
   }
 
   /** 分阶段：国策是否已解锁（国格门槛 + prerequisites 全部已采纳）。c1023-04：主体外迁 policyUnlocked。 */
@@ -550,8 +898,122 @@ export class GameStore implements IStateEventEmitter {
     return policyUnlocked(this.unlockInput(), def);
   }
   getLastSeenTimestamp(): number { return this.state.lastSeenTimestamp; }
+  getRoadNetwork(town = this.active): ReturnType<typeof computeRoadNetwork> {
+    return this.fields.get(town)!.roadNetwork ??= computeRoadNetwork(town.worldMap, town.buildings, this.state.mode === 'story');
+  }
+
+  private getEleganceField(town = this.active) {
+    return this.fields.get(town)!.elegance ??= computeElegance(town.worldMap, town.buildings);
+  }
+
+  getEleganceAt(x: number, y: number): number {
+    return tileElegance(this.getEleganceField(), x, y);
+  }
+
+  getBuildingElegance(index: number): number {
+    return this.getEleganceField().buildings[index] ?? 0;
+  }
+
+  getBaseInfluenceGain(day: number): number {
+    const bonus = day % 10 === 0 ? this.state.settlements.reduce((sum, town) => sum + (town.unlocked ? this.getEleganceField(town).summary.influencePerTenDays : 0), 0) : 0;
+    return this.state.grade + 1 + bonus;
+  }
+
+  getCityEleganceSummary() {
+    return this.getEleganceField().summary;
+  }
+
+  private invalidateBuildingFields(town = this.active): void {
+    this.fields.set(town, {});
+  }
+
+  /** Keep other buildings' settled outputs when a player changes a single site. */
+  private invalidateBuildingProduction(town: SettlementState, index: number, removed = false): void {
+    const result = this.lastTownProduction.get(town);
+    if (!result || index < 0 || index >= result.buildingDetails.length) return;
+    const buildingDetails = result.buildingDetails.slice();
+    if (removed) {
+      buildingDetails.splice(index, 1);
+      for (let next = index; next < buildingDetails.length; next++) {
+        const detail = buildingDetails[next];
+        if (detail) buildingDetails[next] = { ...detail, buildingIndex: next };
+      }
+    } else {
+      // A changed site has no result until its next daily settlement.
+      delete buildingDetails[index];
+    }
+    this.lastTownProduction.set(town, { ...result, buildingDetails });
+  }
+
+  private quoteRoadStone(cost: number) {
+    const { local, treasury } = this.getConstructionSplit('stone', cost);
+    return { local, treasury, missing: Math.max(0, cost - (local + treasury)) };
+  }
+
+  previewRoadBatch(cells: readonly RoadCell[], type: 0 | 1 | 2): RoadBatchPreview {
+    const plan = planRoadBatch(this.worldMapAccessor, this.state.buildings, cells, type);
+    if (!plan.ok) return plan;
+    const quote = { changed: plan.changed, stoneCost: plan.stoneCost, ...this.quoteRoadStone(plan.stoneCost) };
+    return quote.missing ? { ok: false, reason: 'insufficient_resources', ...quote } : { ok: true, ...quote };
+  }
+
+  placeRoadBatch(cells: readonly RoadCell[], type: 0 | 1 | 2): RoadBatchResult {
+    const plan = planRoadBatch(this.worldMapAccessor, this.state.buildings, cells, type);
+    if (!plan.ok) return plan;
+    if (!plan.changed) return { ok: true, changed: 0, stoneCost: 0 };
+    const { local, treasury, missing } = this.quoteRoadStone(plan.stoneCost);
+    if (missing) return { ok: false, reason: 'insufficient_resources' };
+    const edit: RoadEdit = {
+      day: this.state.currentDay, type, previous: new Map(), debits: [],
+      stoneCost: plan.stoneCost, changed: plan.changed,
+    };
+    if (local) edit.debits.push(stoneDebit(this.active, local));
+    if (treasury) edit.debits.push(stoneDebit(this.state.settlements.find(town => town.id === 'capital')!, treasury));
+    const map = this.state.worldMap;
+    const roads = map.roads ??= Array<number>(map.width * map.height).fill(0);
+    for (const index of plan.indices) {
+      edit.previous.set(index, roads[index] ?? 0);
+      roads[index] = type;
+    }
+    this.roadEdits.set(this.active.id, edit);
+    this.applyRoadCosts(edit, false);
+    return { ok: true, changed: plan.changed, stoneCost: plan.stoneCost };
+  }
+
+  getRoadUndo() {
+    const edit = this.roadEdits.get(this.active.id);
+    if (!edit || edit.day !== this.state.currentDay) return null;
+    return { changed: edit.changed, stoneCost: edit.stoneCost, type: edit.type };
+  }
+
+  undoRoadBatch(): { ok: false; reason: 'expired' | 'blocked' | 'storage' } | { ok: true; changed: number; refunded: number } {
+    const edit = this.roadEdits.get(this.active.id);
+    if (!edit || edit.day !== this.state.currentDay) return { ok: false, reason: 'expired' };
+    const blocker = roadUndoBlocker(edit, this.active);
+    if (blocker) return { ok: false, reason: blocker };
+    for (const [index, value] of edit.previous) this.state.worldMap.roads![index] = value;
+    this.roadEdits.delete(this.active.id);
+    this.applyRoadCosts(edit, true);
+    return { ok: true, changed: edit.changed, refunded: edit.stoneCost };
+  }
+
+  private applyRoadCosts(edit: RoadEdit, refund: boolean): void {
+    const sign = refund ? 1 : -1;
+    for (const { owner, amount } of edit.debits) {
+      owner.localStockpile.stone = (owner.localStockpile.stone ?? 0) + sign * amount;
+    }
+    this.fields.get(this.active)!.roadNetwork = undefined;
+    this.fields.get(this.active)!.housingServices = undefined;
+    this.state.lastPlayerActionDay = this.state.currentDay;
+    if (edit.stoneCost) {
+      this.emit(STATE_EVENTS.RESOURCES_CHANGED, { deltas: { stone: sign * edit.stoneCost }, reason: refund ? 'road_undo' : 'road_cost' });
+    }
+    this.emit(STATE_EVENTS.ROAD_CHANGED, { changed: edit.changed, stoneCost: refund ? 0 : edit.stoneCost });
+  }
+
   getWorldMap(): WorldMapAccessor { return this.worldMapAccessor; }
   getPendingEventId(): string | null { return this.state.pendingEventId; }
+  getLastEventDay(): number { return this.state.lastEventDay; }
   getActiveDecrees(): readonly { id: string; currentStage: number; daysElapsed: number }[] {
     return Object.freeze(this.state.activeDecrees.map(d => ({ ...d })));
   }
@@ -748,7 +1210,7 @@ export class GameStore implements IStateEventEmitter {
 
   private setResourceClamped(id: ResourceId, value: number): void {
     // c1023-01：钳制换算外迁 clampResourceValue（NaN→null）；告警去重与库存写入仍在此（副作用归 store）
-    const clamped = clampResourceValue(value, this.getResourceCap(id));
+    const clamped = clampResourceValue(value, resourceCapFor(id, this.state.settlements.find(s => s.id === 'capital')!.buildings));
     if (clamped === null) {
       // c1006-02（c1004-20 三选·推荐组合①）：NaN 增量静默丢弃点补 warn（带去重护栏：
       // 同 id 首条后静默，防上游 bug 持续时每 tick 刷屏）。
@@ -768,13 +1230,29 @@ export class GameStore implements IStateEventEmitter {
    * 给 HUD 供需面板（ProductionPanel）用——生产面板即主战场（戴森球/纪元 1800 供需表启示）。
    */
   getDailyRates(): Partial<Record<ResourceId, DailyRateRow>> {
-    // c1023-01：主体外迁 dailyRatesSnapshot（与生产 tick 同源口径不变）
-    return dailyRatesSnapshot({
+    return dailyRatesSnapshot(this.dailyRatesInput());
+  }
+
+  private dailyRatesInput(): DailyRatesInput & { worldMap: WorldMap } {
+    return {
+      logistics: this.getRoadNetwork().buildings,
+      fractionalCarry: this.state.productionCarry,
+      worldMap: this.state.worldMap,
       buildings: this.state.buildings,
-      populationClasses: this.state.populationClasses,
-      resources: this.state.resources,
+      populationClasses: this.active.id === 'capital' ? this.state.populationClasses : createDefaultPopulation(0),
+      resources: this.active.localStockpile,
+      settlementBiomeMul: SETTLEMENT_DEFS[this.active.id].productionMul,
       activeModifiers: this.state.activeModifiers,
-    });
+    };
+  }
+
+  getFarmPlan(count?: number) {
+    return planFarms(this.dailyRatesInput(), this.getConstructionResources().wood ?? 0,
+      this.placementLabor(), count);
+  }
+
+  previewFarmYield(x: number, y: number) {
+    return farmYieldAt(this.dailyRatesInput(), this.getRoadNetwork(), this.state.mode === 'story', x, y);
   }
 
   addResource(id: ResourceId, amount: number, reason?: string): void {
@@ -801,7 +1279,7 @@ export class GameStore implements IStateEventEmitter {
   }
 
   setSpeed(s: 0 | 1 | 2 | 3): void {
-    if (this.state.speed === s) return;
+    if (this.state.speed === s || this.isAtCalendarLimit()) return;
     this.state.speed = s;
     this.autoUnpause();
     // d914-18：同上
@@ -809,7 +1287,7 @@ export class GameStore implements IStateEventEmitter {
   }
 
   setPaused(b: boolean): void {
-    if (this.state.paused === b) return;
+    if (this.state.paused === b || this.isAtCalendarLimit()) return;
     const wasEffective = this.isPaused();
     this.state.paused = b;
     const isEffective = this.isPaused();
@@ -853,27 +1331,24 @@ export class GameStore implements IStateEventEmitter {
     this.emit(STATE_EVENTS.MODIFIER_REMOVED, { id });
   }
 
+  /** The read-only labor gate shared by placement and its map preview. */
+  hasLaborForPlacement(requiredPeople: number): boolean {
+    if (!(requiredPeople > 0)) return true;
+    return this.placementLabor() >= requiredPeople;
+  }
+
+  private placementLabor(): number {
+    const occ = this.getClassOccupation();
+    const totalIdle = totalPopulation(this.state.populationClasses)
+      - (occ.farmer + occ.worker + occ.soldier + occ.scholar);
+    return Math.max(0, totalIdle - routeLaborOf(this.state.tradeRoutes));
+  }
+
   placeBuilding(def: BuildingDef, gridX: number, gridY: number, bounds: MapBounds): PlacementResult {
     const result = canPlace(
-      this.state.resources, this.state.buildings, def, gridX, gridY, bounds, this.worldMapAccessor,
+      this.getConstructionResources(), this.state.buildings, def, gridX, gridY, bounds, this.worldMapAccessor,
     );
     if (!result.ok) return result;
-
-    // B-0 占用制：检查总闲置人口是否足够（任意阶层可被建筑招募）。
-    const requiredPeople = def.cost.people ?? 0;
-    if (requiredPeople > 0) {
-      const occ = this.getClassOccupation();
-      const totalIdle = totalPopulation(this.state.populationClasses)
-        - (occ.farmer + occ.worker + occ.soldier + occ.scholar);
-      if (totalIdle < requiredPeople) {
-        return { ok: false, reason: 'insufficient_labor' };
-      }
-      const cls: PopulationClass = def.classType ?? 'farmer';
-      this.autoRecruitToClass(cls, requiredPeople);
-    }
-
-    // c1023-04：扣费循环外迁 chargeBuildingCost（people 不作造价消耗，占用由 employedLabor 计算）
-    const deltas = chargeBuildingCost(this.state.resources, def.cost, (id, v) => this.setResourceClamped(id, v));
 
     const building: BuildingInstance = {
       defId: def.id,
@@ -883,13 +1358,126 @@ export class GameStore implements IStateEventEmitter {
       constructionProgress: 0,
       modifiers: [],
     };
-    this.state.buildings.push(building);
+    return this.startBuildingConstruction(def, building, true);
+  }
+
+  /** Shared paid start: finish state changes before notifying synchronous observers. */
+  private startBuildingConstruction(def: BuildingDef, building: BuildingInstance, append: boolean): PlacementResult {
+    if (costUnaffordable(this.getConstructionResources(), def.cost)) return { ok: false, reason: 'insufficient_resources' };
+    const requiredPeople = def.cost.people ?? 0;
+    if (!this.hasLaborForPlacement(requiredPeople)) return { ok: false, reason: 'insufficient_labor' };
+    if (requiredPeople > 0) this.autoRecruitToClass(def.classType ?? 'farmer', requiredPeople);
+    const deltas = this.payConstructionCost(def.cost);
+    building.status = 'constructing';
+    building.constructionProgress = 0;
+    if (append) this.state.buildings.push(building);
+    this.invalidateBuildingFields();
+    this.state.lastPlayerActionDay = this.state.currentDay;
     if (Object.keys(deltas).length > 0) {
       this.emit(STATE_EVENTS.RESOURCES_CHANGED, { deltas, reason: 'building_cost' });
     }
     this.emit(STATE_EVENTS.BUILDING_PLACED, building);
-    this.state.lastPlayerActionDay = this.state.currentDay; // c1007-30：玩家动作点，idleDays 归位点
     this.autoUnpause();
+    return { ok: true };
+  }
+
+  /** Reserve only a legal footprint; payment and unlock checks occur when committed. */
+  placeBlueprint(def: BuildingDef, x: number, y: number, bounds: MapBounds): PlacementResult {
+    if (isAdvancedHousing(def.id)) return { ok: false, reason: 'upgrade_only' };
+    const result = canPlaceFootprint(this.state.buildings, def, x, y, bounds, this.worldMapAccessor);
+    if (!result.ok) return result;
+    const instance: BuildingInstance = {
+      defId: def.id, position: { x, y }, status: 'blueprint', tier: def.tier,
+      constructionProgress: 0, modifiers: [],
+    };
+    this.state.buildings.push(instance);
+    this.invalidateBuildingFields();
+    this.state.lastPlayerActionDay = this.state.currentDay;
+    this.emit(STATE_EVENTS.BLUEPRINT_PLACED, instance);
+    return { ok: true };
+  }
+
+  private inspectBlueprint(index: number, input?: UnlockInput):
+    { ok: true; def: BuildingDef; instance: BuildingInstance } | Extract<ConstructionOperationResult, { ok: false }> {
+    const instance = this.state.buildings[index];
+    if (!instance) return { ok: false, reason: 'unknown_building' };
+    if (instance.status !== 'blueprint') return { ok: false, reason: 'not_blueprint' };
+    const def = getBuildingDef(instance.defId);
+    if (!def) return { ok: false, reason: 'unknown_def' };
+    if (!buildingUnlocked(input ?? this.unlockInput(), def)) return { ok: false, reason: 'locked' };
+    const spatial = canPlaceFootprint(this.state.buildings, def, instance.position.x, instance.position.y,
+      this.worldMapAccessor.getDimensions(), this.worldMapAccessor, index);
+    if (!spatial.ok) return spatial;
+    return { ok: true, def, instance };
+  }
+
+  commitBlueprint(index: number): ConstructionOperationResult {
+    const candidate = this.inspectBlueprint(index);
+    if (!candidate.ok) return candidate;
+    return this.startBuildingConstruction(candidate.def, candidate.instance, false);
+  }
+
+  previewBlueprintBatch(): BlueprintBatchPreview {
+    const input = this.unlockInput();
+    return planBlueprintBatch(this.state.buildings, this.getConstructionResources(), this.placementLabor(),
+      index => this.inspectBlueprint(index, input), (id, amount) => this.getConstructionSplit(id, amount));
+  }
+
+  private blueprintBatchDepth = 0;
+  get committingBlueprints(): boolean { return this.blueprintBatchDepth > 0; }
+
+  /** Keep per-building events synchronous, but let renderers paint the final state once. */
+  commitAllBlueprints(): BlueprintCommitSummary {
+    const summary: BlueprintCommitSummary = { committed: 0, skipped: 0, results: [] };
+    const blueprints = this.state.buildings.filter(b => b.status === 'blueprint');
+    if (!blueprints.length) return summary;
+    this.blueprintBatchDepth++;
+    try {
+      for (const instance of blueprints) {
+        const index = this.state.buildings.indexOf(instance);
+        const result = this.commitBlueprint(index);
+        summary.results.push({ index, result });
+        if (result.ok) summary.committed++;
+        else summary.skipped++;
+      }
+    } finally {
+      this.blueprintBatchDepth--;
+      if (!this.committingBlueprints) this.emit(STATE_EVENTS.BLUEPRINT_BATCH_FINISHED, undefined);
+    }
+    return summary;
+  }
+
+  /** Read-only relocation preview, including material affordability and hard terrain rules. */
+  canRelocateBuilding(index: number, newX: number, newY: number, bounds: MapBounds = this.worldMapAccessor.getDimensions()): ConstructionOperationResult {
+    const instance = this.state.buildings[index];
+    if (!instance) return { ok: false, reason: 'unknown_building' };
+    if (instance.status !== 'working' && instance.status !== 'blueprint') return { ok: false, reason: 'invalid_status' };
+    const def = getBuildingDef(instance.defId);
+    if (!def) return { ok: false, reason: 'unknown_def' };
+    const spatial = canPlaceFootprint(this.state.buildings, def, newX, newY,
+      bounds, this.worldMapAccessor, index);
+    if (!spatial.ok) return spatial;
+    if (instance.position.x === newX && instance.position.y === newY) return { ok: true };
+    const cost = relocationCost(def.cost, instance.status, this.state.mode, this.state.currentDay);
+    if (costUnaffordable(this.getConstructionResources(), cost)) return { ok: false, reason: 'insufficient_resources' };
+    return { ok: true };
+  }
+
+  relocateBuilding(index: number, newX: number, newY: number, bounds: MapBounds = this.worldMapAccessor.getDimensions()): ConstructionOperationResult {
+    const result = this.canRelocateBuilding(index, newX, newY, bounds);
+    if (!result.ok) return result;
+    const instance = this.state.buildings[index]!;
+    const def = getBuildingDef(instance.defId)!;
+    const from = { ...instance.position };
+    if (from.x === newX && from.y === newY) return { ok: true };
+    const cost = relocationCost(def.cost, instance.status, this.state.mode, this.state.currentDay);
+    const deltas = this.payConstructionCost(cost);
+    instance.position = { x: newX, y: newY };
+    this.invalidateBuildingFields();
+    this.invalidateBuildingProduction(this.active, index);
+    this.state.lastPlayerActionDay = this.state.currentDay;
+    if (Object.keys(deltas).length) this.emit(STATE_EVENTS.RESOURCES_CHANGED, { deltas, reason: 'building_relocation' });
+    this.emit(STATE_EVENTS.BUILDING_RELOCATED, { instance, from, to: { ...instance.position } });
     return { ok: true };
   }
 
@@ -908,9 +1496,63 @@ export class GameStore implements IStateEventEmitter {
    * 成功路径：扣 upgradeCost → status='constructing' + upgradingTo=target →
    * tickDay 推进 upgradeTime 天后 finishUpgrade()（事件 BUILDING_UPGRADED）。
    */
-  upgradeBuilding(x: number, y: number): { ok: true } | { ok: false; reason: string; missing?: string[] } {
-    const inst = this.state.buildings.find(b => b.position.x === x && b.position.y === y);
+  upgradeBuilding(x: number, y: number) {
+    const index = this.state.buildings.findIndex(b => b.position.x === x && b.position.y === y);
+    return this.startUpgrade(index);
+  }
+
+  private housingServices() {
+    return this.fields.get(this.active)!.housingServices ??= housingCoverage(this.state.worldMap, this.state.buildings);
+  }
+
+  evaluateHousingUpgrade(index: number) {
+    return evaluateHousing(this.state.buildings, index, this.getConstructionResources(),
+      this.getBuildingElegance(index), this.housingServices());
+  }
+
+  /** 逐户核对晋升条件。各户对同一份现有库存核算，实际开工仍依次扣料。 */
+  getHousingUpgradeSummary() {
+    const buildings = this.state.buildings;
+    const resources = this.getConstructionResources();
+    const services = this.housingServices();
+    const blockers = new Map<string, number>();
+    let eligible = 0, candidates = 0;
+    for (let index = 0; index < buildings.length; index++) {
+      const building = buildings[index]!;
+      if (!housingTarget(building.defId) || building.status !== 'working' || building.upgradingTo) continue;
+      candidates++;
+      const result = evaluateHousing(buildings, index, resources, this.getBuildingElegance(index), services);
+      if (result.eligible) eligible++;
+      for (const reason of result.missing) blockers.set(reason, (blockers.get(reason) ?? 0) + 1);
+    }
+    const missing = Array.from(blockers, ([reason, count]) => ({ reason, count }));
+    return { eligible, candidates, missing };
+  }
+
+  canUpgradeHousing(index: number): boolean {
+    return this.evaluateHousingUpgrade(index).eligible;
+  }
+
+  upgradeHousing(index: number) {
+    const target = housingTarget(this.state.buildings[index]?.defId ?? '');
+    if (!target) return { ok: false as const, reason: 'no_upgrade_path' };
+    return this.startUpgrade(index, target);
+  }
+
+  upgradeAllEligibleHousing() {
+    const summary = { upgraded: 0, skipped: 0 };
+    const candidates = this.state.buildings.filter(b => housingTarget(b.defId));
+    for (const b of candidates) {
+      if (this.upgradeHousing(this.state.buildings.indexOf(b)).ok) summary.upgraded++;
+      else summary.skipped++;
+    }
+    return summary;
+  }
+
+  private startUpgrade(index: number, selectedTarget?: string): { ok: true } | { ok: false; reason: string; missing?: string[] } {
+    const inst = this.state.buildings[index];
     if (!inst) return { ok: false, reason: 'unknown_building' };
+    const { x, y } = inst.position;
     if (inst.upgradingTo) return { ok: false, reason: 'already_upgrading' };
     if (inst.status !== 'working') return { ok: false, reason: 'not_working' };
     const fromDef = getBuildingDef(inst.defId);
@@ -921,9 +1563,28 @@ export class GameStore implements IStateEventEmitter {
     // c1023-04：归一式外迁 normalizeUpgradeTargets。
     const upgradeTargets = normalizeUpgradeTargets(fromDef);
     if (upgradeTargets.length === 0) return { ok: false, reason: 'no_upgrade_path' };
-    const targetId = upgradeTargets[0];
+    const targetId = selectedTarget ?? upgradeTargets[0];
+    if (selectedTarget && !upgradeTargets.includes(selectedTarget)) return { ok: false, reason: 'no_upgrade_path' };
+    if (targetId && isAdvancedHousing(targetId)) {
+      const evaluation = this.evaluateHousingUpgrade(index);
+      if (!evaluation.eligible || evaluation.targetId !== targetId) {
+        return { ok: false, reason: 'prerequisites_unmet', missing: evaluation.missing };
+      }
+    }
     const toDef = targetId === undefined ? undefined : getBuildingDef(targetId);
     if (!toDef) return { ok: false, reason: 'unknown_target_def' };
+    if (this.worldMapAccessor.hasRoad(x, y, toDef.size.width, toDef.size.height)) return { ok: false, reason: 'overlap' };
+    if (!meetsTerrainPlacement(toDef, x, y, this.worldMapAccessor)) {
+      return { ok: false, reason: 'unbuildable_terrain' };
+    }
+    // A planned footprint is reserved even before it starts construction.
+    const overlapsBlueprint = this.state.buildings.some(b => {
+      if (b.status !== 'blueprint') return false;
+      const blueprintDef = getBuildingDef(b.defId);
+      return !blueprintDef || aabbOverlap(x, y, toDef.size.width, toDef.size.height,
+        b.position.x, b.position.y, blueprintDef.size.width, blueprintDef.size.height);
+    });
+    if (overlapsBlueprint) return { ok: false, reason: 'overlap' };
 
     // 前置（bld_*=已建建筑；pol_*=已采纳国策；decree_*=已完成朝令）
     const builtDefIds = new Set(
@@ -947,25 +1608,20 @@ export class GameStore implements IStateEventEmitter {
     const toRequiredPeople = toDef.cost.people ?? 0;
     const fromPeople = fromDef.cost.people ?? 0;
     const netNeeded = Math.max(0, toRequiredPeople - fromPeople);
-    if (netNeeded > 0) {
-      const occ = this.getClassOccupation();
-      const totalIdle = totalPopulation(this.state.populationClasses)
-        - (occ.farmer + occ.worker + occ.soldier + occ.scholar);
-      if (totalIdle < netNeeded) {
-        return { ok: false, reason: 'insufficient_labor' };
-      }
-    }
+    if (!this.hasLaborForPlacement(netNeeded)) return { ok: false, reason: 'insufficient_labor' };
 
     // 资源：升级专用 cost；未给则回退到 toDef.cost（c1023-04：预检/扣费外迁 costUnaffordable / chargeBuildingCost）
     const cost = toDef.upgradeCost ?? toDef.cost;
-    if (costUnaffordable(this.state.resources, cost)) {
+    if (costUnaffordable(this.getConstructionResources(), cost)) {
       return { ok: false, reason: 'insufficient_resources' };
     }
-    const deltas = chargeBuildingCost(this.state.resources, cost, (id, v) => this.setResourceClamped(id, v));
+    const deltas = this.payConstructionCost(cost);
 
     inst.upgradingTo = toDef.id;
     inst.constructionProgress = 0;
     inst.status = 'constructing';
+    this.invalidateBuildingFields();
+    this.invalidateBuildingProduction(this.active, index);
 
     if (Object.keys(deltas).length > 0) {
       this.emit(STATE_EVENTS.RESOURCES_CHANGED, { deltas, reason: 'building_upgrade' });
@@ -976,21 +1632,29 @@ export class GameStore implements IStateEventEmitter {
   /** 拆除建筑（按引用定位）。返还 50% 非民材料；释放占用劳力（employedLabor 自动重算）。
    *  constructing/working 都可拆。找不到返回 false。 */
   removeBuilding(instance: BuildingInstance): boolean {
-    // 按引用或位置匹配（位置唯一，见 canPlace overlap）——调用方可能传 getState() 的克隆，引用匹配会失效。
-    let idx = this.state.buildings.indexOf(instance);
-    if (idx === -1) {
-      idx = this.state.buildings.findIndex(b => b.position.x === instance.position.x && b.position.y === instance.position.y);
-    }
+    if (!instance?.position) return false;
+    const original = this.snapshotBuildings.get(instance) ?? instance;
+    if (original.defId !== instance.defId || original.status !== instance.status
+      || original.position.x !== instance.position.x || original.position.y !== instance.position.y) return false;
+    const idx = this.state.buildings.indexOf(original);
     const removed = idx !== -1 ? this.state.buildings[idx] : undefined;
     if (!removed) return false;
     this.state.buildings.splice(idx, 1);
+    this.invalidateBuildingFields();
+    this.invalidateBuildingProduction(this.active, idx, true);
     const def = getBuildingDef(removed.defId);
     // c1023-04：半价返还外迁 buildingRefundDeltas（50% 非民材料；占用制民不返还）
-    const deltas = buildingRefundDeltas(def?.cost);
-    if (Object.keys(deltas).length > 0) {
-      this.emit(STATE_EVENTS.RESOURCES_CHANGED, { deltas, reason: 'building_refund' });
+    const refund = removed.status === 'blueprint' ? {} : buildingRefundDeltas(def?.cost);
+    const receipt = planStockDeposit(this.active, refund);
+    const stock = this.active.localStockpile;
+    for (const id of RESOURCE_IDS) {
+      const amount = receipt.received[id];
+      if (amount) stock[id] = (stock[id] ?? 0) + amount;
     }
-    this.emit(STATE_EVENTS.BUILDING_REMOVED, { instance });
+    if (Object.keys(receipt.received).length > 0) {
+      this.emit(STATE_EVENTS.RESOURCES_CHANGED, { deltas: receipt.received, reason: 'building_refund' });
+    }
+    this.emit(STATE_EVENTS.BUILDING_REMOVED, { instance: removed, receipt });
     return true;
   }
 
@@ -1005,13 +1669,14 @@ export class GameStore implements IStateEventEmitter {
   // 日历推进是前置步；随后按 dayPipeline.DAY_PHASE_ORDER 依次执行各域阶段。
   tickDay(): void {
     const prevDay = this.state.currentDay;
-    // c919-04 TODO①：tick clamp——到上界后时间停走（与 saveLoad MAX_SAVE_CURRENT_DAY 同值；导入会成环故就地声明）。
-    const MAX_CURRENT_DAY = 3600;
     // c1028-05（L9 收口）：上界后全管线短路。旧形态只钳日号、pipeline 照跑＝同一日历日
     // 被无限重放结算（production/starvation/endgame 波次逐 tick 复发），护栏变漏洞。
-    if (prevDay >= MAX_CURRENT_DAY) return;
+    if (this.isAtCalendarLimit()) return;
+    const beforeBronze = this.state.resources.bronze ?? 0;
+    const reachesLimit = prevDay + 1 >= MAX_CALENDAR_DAY && !this.isPaused();
     const calBefore = dayToCalendar(prevDay);
-    this.state.currentDay = Math.min(prevDay + 1, MAX_CURRENT_DAY);
+    this.state.currentDay = Math.min(prevDay + 1, MAX_CALENDAR_DAY);
+    this.roadEdits.clear();
     const calAfter = dayToCalendar(this.state.currentDay);
 
     runDayPipeline(buildDayPipeline({
@@ -1038,6 +1703,9 @@ export class GameStore implements IStateEventEmitter {
       historian: () => this.runHistorianTick(),
       sentimentSettle: () => this.runSentimentSettlePhase(),
     }));
+    this.lastCapitalBronzeDelta = (this.state.resources.bronze ?? 0) - beforeBronze;
+    // 最后一天完整结算一次，随后显式通知 HUD 与暂停提示。读档时由 STATE_REPLACED 同步。
+    if (reachesLimit && this.isAtCalendarLimit()) this.emit(STATE_EVENTS.PAUSED_CHANGED, true);
   }
 
   /** c1023-05：到期判定外迁 expireModifiersStep；条件写回与 MODIFIER_REMOVED emit 次序保真。 */
@@ -1065,12 +1733,22 @@ export class GameStore implements IStateEventEmitter {
   }
 
   private runConstructionPhase(): void {
+    for (const town of this.state.settlements) {
+      if (town.unlocked) this.advanceTownConstruction(town);
+    }
+  }
+
+  private advanceTownConstruction(town: SettlementState): void {
     // A-3：季节影响建筑工期（春 +20% 速度 / 冬 -33% 速度）— 仅有在建时才算。
     // c1023-04：乘数与推进循环外迁 constructionSpeedMultiplier / advanceConstruction（完工收尾经 io 回调）。
-    const constructionSpeedMul = constructionSpeedMultiplier(this.state.buildings, this.state.activeModifiers);
-    advanceConstruction(this.state.buildings, constructionSpeedMul, {
-      onCompleted: (b) => this.emit(STATE_EVENTS.BUILDING_COMPLETED, b),
+    const constructionSpeedMul = constructionSpeedMultiplier(town.buildings, this.state.activeModifiers);
+    advanceConstruction(town.buildings, constructionSpeedMul, {
+      onCompleted: (b) => {
+        this.invalidateBuildingFields(town);
+        if (town === this.active) this.emit(STATE_EVENTS.BUILDING_COMPLETED, b);
+      },
       finishUpgrade: (b, targetDef) => {
+        this.invalidateBuildingFields(town);
         const oldDefId = b.defId;
         b.defId = b.upgradingTo!;
         b.tier = targetDef.tier;
@@ -1083,7 +1761,16 @@ export class GameStore implements IStateEventEmitter {
         if (toPeople > 0) {
           this.autoRecruitToClass(toCls, toPeople);
         }
-        this.emit(STATE_EVENTS.BUILDING_UPGRADED, {
+        if (housingTarget(oldDefId) === targetDef.id) {
+          const idle = this.getIdleByClass();
+          const destination = targetDef.id === 'bld_tile_house' ? 'worker' : 'scholar';
+          const source = destination === 'scholar' && idle.worker >= 1 ? 'worker' : 'farmer';
+          if (idle[source] >= 1) {
+            this.state.populationClasses[source]--;
+            this.state.populationClasses[destination]++;
+          }
+        }
+        if (town === this.active) this.emit(STATE_EVENTS.BUILDING_UPGRADED, {
           instance: b, fromDefId: oldDefId, toDefId: b.defId,
         });
       },
@@ -1107,20 +1794,51 @@ export class GameStore implements IStateEventEmitter {
     }
   }
 
-  /** 当日产出 / 维护开销 → 资源 deltas（grain 等）。c1023-04：组装外迁 productionTickCore。 */
-  private runProductionTick(): void {
-    const result = productionTickCore(
-      this.state.buildings,
-      this.state.resources,
-      this.state.activeModifiers,
-      this.state.productionCarry,
-    );
-    // 把本 tick 的小数残差留到下一 tick（Slice G hardening 分数累加器）
-    this.state.productionCarry = result.fractionalCarry;
-    if (Object.keys(result.deltas).length > 0) {
-      this.applyDayDeltas(result.deltas);
+  /** 按当前库存预演生产；buildingDetails 与 getBuildings() 的顺序一致，不推进时间或写入存档。 */
+  getProductionForecast(): ProductionTickResult {
+    return this.forecastTown(this.active);
+  }
+
+  /** Read-only result. New or changed sites have no indexed detail until the next tick. */
+  getLastTownProduction(): ProductionTickResult | undefined {
+    return this.lastTownProduction.get(this.active);
+  }
+
+  getLastCapitalBronzeDelta(): number | undefined { return this.lastCapitalBronzeDelta; }
+
+  private forecastTown(town: SettlementState): ProductionTickResult {
+    const forecast = productionTickCore(town.buildings, town.localStockpile, this.state.activeModifiers,
+      town.productionCarry, town.worldMap, this.getRoadNetwork(town).buildings, SETTLEMENT_DEFS[town.id].productionMul);
+    if ((forecast.deltas.influence ?? 0) > 0) {
+      const room = Math.max(0, this.getInfluenceCap() - (town.localStockpile.influence ?? 0));
+      forecast.deltas.influence = Math.min(room, forecast.deltas.influence!);
     }
-    this.emit(STATE_EVENTS.PRODUCTION_TICK, result);
+    return forecast;
+  }
+
+  private runProductionTick(): void {
+    for (const town of this.state.settlements) {
+      if (!town.unlocked) continue;
+      const result = this.forecastTown(town);
+      this.lastTownProduction.set(town, result);
+      town.productionCarry = result.fractionalCarry;
+      if (town === this.active) this.state.productionCarry = town.productionCarry;
+      this.applyTownDeltas(town, result.deltas);
+      if (town === this.active) this.emit(STATE_EVENTS.PRODUCTION_TICK, result);
+    }
+  }
+
+  private applyTownDeltas(town: SettlementState, deltas: SettlementState['localStockpile']): void {
+    if (!Object.keys(deltas).length) return;
+    if (town.id === 'capital') {
+      this.applyDayDeltas(deltas);
+      return;
+    }
+    applyResourceDeltas(town.localStockpile, deltas, (id, value) => {
+      const clamped = clampResourceValue(value, resourceCapFor(id, town.buildings));
+      if (clamped !== null) town.localStockpile[id] = clamped;
+    });
+    if (town === this.active) this.emit(STATE_EVENTS.RESOURCES_CHANGED, { deltas });
   }
 
   /**
@@ -1301,7 +2019,7 @@ export class GameStore implements IStateEventEmitter {
   getPlayerMorale(): number { return this.state.playerMorale; }
   /** A2：各阶层当前未满足的需求名（供人口面板显示缺口）。c1023-02：主体外迁 classNeedsGaps。 */
   getClassNeedsGaps(): Record<PopulationClass, string[]> {
-    return classNeedsGaps(this.state.buildings, this.state.resources);
+    return classNeedsGaps(this.nationalBuildings(), this.state.resources);
   }
   /** 现行怨愤 = 明文状态 + country_wrath modifier 累加（让朝令/事件能推动米值），clamp 0..100。 */
   getPublicWrath(): number {
@@ -1400,6 +2118,7 @@ export class GameStore implements IStateEventEmitter {
   // Phase1 模式外壳：仅记录玩法模式，沙盒/故事外壳用；不 emit（无 UI 实时依赖）
   getMode(): 'sandbox' | 'story' { return this.state.mode; }
   setMode(mode: 'sandbox' | 'story'): void { this.state.mode = mode; }
+  setFounding(founding: Founding): void { this.state.founding = { ...founding }; }
 
   private findNpcState(id: string): NpcCountryState | undefined {
     return this.state.npcCountries.find(s => s.id === id);
@@ -1482,11 +2201,15 @@ export class GameStore implements IStateEventEmitter {
    * 玩家点国格徽章即可看见「下一格还差什么」（人口/资源/标志成就），
    * 修复「无头模拟 720 天卡国格 1」暴露的目标不可见问题。
    */
-  getGradeProgress(): { current: ReturnType<typeof gradeDefAt>; next: ReturnType<typeof gradeDefAt> | null; input: GradeInput } {
+  getGradeProgress(): {
+    current: ReturnType<typeof gradeDefAt>; next: ReturnType<typeof gradeDefAt> | null;
+    input: GradeInput; recoveryDaysLeft: number;
+  } {
     return {
       current: gradeDefAt(this.state.grade),
       next: this.state.grade < MAX_GRADE ? gradeDefAt(this.state.grade + 1) : null,
       input: this.buildGradeInput(),
+      recoveryDaysLeft: this.state.crisisActive ? Math.max(1, CRISIS_RECOVER_DAYS - this.state.crisisRecoverDays) : 0,
     };
   }
 
@@ -1503,7 +2226,7 @@ export class GameStore implements IStateEventEmitter {
       grade: this.state.grade,
       gradeReached: this.state.gradeReached,
       population: this.state.resources['people'] ?? 0,
-      buildingCount: this.state.buildings.length,
+      buildingCount: this.nationalBuildings().filter(b => b.status !== 'blueprint').length,
       allyCount: npcs.filter(n => n.stance >= 60).length,
       friendlyCount: npcs.filter(n => n.stance >= 20).length,
       subjugatedCount: npcs.filter(n => n.militaryPower <= SUBJUGATE_MP_THRESHOLD).length,
@@ -1526,7 +2249,7 @@ export class GameStore implements IStateEventEmitter {
     return buildGradeInputStep({
       people: this.state.resources['people'] ?? 0,
       resources: this.state.resources,
-      buildings: this.state.buildings,
+      buildings: this.nationalBuildings(),
       npcCountries: this.state.npcCountries,
       adoptedPolicyIds: this.getAdoptedPolicyIds(),
       completedDecreeIds: this.state.completedDecreeIds,
@@ -1538,7 +2261,7 @@ export class GameStore implements IStateEventEmitter {
     // 终局免扫：已是天下共主无可再升，跳过整套建筑/资源扫描。
     if (this.state.grade >= MAX_GRADE) return;
     // 危机恢复期不晋阶：避免"国势倾颓"当 tick 又立刻"国格晋阶"的矛盾，
-    // 也契合"崩溃后励精图治、缓过来才谈晋升"的语义。crisisActive 在双正 30 日后自动解除。
+    // 每日结算时钱或粮至少一项为正，连续达到恢复天数后才可再晋升。
     if (this.state.crisisActive) return;
     const next = evaluateGrade(this.state.grade, this.buildGradeInput());
     if (next <= this.state.grade) return;
@@ -1550,6 +2273,7 @@ export class GameStore implements IStateEventEmitter {
     this.emit(STATE_EVENTS.GRADE_CHANGED, {
       from, to: next, def: gradeDefAt(next), reason: 'ascend',
     });
+    this.unlockSettlements(true);
     if (next >= MAX_GRADE && !this.state.tianxiaAcknowledged) {
       this.state.tianxiaAcknowledged = true;
       if (this.state.endgameAscendDay === null) this.state.endgameAscendDay = this.state.currentDay;
@@ -1607,7 +2331,7 @@ export class GameStore implements IStateEventEmitter {
    * 多座叠乘但封顶 2.0（最多间隔翻倍），避免堆监察台后诉求几乎绝迹。
    */
   private factionIntervalFactor(): number {
-    const censors = this.state.buildings.filter(b => b.defId === 'bld_censor' && b.status === 'working').length;
+    const censors = this.nationalBuildings().filter(b => b.defId === 'bld_censor' && b.status === 'working').length;
     if (censors <= 0) return 1;
     return Math.min(2.0, Math.pow(1.3, censors));
   }
@@ -1760,7 +2484,7 @@ export class GameStore implements IStateEventEmitter {
     const def = MEGA_PROJECTS.find(p => p.id === projectId);
     if (!def || def.phases.length === 0) return false;
     if (this.state.megaProjects.some(p => p.projectId === projectId)) return false;
-    if (def.prerequisiteBuilding && !this.state.buildings.some(b => b.defId === def.prerequisiteBuilding)) return false;
+    if (def.prerequisiteBuilding && !this.nationalBuildings().some(b => b.defId === def.prerequisiteBuilding && b.status !== 'blueprint')) return false;
     this.state.megaProjects.push({
       projectId,
       currentPhase: 0,
@@ -1776,7 +2500,7 @@ export class GameStore implements IStateEventEmitter {
   private militaryContext(): MilitaryContext {
     return {
       grade: this.state.grade,
-      buildings: this.state.buildings,
+      buildings: this.nationalBuildings(),
       adoptedPolicies: this.getAdoptedPolicyIds(),
       soldierCount: this.availableSoldiers(),
       grain: this.state.resources['grain'] ?? 0,
@@ -1785,7 +2509,9 @@ export class GameStore implements IStateEventEmitter {
 
   /** 可调遣的兵 = 兵阶层 − 已在出征中的兵（防重复派同一批）。c1023-03：主体外迁 availableSoldiersOf。 */
   private availableSoldiers(): number {
-    return availableSoldiersOf(this.state.populationClasses.soldier, this.state.activeExpeditions);
+    const available = availableSoldiersOf(this.state.populationClasses.soldier, this.state.activeExpeditions);
+    const escorts = this.state.tradeRoutes.filter(route => route.escorted && !route.paused).length;
+    return Math.max(0, available - escorts * freight.TRADE_ESCORT_SOLDIERS);
   }
 
   /**
@@ -2000,6 +2726,8 @@ export class GameStore implements IStateEventEmitter {
       const v = start[id];
       if (v !== undefined) this.setResourceClamped(id, v);
     }
+    // 本入口只在立邦时调用。故事初始户籍与起始资源同步，不沿用沙盒人口。
+    this.state.populationClasses = createDefaultPopulation(this.state.resources.people ?? 0);
   }
 
   /** 每日故事 tick：序章未统一时判定多途径统一，达成则播种双轴 + emit STORY_UNIFIED（场景接管跳变）。
@@ -2021,7 +2749,7 @@ export class GameStore implements IStateEventEmitter {
 
   private runBreathingTick(): void {
     const cal = dayToCalendar(this.state.currentDay);
-    const buildingDefIds = new Set(this.state.buildings.filter(b => b.status === 'working').map(b => b.defId));
+    const buildingDefIds = new Set(this.nationalBuildings().filter(b => b.status === 'working').map(b => b.defId));
     const totalPop = this.state.resources.people ?? 0;
     const idleLabor = this.getIdleLabor();
     const populationRatio = totalPop > 0 ? idleLabor / totalPop : 1;
@@ -2031,6 +2759,13 @@ export class GameStore implements IStateEventEmitter {
       resources: this.state.resources as Record<string, number>,
       populationRatio,
       buildingDefIds,
+      buildingProduced: (defId, resource) => buildingDefIds.has(defId) && this.state.settlements.some(town => {
+        const actual = this.lastTownProduction.get(town);
+        return town.unlocked && actual !== undefined && town.buildings.some((building, index) =>
+          building.defId === defId && building.status === 'working'
+          && (actual.buildingDetails[index]?.actualOutput[resource] ?? 0) > 0,
+        );
+      }),
       hasHostileNpc: this.state.npcCountries.some(n => n.stance <= -30),
       hasFriendlyNpc: this.state.npcCountries.some(n => n.stance >= 30),
       crisisActive: this.state.crisisActive,
@@ -2056,20 +2791,20 @@ export class GameStore implements IStateEventEmitter {
     // 在真实跑图里根本发不出；且该计数器不持久化、replaceState 读档后归零，与存档不同源。
 
     const cal = dayToCalendar(this.state.currentDay);
-    const buildingDefIds = new Set(this.state.buildings.filter(b => b.status === 'working').map(b => b.defId));
+    const buildingDefIds = new Set(this.nationalBuildings().filter(b => b.status === 'working').map(b => b.defId));
     const ctx: HistorianContext = {
       currentDay: this.state.currentDay,
       isFirstDay: this.state.currentDay === 1,
       grainNegativeDays: this.state.grainNegativeDays,
       gold: this.state.resources.gold ?? 0,
-      hasGoldCostBuilding: this.state.buildings.some(b => b.status === 'constructing'),
+      hasGoldCostBuilding: this.nationalBuildings().some(b => b.status === 'constructing'),
       policyPanelUnlocked: this.state.grade >= 1 && this.state.policies.every(p => !p.adopted),
       hasHostileNpc: this.state.npcCountries.some(n => n.stance <= -30),
       populationAtCap: (this.state.resources.people ?? 0) >= this.getHousingCap() && this.getHousingCap() > 0,
       gradeJustAscended: this.historianGradeAscended,
       idleDays: this.state.currentDay - this.state.lastPlayerActionDay, // c1007-30 派生式
       crisisActive: this.state.crisisActive,
-      noAdjacentBonus: buildingDefIds.has('bld_farm') && !buildingDefIds.has('bld_well') && this.state.buildings.length >= 5,
+      noAdjacentBonus: buildingDefIds.has('bld_farm') && !buildingDefIds.has('bld_well') && this.nationalBuildings().filter(b => b.status !== 'blueprint').length >= 5,
       isFirstWinter: cal.season === 3,
       hasAvailableGeneral: this.hasAvailableGeneral(),
       seenIds: new Set(this.state.seenJitHints),
@@ -2149,7 +2884,7 @@ export class GameStore implements IStateEventEmitter {
     const influenceCap = this.getInfluenceCap();
     const influenceCur = this.getInfluence();
     if (influenceCur < influenceCap) {
-      this.addResource('influence', Math.min(this.state.grade + 1, influenceCap - influenceCur), 'influence');
+      this.addResource('influence', Math.min(this.getBaseInfluenceGain(this.state.currentDay), influenceCap - influenceCur), 'influence');
     }
     // 怨愤临界 → 强推阶层诉求（复用 factionSystem 诉求模态）+ 可见警示
     // 注意：判定必须在「自然回落」之前，否则 70 阈值当天会先掉到 69 漏判。
@@ -2228,6 +2963,7 @@ export class GameStore implements IStateEventEmitter {
    * 保留在此，emit 次序逐字保真；瞬态 lastActId 与标量 playerMilitaryPower/worldWariness 经 outcome 写回。
    */
   private runNpcDynamicsTick(): void {
+    const warinessBeforeDrift = this.state.worldWariness;
     const out = npcDynamicsTickStep(
       {
         npcCountries: this.state.npcCountries,
@@ -2245,13 +2981,12 @@ export class GameStore implements IStateEventEmitter {
     this.lastActId = out.lastActId;
     this.state.playerMilitaryPower = out.playerMilitaryPower;
     this.state.worldWariness = out.worldWariness;
+    if (this.state.tradeRoutes.some(route => !route.paused)) {
+      this.advanceTradeRoutes(out.tribalHarassment, warinessBeforeDrift);
+    }
   }
 
   // ============== Phase1：人口增长 ==============
-
-  /** 最近一次 runPopulationTick 的增长趋势与浮点日增量（运行时，不入存档）——供 HUD/详情面板。 */
-  private lastPopReason: 'grow' | 'cap' | 'idle' | 'overflow' = 'idle';
-  private lastPopRawNet = 0;
 
   /**
    * BUG-A：负增长（超住房上限的"无家可归"流失）唯一出口——从农→工→兵→士级联扣减、不扣穿 0。
@@ -2273,7 +3008,7 @@ export class GameStore implements IStateEventEmitter {
         mode: this.state.mode,
         resources: this.state.resources,
         populationClasses: this.state.populationClasses,
-        buildings: this.state.buildings,
+        buildings: this.nationalBuildings(),
         activeModifiers: this.state.activeModifiers,
         populationCarry: this.state.populationCarry,
         housingCap: this.getHousingCap(),
@@ -2281,9 +3016,8 @@ export class GameStore implements IStateEventEmitter {
       this.io.population.populationTick,
     );
     this.state.populationCarry = outcome.carry;
-    // 趋势快照（运行时）——供 HUD 顶栏箭头 + 详情面板"今日约 +X"
-    this.lastPopReason = outcome.reason;
-    this.lastPopRawNet = outcome.rawNet;
+    this.state.settlements.find(s => s.id === 'capital')!.populationCarry = outcome.carry;
+    this.state.populationTrend = { day: this.state.currentDay, reason: outcome.reason, rawNet: outcome.rawNet };
   }
 
   /**
@@ -2293,28 +3027,36 @@ export class GameStore implements IStateEventEmitter {
   getPopulationStatus(): {
     total: number;
     idle: number;
+    laborGap: number;
     cap: number;
     reason: 'grow' | 'cap' | 'idle' | 'starve' | 'overflow';
     dailyRaw: number;
     classes: Readonly<PopulationClasses>;
     occupation: ClassOccupation;
     grainDays: number;
+    grainCharge: number;
+    shortageDays: number;
   } {
     const total = this.state.resources['people'] ?? 0;
+    const employed = this.getEmployedLabor();
     const grainStock = this.state.resources['grain'] ?? 0;
-    const grainPerDay = computeClassConsumption(this.state.populationClasses).totalGrain;
+    const grainPerDay = residentStockCharges(this.state.populationClasses).totalGrain;
     const grainDays = grainPerDay > 0 ? grainStock / grainPerDay : Infinity;
-    let reason: 'grow' | 'cap' | 'idle' | 'starve' | 'overflow' = this.lastPopReason;
+    const trend = this.state.populationTrend?.day === this.state.currentDay ? this.state.populationTrend : undefined;
+    let reason: PopulationTickOutcome['reason'] | 'starve' = trend?.reason ?? 'idle';
     if (grainStock <= 0 && total > 0) reason = 'starve';
     return {
       total,
-      idle: this.getIdleLabor(),
+      idle: idleLaborOf(total, employed),
+      laborGap: Math.max(0, employed - total),
       cap: this.getHousingCap(),
       reason,
-      dailyRaw: this.lastPopRawNet,
+      dailyRaw: trend?.rawNet ?? 0,
       classes: this.getPopulationClasses(),
       occupation: this.getClassOccupation(),
       grainDays,
+      grainCharge: grainPerDay,
+      shortageDays: this.state.grainNegativeDays,
     };
   }
 
@@ -2375,7 +3117,7 @@ export class GameStore implements IStateEventEmitter {
 
   /** 可被割让的 working 非核心建筑（最近建的在数组末尾）。c1023-04：主体外迁 cedableWorkingBuildings。 */
   private cedableBuildings(): BuildingInstance[] {
-    return cedableWorkingBuildings(this.state.buildings);
+    return cedableWorkingBuildings(this.nationalBuildings());
   }
 
   /** 是否存在军力远超玩家(≥2×)的敌对 NPC——可逼为附庸。 */
@@ -2414,10 +3156,13 @@ export class GameStore implements IStateEventEmitter {
       // 割地：丢最近建的非核心 working 建筑
       const lost = cedable[cedable.length - 1]!;
       lost.status = 'derelict';
+      const owner = this.state.settlements.find(town => town.buildings.includes(lost))!;
+      this.invalidateBuildingFields(owner);
+      this.invalidateBuildingProduction(owner, owner.buildings.indexOf(lost));
       const lostName = getBuildingDef(lost.defId)?.name ?? '城邑';
       const moraleDrop = planCessionMoraleDrop(n);
       this.adjustMorale(moraleDrop, 'crisis_cession');
-      this.emit(STATE_EVENTS.BUILDING_UPGRADED, lost); // 复用刷新建筑视觉
+      if (owner === this.active) this.emit(STATE_EVENTS.BUILDING_UPGRADED, lost); // 复用刷新建筑视觉
       summary = `国库空、仓廪罄，旷日逾月。无力守土，「${lostName}」就此荒废。励精图治，尚可再起。`;
     } else {
       // 民变（默认）：掉人口 + 挫士气 + 降格
@@ -2461,24 +3206,35 @@ export class GameStore implements IStateEventEmitter {
   getVassalOf(): string | null { return this.state.vassalOf; }
   isCrisisActive(): boolean { return this.state.crisisActive; }
 
-  setLastSeenNow(): void {
-    this.state.lastSeenTimestamp = Date.now();
+  setLastSeenNow(now: number = Date.now()): void {
+    this.state.lastSeenTimestamp = now;
   }
 
   /**
    * c1028-04（OFFLINE_REWARD 甲案接线，D1025-nod #6）：读档/回归路径调用——
    * 按离线时长一次性结算快照资源收益（纯计算在 offlineReward.ts）。
-   * 单局只结算一次：结算后即盖新时戳（重复读档时长≈0 ⇒ 天然零结算）；
-   * 增量走 applyDayDeltas 单点 emit RESOURCES_CHANGED（复用既有事件面，不新增事件）。
+   * 同一局的结算和时间戳共用同一时钟。读取其他快照时以该档时间戳为准。
+   * 分城核对容量，仅实际到账量进入库存与 RESOURCES_CHANGED 通知。
    */
-  settleOfflineReward(now: number = Date.now()): void {
-    const { deltas } = settleOfflineReward(
-      now, this.state.lastSeenTimestamp, this.state.buildings, this.state.activeModifiers,
-    );
-    this.setLastSeenNow();
-    if (Object.keys(deltas).length > 0) {
-      this.applyDayDeltas(deltas);
+  settleOfflineReward(now: number = Date.now()): OfflineReport {
+    const report: OfflineReport = { hours: 0, towns: [] };
+    const lastSeen = this.state.lastSeenTimestamp;
+    if (!Number.isFinite(now) || now <= 0 || now <= lastSeen) return report;
+    this.setLastSeenNow(now);
+    if (!Number.isFinite(lastSeen) || lastSeen <= 0) return report;
+    for (const town of this.state.settlements) {
+      if (!town.unlocked) continue;
+      const context = town.id === 'capital' ? {} : { resources: town.localStockpile, worldMap: town.worldMap,
+        logistics: this.getRoadNetwork(town).buildings, settlementBiomeMul: SETTLEMENT_DEFS[town.id].productionMul };
+      const { hours, deltas } = settleOfflineReward(now, lastSeen, town.buildings, this.state.activeModifiers,
+        getBuildingDef, context);
+      report.hours = hours;
+      if (!Object.keys(deltas).length) continue;
+      const receipt = offlineDeposit(town, deltas);
+      this.applyTownDeltas(town, receipt.received);
+      report.towns.push(receipt);
     }
+    return report;
   }
 
   replaceState(newState: GameState): void {
@@ -2531,21 +3287,27 @@ export class GameStore implements IStateEventEmitter {
     if (typeof newState.vassalOf !== 'string') newState.vassalOf = newState.vassalOf === null ? null : null;
     if (newState.storyFlags === undefined) newState.storyFlags = null;
     // B-0：人口阶层（内存路径可能缺 → 全归 farmer）
-    if (!newState.populationClasses || typeof newState.populationClasses !== 'object') {
-      newState.populationClasses = createDefaultPopulation(newState.resources['people'] ?? 0);
-    }
+    const curPeople = newState.resources.people ?? 0;
+    const hasCensus = !!newState.populationClasses && typeof newState.populationClasses === 'object'
+      && totalPopulation(newState.populationClasses) > 0;
+    if (!hasCensus) newState.populationClasses = createDefaultPopulation(curPeople);
     if (!Array.isArray(newState.conversionQueue)) newState.conversionQueue = [];
     if (typeof newState.grainNegativeDays !== 'number') newState.grainNegativeDays = 0;
-    // 占用制迁移：旧档 people 曾被"建筑消耗 people"的老 bug 吃空，但建筑仍在、仍占编制。
-    // 若 people < 已占用劳力，读档后闲置劳力恒为 0 → 一栋都建不了的硬软锁。补足 people 到已占用量解死局。
-    {
-      let employed = 0;
-      for (const b of newState.buildings) {
-        if (b.status !== 'constructing' && b.status !== 'working') continue;
-        employed += getBuildingDef(b.defId)?.cost.people ?? 0;
+    // 旧档有过建造扣空人口的情况。已有总口和户籍时，岗位多于居民表示缺工，
+    // 不能因读档而补人，尤其是发生过缺粮减员且已达到日历上限的城邑。
+    if (!hasCensus || curPeople <= 0) {
+      const buildings = [...newState.buildings, ...(newState.settlements ?? [])
+        .filter(town => town.unlocked && town.id !== (newState.activeSettlementId ?? 'capital'))
+        .flatMap(town => town.buildings)];
+      const employed = employedLaborOf(buildings);
+      if (curPeople < employed) {
+        const census = { ...newState.populationClasses };
+        const missing = employed - totalPopulation(census);
+        if (missing > 0) census.farmer += missing;
+        else if (missing < 0) shrinkClasses(census, -missing);
+        newState.populationClasses = census;
+        newState.resources.people = employed;
       }
-      const curPeople = newState.resources.people ?? 0;
-      if (curPeople < employed) newState.resources.people = employed;
     }
     // A-3：存档加载时强制修正季节 modifier（防重复/损坏堆叠）
     {
@@ -2553,6 +3315,7 @@ export class GameStore implements IStateEventEmitter {
       newState.activeModifiers = applySeasonTransition(newState.activeModifiers, cal.season);
     }
     this.state = newState;
+    this.initializeSettlements(newState);
     this.worldMapAccessor = new WorldMapAccessor(newState.worldMap);
     // C1：读档后按新 state 的古迹点重建合成事件表（避免旧种子事件残留）
     this.events = [...this.baseEvents, ...this.buildRelicEvents()];

@@ -12,7 +12,7 @@
  *   豁免清单随笔收窄为 1 键（历史双键豁免自此退役）。
  *
  * 计数漂移注：设计稿 §A4 记「现值 49/51」（9/24 快照：deserialize 非运行时 49 / serialize 51）；
- * 本班现取 serialize=52、deserialize=53（−1 豁免＝52 非运行时）⇒ 两面非运行时键集**相等**，
+ * 本班现取 serialize=55、deserialize=56（−1 豁免＝55 非运行时；v12 聚落 +2，v13 商路 +1）⇒ 两面非运行时键集**相等**，
  * 较设计稿时代 deserialize 侧 +1（9/24 后新字段两侧同步进、lastTickTimestamp 出清），对账不变量成立。
  */
 import { readFileSync } from 'node:fs';
@@ -77,9 +77,9 @@ describe('A4 双字面量对账（serialize state ↔ deserialize gameState）',
   const src = readFileSync(SAVELOAD_PATH, 'utf8');
   const { serializeKeys, deserializeKeys } = loadLiterals(src);
 
-  it('serialize state 字面量 52 键、deserialize gameState 53 键（现值；c1023-14 lastTickTimestamp 死字段出列 −1，漂移注见文件头）', () => {
-    expect(serializeKeys).toHaveLength(52);
-    expect(deserializeKeys).toHaveLength(53);
+  it('serialize state 字面量 55 键、deserialize gameState 56 键（v12 聚落 +2，v13 商路 +1）', () => {
+    expect(serializeKeys).toHaveLength(55);
+    expect(deserializeKeys).toHaveLength(56);
     expect(DESIGN_SNAPSHOT.serialize).toBe(51); // 设计稿快照为 9/24 时点；现值 52＝c1007-30 字段迁移 +1（漂移注）
   });
 

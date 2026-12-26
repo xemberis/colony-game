@@ -86,9 +86,10 @@ describe('IntroScene DOM input 监听配对（c923-32 缺口 2）', () => {
   it('SHUTDOWN：removeEventListener 收到与 addEventListener **同一个 fn 引用**、各恰 1 次，随后 inputListener 归 null', () => {
     const { scene, node } = makeScene();
     const added = inputCalls(node.addEventListener)[0]![1];
-    expect(node.addEventListener).toHaveBeenCalledTimes(1);
+    expect(node.addEventListener.mock.calls).toEqual([['input', added], ['compositionend', added]]);
 
     fireShutdown();
+    expect(node.removeEventListener.mock.calls).toEqual([['input', added], ['compositionend', added]]);
     const removes = inputCalls(node.removeEventListener);
     expect(removes.length).toBe(1);
     // 两参都是 [Function]，vitest 自己分不出 ⇒ 断言消息必须点名「同引用」这件事。

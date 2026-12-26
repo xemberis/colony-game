@@ -278,7 +278,21 @@ describe('GameStore.placeBuilding (Slice B)', () => {
     const tampered = { ...store.getState(), resources: { ...store.getState().resources, people: 0 } };
     store.replaceState(tampered);
     expect(store.getState().resources.people).toBe(employed); // 补足，闲置劳力回到 0 而非负/卡死
+    expect(store.getPopulationStatus().classes.farmer).toBe(employed);
     expect(store.getIdleLabor()).toBe(0);
+  });
+
+  it('现有总口、户籍均完整时，换档保留真实用工缺口，不按岗位补人口', () => {
+    const store = newStorePlain({ resources: { wood: 200, people: 20 } });
+    store.placeBuilding(makeDef(), 0, 0, BIG_BOUNDS);
+    store.placeBuilding(makeDef(), 4, 0, BIG_BOUNDS);
+    const state = structuredClone(store.getState());
+    state.resources.people = state.populationClasses.farmer = 5;
+    store.replaceState(state);
+    expect(store.getPopulationStatus()).toMatchObject({
+      total: 5, idle: 0, laborGap: 3, classes: { farmer: 5 }, grainCharge: 4,
+    });
+    expect(store.getSaveProgress().people).toBe(5);
   });
 
   it('removeBuilding：移除建筑 + 释放占用劳力 + 返还材料 (占用制收尾)', () => {
@@ -292,8 +306,29 @@ describe('GameStore.placeBuilding (Slice B)', () => {
     expect(ok).toBe(true);
     expect(store.getState().buildings).toHaveLength(0);
     expect(store.getEmployedLabor()).toBe(0); // 劳力释放
-    expect(store.getState().resources.wood).toBeGreaterThanOrEqual(woodAfterBuild); // 返还部分材料(≥)
+    expect(store.getState().resources.wood).toBe(woodAfterBuild + 10);
     expect(store.removeBuilding(inst)).toBe(false); // 已移除，再拆同一引用 → false
+  });
+
+  it('拆仓后超储木材不被追扣，建造仍只扣标价，回收太满时保留存量', () => {
+    const store = newStorePlain({ resources: { wood: 12365, stone: 9997, people: 20 },
+      buildings: [{ defId: 'bld_granary', position: { x: 3, y: 3 }, status: 'working', tier: 2, constructionProgress: 100, modifiers: [] }] });
+    const notices: unknown[] = [];
+    store.on(STATE_EVENTS.RESOURCES_CHANGED, value => notices.push(value));
+    const receipts: unknown[] = [];
+    store.on(STATE_EVENTS.BUILDING_REMOVED, ({ receipt }) => receipts.push(receipt));
+    expect(store.removeBuilding(store.getBuildings()[0]!)).toBe(true);
+    expect(receipts[0]).toEqual({ id: 'capital', received: { stone: 2 }, overflow: { stone: 8, wood: 20 } });
+    expect(store.getResources()).toMatchObject({ wood: 12365, stone: 9999, people: 20 });
+    expect(notices).toEqual([{ reason: 'building_refund', deltas: { stone: 2 } }]);
+    const farm = buildingRegistry.getBuildingDef('bld_farm')!;
+    expect(store.placeBuilding(farm, 4, 4, BIG_BOUNDS)).toEqual({ ok: true });
+    expect(store.getResources().wood).toBe(12345);
+    notices.length = 0;
+    expect(store.removeBuilding(store.getBuildings()[0]!)).toBe(true);
+    expect(receipts[1]).toEqual({ id: 'capital', received: {}, overflow: { wood: 10 } });
+    expect(store.getResources().wood).toBe(12345);
+    expect(notices).toEqual([]);
   });
 
   it('rejects with insufficient_resources when cost cannot be paid', () => {
@@ -633,6 +668,8 @@ describe('GameStore.replaceState / setLastSeenNow', () => {
       lastSeenTimestamp: 0,
       paused: false,
       speed: 2 as const,
+      activeSettlementId: 'capital' as const,
+      settlements: [],
       currentDay: 50,
       rngSeed: 7,
       worldMap: allPlainMap(8, 8),
@@ -671,6 +708,7 @@ describe('GameStore.replaceState / setLastSeenNow', () => {
       generals: [],
       activeExpeditions: [],
       defenseAlerts: [],
+      tradeRoutes: [],
     };
     store.replaceState(newState);
     expect(cb).toHaveBeenCalledTimes(1);

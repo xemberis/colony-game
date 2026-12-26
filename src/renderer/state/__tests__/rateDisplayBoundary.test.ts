@@ -128,7 +128,7 @@ describe('② 库存与消耗的边界（纯函数层无闸，真路径有闸）
       savedAt: 1,
       // r5 B2：eventHistory 是载荷字段（缺它＝拒载）⇒ 本夹具补上它，
       // 让这条 🔴 钉子继续钉"负数库存不被资源闸拦下"这一面，而不是被缺字段闸先拦。
-      state: { resources: { grain: -5000, wood: -0.5 }, currentDay: 5, rngSeed: 3, buildings: [], eventHistory: [] },
+      state: { tradeRoutes: [], resources: { grain: -5000, wood: -0.5 }, currentDay: 5, rngSeed: 3, buildings: [], eventHistory: [] },
     })));
     // 案②：负值进门即钳 0（历史档遗物归零＝修复到合法态）
     expect(st.resources['grain']).toBe(0);

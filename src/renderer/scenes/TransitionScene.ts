@@ -4,7 +4,7 @@ import { COLORS, COLORS_HEX, FONTS } from '../../shared/palette';
 /**
  * TransitionScene — 全屏旁白过场（Phase2 跳变）。
  *
- * 用于"序章统一→建朝→千年渐腐"的时代跳变叙事：逐段淡入旁白文字，点击/到时推进，
+ * 用于"序章统一→建朝→千年渐腐"的时代跳变叙事：逐段淡入旁白文字，点击或按回车推进，
  * 末段后回调 onDone 并自动 stop 本场景，由调用方 resume 游戏并推进章节。
  *
  * 启动数据（scene.start('TransitionScene', data)）：
@@ -43,6 +43,8 @@ export class TransitionScene extends Phaser.Scene {
   };
 
   create(data: TransitionData): void {
+    // 暂停的 UIScene 仍会绘制，过场必须覆盖旧地图与 HUD。
+    this.scene.bringToTop();
     // 关键修复(2026-06-02)：Phaser 不自动调 scene.shutdown()，手动绑 SHUTDOWN 事件清理 resize 监听。
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, this.shutdown, this);
     this.lines = data?.lines?.length ? data.lines : ['……'];
@@ -71,8 +73,8 @@ export class TransitionScene extends Phaser.Scene {
       lineSpacing: 10,
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0.5);
 
-    this.hintText = this.add.text(0, 0, '— 点击继续 —', {
-      ...FONTS.smallDim, fontSize: '14px', // P2-4 字号铁律 ≥14px
+    this.hintText = this.add.text(0, 0, '— 点击或按回车继续 —', {
+      ...FONTS.smallDim, color: COLORS_HEX.LACQUER_LABEL, fontSize: '14px', // P2-4 字号铁律 ≥14px
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0.5);
 
     this.layout();
@@ -80,6 +82,7 @@ export class TransitionScene extends Phaser.Scene {
 
     // 全屏点击推进
     this.input.on('pointerdown', () => this.next());
+    this.input.keyboard?.on('keydown-ENTER', this.onEnter);
 
     this.showLine();
   }
@@ -111,6 +114,12 @@ export class TransitionScene extends Phaser.Scene {
     this.tweens.add({ targets: this.lineText, alpha: 1, duration: 600, ease: 'Cubic.easeOut' });
   }
 
+  private onEnter = (event: KeyboardEvent): void => {
+    if (event.repeat || event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey) return;
+    event.stopPropagation();
+    this.next();
+  };
+
   private next(): void {
     if (this.advancing) return;
     if (this.idx < this.lines.length - 1) {
@@ -127,6 +136,7 @@ export class TransitionScene extends Phaser.Scene {
     const done = this.onDone;
     this.scale.off('resize', this.scheduleLayout);
     if (this.layoutTimer !== null) { window.clearTimeout(this.layoutTimer); this.layoutTimer = null; }
+    this.input.keyboard?.off('keydown-ENTER', this.onEnter);
     this.input.removeAllListeners();
     this.tweens.add({
       targets: [this.lineText, this.hintText], alpha: 0, duration: 400,
@@ -141,6 +151,7 @@ export class TransitionScene extends Phaser.Scene {
     this.scale.off('resize', this.scheduleLayout);
     if (this.layoutTimer !== null) { window.clearTimeout(this.layoutTimer); this.layoutTimer = null; }
     // DeepSeek F-03：场景被强制 stop（存档重载/重置）而未走 finish() 时，pointerdown 监听会残留 → 引用已销毁对象
+    this.input?.keyboard?.off('keydown-ENTER', this.onEnter);
     this.input?.removeAllListeners?.();
   }
 }

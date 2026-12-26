@@ -6,11 +6,11 @@
  *
  * 三类动作：
  *   - trade（通商）：一次性 50 gold + 2 cloth，开通后每 30 日自动入 +20 gold +3 cloth
- *   - envoy（出使）：30 gold + 5 cloth，stance +20、player_renown +5、cooldown 30 日
+ *   - envoy（出使）：30 gold + 5 cloth，提升好感、player_renown +5、cooldown 14 日
  *   - war（兴师）：消耗军力，胜率取决于双方 militaryPower 比；胜 → +50 gold +10 renown +NPC.renown × 0.2 战利品
  *                   败 → -20 morale -15 player_militaryPower
  *
- * 反垃圾机制：每 NPC 每 14 日只能再次对其执行 envoy / war；trade 只能一次开通。
+ * 各国分别计时：出使间隔 14 日、兴师间隔 30 日；通商只开通一次。
  */
 
 import type { NpcCountryDef, NpcCountryState } from '../data/schema';
@@ -101,6 +101,11 @@ export function computeTradeTick(
 
 // ====================== Envoy（出使） =====================================
 
+/** 首次出使无需等待；已出使时返回直到可以再次出使的天数。 */
+export function getEnvoyCooldownDays(lastEnvoyDay: number, currentDay: number): number {
+  return lastEnvoyDay < 0 ? 0 : Math.max(0, ENVOY_COOLDOWN_DAYS - (currentDay - lastEnvoyDay));
+}
+
 export function trySendEnvoy(
   npcDef: NpcCountryDef,
   npcState: NpcCountryState,
@@ -111,11 +116,12 @@ export function trySendEnvoy(
     return { ok: false, reason: 'already_at_war' };
   }
   // 14 日冷却（出使独立计时，不受兴师影响）
-  if (npcState.lastEnvoyDay >= 0 && currentDay - npcState.lastEnvoyDay < ENVOY_COOLDOWN_DAYS) {
+  const cooldownDays = getEnvoyCooldownDays(npcState.lastEnvoyDay, currentDay);
+  if (cooldownDays > 0) {
     return {
       ok: false,
       reason: 'on_cooldown',
-      details: `下次出使需等 ${ENVOY_COOLDOWN_DAYS - (currentDay - npcState.lastEnvoyDay)} 日`,
+      details: `下次出使需等 ${cooldownDays} 日`,
     };
   }
   const goldCost = 30;

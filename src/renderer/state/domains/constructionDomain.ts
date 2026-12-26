@@ -6,14 +6,35 @@
  * 工期推进 / 生产 tick 组装等**纯计算**；资源扣减（setResourceClamped）、招募、事件发射
  * 仍归 GameStore（薄委托）。公式逐字搬运，零数值行为变更。
  */
+import { BUILDINGS } from '../../data/buildings';
+import type { BuildingLogistics } from '../roadNetwork';
+import type { WorldMap } from '../../data/mapSchema';
 import { RESOURCE_IDS } from '../../data/resourceRegistry';
-import type { ResourceId } from '../../data/resourceRegistry';
+import type { ResourceBag, ResourceId } from '../../data/resourceRegistry';
 import type { BuildingDef, BuildingInstance, ModifierInstance, PolicyNode } from '../../data/schema';
 import { getBuildingDef } from '../../data/buildingRegistry';
 import { applyModifiers } from '../modifierAggregator';
 import { gradeDefAt } from '../../data/countryGrades';
 import { computeProductionTick, type ProductionTickResult } from '../productionSystem';
-import { buildingFulfillmentFactor } from '../classNeeds';
+import { classNeedsSnapshot } from '../classNeeds';
+import { isAdvancedHousing } from '../housingEvolution';
+
+/** A blueprint has paid nothing; early settlements and sandbox moves are free. */
+export function relocationCost(
+  cost: Partial<Record<ResourceId, number>> | undefined,
+  status: BuildingInstance['status'],
+  mode: 'sandbox' | 'story',
+  day: number,
+): Partial<Record<ResourceId, number>> {
+  const result: Partial<Record<ResourceId, number>> = {};
+  if (status === 'blueprint' || mode === 'sandbox' || day <= 50) return result;
+  for (const id of RESOURCE_IDS) {
+    if (id === 'people') continue;
+    const amount = cost?.[id];
+    if (amount && amount > 0) result[id] = Math.ceil(amount * 0.15);
+  }
+  return result;
+}
 
 /** 解锁判定输入快照（调用方从 state 组装；与 isBuildingUnlocked 原取数一致）。 */
 export interface UnlockInput {
@@ -29,6 +50,7 @@ export interface UnlockInput {
  * 条件二：upgradeRequires 全满足（国策/前置建筑/朝令）。
  */
 export function buildingUnlocked(input: UnlockInput, def: BuildingDef): boolean {
+  if (isAdvancedHousing(def.id)) return false;
   const requiredGrade = Math.max(0, def.tier - 1);
   if (input.grade < requiredGrade) return false;
   if (def.upgradeRequires.length === 0) return true;
@@ -44,6 +66,7 @@ export function buildingUnlocked(input: UnlockInput, def: BuildingDef): boolean 
  * （原 getBuildingUnlockInfo 主体，逐字搬运。）
  */
 export function buildingUnlockInfo(input: UnlockInput, def: BuildingDef): { state: 'buildable' | 'grade_locked' | 'prereq_locked'; reason: string } {
+  if (isAdvancedHousing(def.id)) return { state: 'prereq_locked', reason: '由住宅升级获得' };
   const requiredGrade = Math.max(0, def.tier - 1);
   const prereqMet = def.upgradeRequires.length === 0
     || def.upgradeRequires.every(req =>
@@ -111,6 +134,69 @@ export function chargeBuildingCost(
     deltas[id] = -amount;
   }
   return deltas;
+}
+
+export interface BlueprintBatchPreview {
+  committed: number;
+  skipped: number;
+  locked: number;
+  invalid: number;
+  labor: number;
+  local: ResourceBag;
+  treasury: ResourceBag;
+  shortfall?: { name: string; materials: ResourceBag; labor: number };
+}
+
+/** Preview the same placement order as the paid batch. A skipped blueprint reserves nothing. */
+export function planBlueprintBatch(
+  buildings: readonly BuildingInstance[],
+  resources: Readonly<ResourceBag>,
+  idle: number,
+  inspect: (index: number) => { ok: true; def: BuildingDef } | { ok: false; reason: string },
+  split: (id: ResourceId, amount: number) => { local: number; treasury: number },
+): BlueprintBatchPreview {
+  const plan: BlueprintBatchPreview = { committed: 0, skipped: 0, locked: 0, invalid: 0, labor: 0, local: {}, treasury: {} };
+  const available = { ...resources };
+  const cost: ResourceBag = {};
+  let next: BuildingDef | undefined;
+  for (const [index, building] of buildings.entries()) {
+    if (building.status !== 'blueprint') continue;
+    const candidate = inspect(index);
+    if (!candidate.ok) {
+      plan.skipped++;
+      if (candidate.reason === 'locked') plan.locked++;
+      else plan.invalid++;
+      continue;
+    }
+    const def = candidate.def;
+    const labor = def.cost.people ?? 0;
+    if (labor > idle - plan.labor || costUnaffordable(available, def.cost)) {
+      next ??= def;
+      plan.skipped++;
+      continue;
+    }
+    chargeBuildingCost(available, def.cost, (id, balance) => {
+      available[id] = balance;
+      cost[id] = (cost[id] ?? 0) + def.cost[id]!;
+    });
+    plan.labor += labor;
+    plan.committed++;
+  }
+  // Later, cheaper builds can deepen the first shortfall. Show what will still be missing afterwards.
+  if (next) plan.shortfall = { name: next.name, materials: {}, labor: Math.max(0, (next.cost.people ?? 0) - (idle - plan.labor)) };
+  for (const id of RESOURCE_IDS) {
+    if (id === 'people') continue;
+    if (cost[id]) {
+      const { local, treasury } = split(id, cost[id]);
+      if (local) plan.local[id] = local;
+      if (treasury) plan.treasury[id] = treasury;
+    }
+    if (plan.shortfall && next?.cost[id]) {
+      const missing = next.cost[id] - (available[id] ?? 0);
+      if (missing > 0) plan.shortfall.materials[id] = missing;
+    }
+  }
+  return plan;
 }
 
 /**
@@ -199,11 +285,11 @@ export function productionTick(
   resources: Readonly<Partial<Record<ResourceId, number>>>,
   activeModifiers: readonly ModifierInstance[],
   carry: Partial<Record<ResourceId, number>>,
+  worldMap?: WorldMap,
+  logistics?: readonly BuildingLogistics[],
+  settlementBiomeMul?: Readonly<Partial<Record<ResourceId, number>>>,
 ): ProductionTickResult {
-  const factorFor = (defId: string): number => buildingFulfillmentFactor(
-    getBuildingDef(defId)?.classType,
-    buildings,
-    resources,
-  );
-  return computeProductionTick(buildings, getBuildingDef, activeModifiers, carry, factorFor);
+  const needs = classNeedsSnapshot(buildings, resources);
+  const factorFor = (defId: string): number => needs[getBuildingDef(defId)?.classType ?? 'farmer'].factor;
+  return computeProductionTick(buildings, getBuildingDef, activeModifiers, carry, factorFor, { resources, worldMap, logistics, settlementBiomeMul, definitions: BUILDINGS });
 }

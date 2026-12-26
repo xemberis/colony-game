@@ -236,6 +236,9 @@ const BASE_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_artisan_offer',
+    illustrationKey: 'evt_art_ordinary_artisan_offer',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.5,
     tags: ['抉择', '正'],
     triggers: [{ condition: 'random', value: 0.07 }, { condition: 'year >= 1' }],
     contexts: [

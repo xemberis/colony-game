@@ -22,6 +22,21 @@ function makeStore(): GameStore {
 
 import { Legend } from '../Legend';
 
+function legendGesture(legend: Legend) {
+  const { handlers } = (legend as unknown as {
+    toggleZone: { handlers: Record<string, (pointer: { button: number; downTime: number }) => void> };
+  }).toggleZone;
+  const down = (pointer: { button: number; downTime: number }) => handlers.pointerdown?.(pointer);
+  const up = (pointer: { button: number; downTime: number }) => handlers.pointerup?.(pointer);
+  const leave = (pointer: { button: number; downTime: number }) => handlers.pointerout?.(pointer);
+  const click = () => {
+    const p = { button: 0, downTime: 1 };
+    down(p);
+    up(p);
+  };
+  return { down, up, leave, click };
+}
+
 describe('Legend', () => {
   let scene: ReturnType<typeof makeFakeScene>;
   let store: GameStore;
@@ -39,21 +54,53 @@ describe('Legend', () => {
     expect(legend).toBeDefined();
   });
 
+  it('物产图例画三种与地图同样的形状，地形仍用色块', () => {
+    const rows = (legend as unknown as { rowsGfx: { fillPoints: ReturnType<typeof vi.fn>; fillRect: ReturnType<typeof vi.fn> } }).rowsGfx;
+    expect(rows.fillRect).toHaveBeenCalledTimes(5);
+    expect(rows.fillPoints.mock.calls.map(([points]) => points.length)).toEqual([3, 3, 4, 4, 8, 8]);
+  });
+
   it('折叠切换：toggleZone pointerup 两次翻转回原位（layout 不崩）', () => {
-    // toggleZone.on('pointerup') 在构造注册；捕获并触发两次＝折叠→展开
-    const zone = (legend as unknown as { toggleZone: { on: ReturnType<typeof vi.fn> } }).toggleZone;
-    const calls = zone.on.mock.calls.filter((c: unknown[]) => c[0] === 'pointerup');
-    expect(calls.length).toBe(1);
-    const handler = calls[0]![1] as () => void;
-    handler(); // 折叠
-    handler(); // 展开
-    expect(() => handler()).not.toThrow();
+    const { click } = legendGesture(legend);
+    const expanded = legend.getMapBounds();
+    click();
+    expect(legend.getMapBounds()?.h).toBe(28);
+    click();
+    expect(legend.getMapBounds()).toEqual(expanded);
+  });
+
+  it('requires a fresh primary press on the legend heading before toggling', () => {
+    const { down, up, leave, click } = legendGesture(legend);
+    const bounds = legend.getMapBounds();
+    const primary = { button: 0, downTime: 2 };
+    const right = { button: 2, downTime: 3 };
+    up(primary); // a map drag ended on the heading
+    down(right);
+    up(right);
+    down(primary);
+    leave(primary);
+    up(primary);
+    down(primary);
+    primary.downTime++;
+    up(primary);
+    expect(legend.getMapBounds()).toEqual(bounds);
+    click();
+    expect(legend.getMapBounds()?.h).toBe(28);
+  });
+
+  it('地图命中区域跟随图例本体、折叠态和销毁', () => {
+    const toggle = legendGesture(legend).click;
+    expect(legend.coversMapPoint(320, 650)).toBe(true);
+    toggle();
+    expect(legend.coversMapPoint(320, 650)).toBe(false);
+    expect(legend.coversMapPoint(320, 775)).toBe(true);
+    expect(legend.coversMapPoint(600, 775)).toBe(false);
+    legend.destroy();
+    expect(legend.coversMapPoint(320, 775)).toBe(false);
   });
 
   it('空数据容错：折叠态零图例条目渲染（rowTexts 全隐藏＋rowsGfx 清空）', () => {
-    const zone = (legend as unknown as { toggleZone: { on: ReturnType<typeof vi.fn> } }).toggleZone;
-    const calls = zone.on.mock.calls.filter((c: unknown[]) => c[0] === 'pointerup');
-    const handler = calls[0]![1] as () => void;
+    const handler = legendGesture(legend).click;
     const rowTexts = (legend as unknown as { rowTexts: Array<{ setVisible: ReturnType<typeof vi.fn> }> }).rowTexts;
     expect(rowTexts.length).toBeGreaterThan(0);
     const rowsGfx = (legend as unknown as { rowsGfx: { clear: ReturnType<typeof vi.fn> } }).rowsGfx;

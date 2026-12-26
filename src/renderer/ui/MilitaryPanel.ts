@@ -64,7 +64,7 @@ export class MilitaryPanel {
     this.bg = scene.add.graphics();
     this.title = scene.add.text(0, 0, '军务', { ...FONTS.title, color: COLORS_HEX.GOLD } as Phaser.Types.GameObjects.Text.TextStyle);
     this.body = scene.add.text(0, 0, '', {
-      ...FONTS.small, color: COLORS_HEX.INK, wordWrap: { width: PANEL_W - 48 }, lineSpacing: 5,
+      ...FONTS.small, color: COLORS_HEX.PAPER, wordWrap: { width: PANEL_W - 48 }, lineSpacing: 5,
     } as Phaser.Types.GameObjects.Text.TextStyle);
     this.closeBg = scene.add.graphics();
     this.closeText = scene.add.text(0, 0, '✕', { ...FONTS.body, color: COLORS_HEX.PAPER, fontStyle: 'bold' } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0.5);
@@ -86,7 +86,6 @@ export class MilitaryPanel {
     this.isOpen = true;
     if (!this.holdsPause) { this.store.requestPause(MilitaryPanel.PAUSE_HOLDER); this.holdsPause = true; }
     this.layout();
-    this.refresh();
     this.container.setVisible(true);
   }
   close(): void {
@@ -119,6 +118,7 @@ export class MilitaryPanel {
     this.closeBg.fillRect(cx, cy, 32, 32);
     this.closeText.setPosition(cx + 16, cy + 16);
     this.closeZone.setPosition(cx, cy).setSize(32, 32);
+    this.refresh(); // Move the gallery and dynamic controls along with the frame.
   }
 
   private clearDynBtns(): void {
@@ -169,7 +169,7 @@ export class MilitaryPanel {
     this.container.add(hdr); this.extras.push(hdr);
     if (generals.length === 0) {
       const t = this.scene.add.text(px + 24, galY + 20, '（暂无将领，下方可招募贤才）', {
-        ...FONTS.small, color: COLORS_HEX.INK_SMALL,
+        ...FONTS.small, color: COLORS_HEX.PAPER_DIM,
       } as Phaser.Types.GameObjects.Text.TextStyle);
       this.container.add(t); this.extras.push(t);
     } else {
@@ -179,29 +179,32 @@ export class MilitaryPanel {
         const cx = px + 24 + i * cardW;
         const iy = galY + 18;
         const key = `portrait_${g.id}`;
+        // Stable 2:3 slot. Preserve aspect ratio for legacy art and for replacement portraits.
+        const mat = this.scene.add.graphics();
+        mat.fillStyle(COLORS.WOOD_LIGHT, 1);
+        mat.fillRect(cx, iy, imgW, imgH);
+        this.container.add(mat); this.extras.push(mat);
         if (this.scene.textures.exists(key)) {
-          const im = this.scene.add.image(cx + imgW / 2, iy, key).setOrigin(0.5, 0);
+          const im = this.scene.add.image(cx + imgW / 2, iy + imgH / 2, key).setOrigin(0.5, 0.5);
           const tex = this.scene.textures.get(key).getSourceImage() as { width: number; height: number };
-          im.setScale(imgW / (tex.width || imgW), imgH / (tex.height || imgH));
+          im.setScale(Math.min(imgW / (tex.width || imgW), imgH / (tex.height || imgH)));
           this.container.add(im); this.extras.push(im);
-        } else {
-          // 缺图回退：文字框
-          const fb = this.scene.add.graphics();
-          fb.fillStyle(COLORS.WOOD_LIGHT, 0.8); fb.fillRect(cx, iy, imgW, imgH);
-          this.container.add(fb); this.extras.push(fb);
         }
         const nm = this.scene.add.text(cx + imgW / 2, iy + imgH + 3, `${def?.name ?? g.id}`, {
-          ...FONTS.small, color: g.deployed ? COLORS_HEX.ASH : COLORS_HEX.INK,
+          ...FONTS.small, color: COLORS_HEX.PAPER, fontStyle: 'bold',
         } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0);
         const st = this.scene.add.text(cx + imgW / 2, iy + imgH + 23, `指${def?.command ?? 0} 忠${g.loyalty}`, {
-          ...FONTS.small, color: COLORS_HEX.INK_SMALL,
+          ...FONTS.small, color: COLORS_HEX.PAPER_DIM,
         } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0);
         this.container.add([nm, st]); this.extras.push(nm, st);
         if (g.deployed) {
-          const dep = this.scene.add.text(cx + imgW / 2, iy + imgH / 2, '出征中', {
-            ...FONTS.small, color: COLORS_HEX.GOLD,
+          const ribbon = this.scene.add.graphics();
+          ribbon.fillStyle(COLORS.BG_INK, 0.88);
+          ribbon.fillRect(cx, iy + imgH - 19, imgW, 19);
+          const dep = this.scene.add.text(cx + imgW / 2, iy + imgH - 10, '出征中', {
+            ...FONTS.small, color: COLORS_HEX.PAPER, fontStyle: 'bold',
           } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0.5);
-          this.container.add(dep); this.extras.push(dep);
+          this.container.add([ribbon, dep]); this.extras.push(ribbon, dep);
         }
       });
     }
@@ -211,8 +214,8 @@ export class MilitaryPanel {
     if (exps.length === 0 && alerts.length === 0) warLines.push('（无出征、无来犯）');
     for (const e of exps) warLines.push(`出征 ${getNpcDef(e.config.npcId)?.name ?? e.config.npcId}：余 ${e.daysRemaining} 日 · 士气 ${e.morale}`);
     for (const a of alerts) warLines.push(`⚠ ${getNpcDef(a.npcId)?.name ?? a.npcId} 来犯：${a.daysUntilAttack} 日后 · 敌军力 ${a.npcStrength}`);
-    const warText = this.scene.add.text(px + 24, galY + 130, warLines.join('\n'), {
-      ...FONTS.small, color: COLORS_HEX.INK, lineSpacing: 4,
+    const warText = this.scene.add.text(px + 24, galY + 138, warLines.join('\n'), {
+      ...FONTS.small, color: COLORS_HEX.PAPER, lineSpacing: 4,
     } as Phaser.Types.GameObjects.Text.TextStyle);
     this.container.add(warText); this.extras.push(warText);
 
@@ -250,7 +253,7 @@ export class MilitaryPanel {
       this.addBtn(px + 24, by, 40, 34, '◀', COLORS.WOOD, () => { this.targetIdx = (this.targetIdx - 1 + npcs.length) % npcs.length; this.refresh(); });
       this.addBtn(px + 24 + 220, by, 40, 34, '▶', COLORS.WOOD, () => { this.targetIdx = (this.targetIdx + 1) % npcs.length; this.refresh(); });
       const tBtn = this.scene.add.text(px + 24 + 70, by + 17, `目标：${tname}（军力${target.militaryPower}）`, {
-        ...FONTS.small, color: COLORS_HEX.INK,
+        ...FONTS.small, color: COLORS_HEX.PAPER,
       } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0, 0.5);
       this.container.add(tBtn);
       this.dynBtns.push({ bg: this.scene.add.graphics(), txt: tBtn, zone: this.scene.add.zone(0, 0, 1, 1) });

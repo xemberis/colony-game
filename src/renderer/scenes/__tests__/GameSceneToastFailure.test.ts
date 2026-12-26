@@ -58,7 +58,7 @@ describe('GameScene 建造失败反馈（P2-3 资源不足）', () => {
 
     (scene as unknown as { toastFailure: (r: string) => void }).toastFailure('overlap');
 
-    expect(show).toHaveBeenCalledWith('此处已有建筑', 'error');
+    expect(show).toHaveBeenCalledWith('此处已有建筑或道路', 'error');
     expect(playSfx).not.toHaveBeenCalled();
   });
 });

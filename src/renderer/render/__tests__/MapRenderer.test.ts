@@ -3,11 +3,14 @@
  * 我们只验证 coordinate math 和事件路径，不验证 WebGL 渲染本身。
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { MapRenderer, MAP_ZOOM_MAX } from '../MapRenderer';
+import { MapRenderer, MAP_ZOOM_MAX, PANEL_COLLAPSED_WIDTH } from '../MapRenderer';
+import * as groundTexture from '../groundTexture';
 import { WorldMapAccessor } from '../../state/worldMap';
 import type { WorldMap } from '../../data/mapSchema';
+import type { BuildingInstance } from '../../data/schema';
 import { TILE_SIZE } from '../mapColors';
-import { UI } from '../../ui/palette';
+import { COLORS, UI } from '../../ui/palette';
+import { RIVER_EDGE } from '../../data/scatterConfig';
 
 function makeMap(w = 8, h = 8): WorldMap {
   const tiles = [];
@@ -21,6 +24,8 @@ function makeFakeGraphics() {
     clear: vi.fn().mockReturnThis(),
     fillStyle: vi.fn().mockReturnThis(),
     fillRect: vi.fn().mockReturnThis(),
+    fillEllipse: vi.fn().mockReturnThis(),
+    setPosition: vi.fn().mockReturnThis(),
     lineStyle: vi.fn().mockReturnThis(),
     strokeRect: vi.fn().mockReturnThis(),
     lineBetween: vi.fn().mockReturnThis(),
@@ -50,6 +55,7 @@ function makeFakeGraphics() {
 interface FakeText {
   x: number; y: number; visible: boolean; text: string; alpha: number; style: Record<string, unknown>;
   fontSize: number | null; color: string;
+  setScale: ReturnType<typeof vi.fn>;
   setOrigin: ReturnType<typeof vi.fn>;
   setPosition: ReturnType<typeof vi.fn>;
   setVisible: ReturnType<typeof vi.fn>;
@@ -67,6 +73,7 @@ interface FakeText {
 function makeFakeText(): FakeText {
   const t: FakeText = {
     x: 0, y: 0, visible: true, text: '', alpha: 1, style: {}, fontSize: null, color: '',
+    setScale: vi.fn().mockReturnThis(),
     setOrigin: vi.fn().mockImplementation(function (this: FakeText) { return this; }),
     setPosition: vi.fn().mockImplementation(function (this: FakeText, x: number, y: number) {
       this.x = x; this.y = y; return this;
@@ -96,7 +103,8 @@ interface TweenConfig {
 
 function makeFakeImage() {
   const im = {
-    x: 0, y: 0, visible: true, alpha: 1, key: '', width: 256, height: 256,
+    x: 0, y: 0, visible: true, alpha: 1, key: '', width: 256, height: 256, rotation: 0,
+    setRotation: vi.fn().mockImplementation(function (this: typeof im, r: number) { this.rotation = r; return this; }),
     setScale: vi.fn().mockImplementation(function (this: typeof im) { return this; }),
     setOrigin: vi.fn().mockImplementation(function (this: typeof im) { return this; }),
     setPosition: vi.fn().mockImplementation(function (this: typeof im, x: number, y: number) {
@@ -110,6 +118,8 @@ function makeFakeImage() {
     setTexture: vi.fn().mockImplementation(function (this: typeof im, k: string) { this.key = k; return this; }),
     setMask: vi.fn().mockImplementation(function (this: typeof im) { return this; }),
     clearMask: vi.fn().mockImplementation(function (this: typeof im) { return this; }),
+    setTint: vi.fn().mockReturnThis(),
+    clearTint: vi.fn().mockReturnThis(),
     destroy: vi.fn(),
   };
   return im;
@@ -242,9 +252,10 @@ describe('MapRenderer.setHoverPreview', () => {
     expect(hoverGfx.clear).toHaveBeenCalledTimes(1);
     expect(hoverGfx.fillPoints).toHaveBeenCalledTimes(1);
     expect(hoverGfx.strokePoints).toHaveBeenCalledTimes(1);
+    expect(hoverGfx.lineBetween).not.toHaveBeenCalled();
   });
 
-  it('invalid preview also draws (red) — same call shape', () => {
+  it('invalid preview keeps the footprint but adds a two-tone X', () => {
     const acc = new WorldMapAccessor(makeMap(8, 8));
     const scene = makeFakeScene();
     const renderer = new MapRenderer(scene, acc);
@@ -252,6 +263,18 @@ describe('MapRenderer.setHoverPreview', () => {
     renderer.setHoverPreview({ gridX: 0, gridY: 0, w: 1, h: 1, valid: false });
     expect(hoverGfx.fillPoints).toHaveBeenCalledTimes(1);
     expect(hoverGfx.strokePoints).toHaveBeenCalledTimes(1);
+    const [rising, falling, risingInkCopy, fallingInkCopy] = hoverGfx.lineBetween.mock.calls;
+    expect(hoverGfx.lineBetween).toHaveBeenCalledTimes(4);
+    expect(rising).toEqual(risingInkCopy);
+    expect(falling).toEqual(fallingInkCopy);
+    expect(rising?.slice(0, 1)).toEqual(falling?.slice(0, 1));
+    expect(rising?.[1]).toBeLessThan(falling?.[1]);
+    expect(rising?.[3]).toBeGreaterThan(falling?.[3]);
+
+    hoverGfx.lineBetween.mockClear();
+    renderer.setHoverPreview({ gridX: 1, gridY: 0, w: 1, h: 1, valid: true });
+    expect(hoverGfx.clear).toHaveBeenCalledTimes(2);
+    expect(hoverGfx.lineBetween).not.toHaveBeenCalled();
   });
 
   it('NaN gridX / non-positive size silently clears (no throw)', () => {
@@ -288,7 +311,32 @@ describe('MapRenderer.bake (terrain / nodes)', () => {
     warn.mockRestore();
   });
 
-  it('calls fillRect at least once per tile + once per resource node', () => {
+
+  it('keeps the resource pips inside their own isometric tiles', () => {
+    const map = makeMap();
+    map.resourceNodes = [
+      { kind: 'forest_node', position: { x: 1, y: 2 }, remaining: 50 },
+      { kind: 'stone_node', position: { x: 2, y: 3 }, remaining: 50 },
+      { kind: 'river_node', position: { x: 5, y: 5 }, remaining: 50 },
+    ];
+    const scene = makeFakeScene();
+    new MapRenderer(scene, new WorldMapAccessor(map));
+    const gfx = (scene as unknown as { _graphics: ReturnType<typeof makeFakeGraphics>[] })._graphics;
+    expect(gfx[1]!.fillPoints).toHaveBeenCalledTimes(6);
+    for (const [i, node] of map.resourceNodes.entries()) {
+      const tile = gfx[0]!.fillPoints.mock.calls[node.position.y * map.width + node.position.x]![0] as { x: number; y: number }[];
+      const [top, right, bottom, left] = tile;
+      const cx = (left!.x + right!.x) / 2, cy = (top!.y + bottom!.y) / 2;
+      for (const [poly] of gfx[1]!.fillPoints.mock.calls.slice(2 * i, 2 * i + 2)) {
+        for (const { x, y } of poly as { x: number; y: number }[]) {
+          const diamondDistance = Math.abs(x - cx) / (right!.x - cx) + Math.abs(y - cy) / (bottom!.y - cy);
+          expect(diamondDistance).toBeLessThan(1);
+        }
+      }
+    }
+  });
+
+  it('paints each base tile once and draws shoreline detail separately', () => {
     const tiles = [];
     for (let i = 0; i < 4 * 4; i++) tiles.push({ terrain: 'plain' as const, buildable: true });
     tiles[0] = { terrain: 'river' as const, buildable: false };
@@ -303,9 +351,11 @@ describe('MapRenderer.bake (terrain / nodes)', () => {
     const scene = makeFakeScene();
     new MapRenderer(scene, acc);
     // first graphics = terrain：等距每 tile 画一个菱形 fillPoints（4×4=16 个）；
-    // 河格额外画一次"深水内芯"双色填充 → 本例 1 个河格 → 16+1=17。
+    // Shoreline detail is baked separately; each base tile draws exactly once.
     const terrainGfx = (scene as unknown as { _graphics: ReturnType<typeof makeFakeGraphics>[] })._graphics[0]!;
-    expect(terrainGfx.fillPoints.mock.calls.length).toBe(17);
+    expect(terrainGfx.fillPoints).toHaveBeenCalledTimes(16);
+    const detail = (scene as unknown as { _graphics: ReturnType<typeof makeFakeGraphics>[] })._graphics[5]!;
+    expect(detail.fillPoints).toHaveBeenCalled();
     // second graphics = nodes (2 nodes)：菱形 pip 用 fillPoints（每节点 2 个：描边+本体）+ 高光 fillCircle（每节点 1）
     const nodesGfx = (scene as unknown as { _graphics: ReturnType<typeof makeFakeGraphics>[] })._graphics[1]!;
     expect(nodesGfx.fillPoints).toHaveBeenCalledTimes(4);
@@ -325,18 +375,18 @@ describe('MapRenderer.rerenderBuildings', () => {
     expect(buildingsGfx.clear).toHaveBeenCalledTimes(2);
   });
 
-  it('destroy is idempotent (safe to call twice) — destroys all 5 graphics layers (4 paint + 1 viewport mask)', () => {
+  it('destroy is idempotent (safe to call twice) — destroys all graphics including the terrain detail layer', () => {
     const acc = new WorldMapAccessor(makeMap(8, 8));
     const scene = makeFakeScene();
     const renderer = new MapRenderer(scene, acc);
     const gfx = (scene as unknown as { _graphics: ReturnType<typeof makeFakeGraphics>[] })._graphics;
     // v0.9 Pillar 1.1：terrainGfx + nodesGfx + buildingsGfx + hoverGfx + viewportMaskGfx
-    expect(gfx).toHaveLength(5);
+    expect(gfx).toHaveLength(6);
     renderer.destroy();
-    for (let i = 0; i < 5; i++) expect(gfx[i]!.destroy).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < gfx.length; i++) expect(gfx[i]!.destroy).toHaveBeenCalledTimes(1);
     // second call is a no-op, must not crash or re-destroy
     renderer.destroy();
-    for (let i = 0; i < 5; i++) expect(gfx[i]!.destroy).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < gfx.length; i++) expect(gfx[i]!.destroy).toHaveBeenCalledTimes(1);
   });
 
   it('sigil pool shrinks when buildings decrease (no memory leak)', () => {
@@ -472,7 +522,7 @@ describe('MapRenderer.recenter (Slice G hardening)', () => {
     return scene as never;
   }
 
-  it('recenter on enlarged window moves origin and re-positions all 4 layers', () => {
+  it('recenter on enlarged window moves origin and re-positions all paint layers', () => {
     const scene = makeFakeSceneWithSetPosition(800, 600);
     const acc = new WorldMapAccessor(makeMap(8, 8));
     const renderer = new MapRenderer(scene, acc);
@@ -489,10 +539,11 @@ describe('MapRenderer.recenter (Slice G hardening)', () => {
     // 4 paint layers (terrain/nodes/buildings/hover) should have setPosition called.
     // 第 5 个是 viewportMaskGfx —— 它不画任何东西、固定 (0,0)，不参与 setPosition。
     const gfx = (scene as unknown as { _graphics: Array<{ setPosition: ReturnType<typeof vi.fn> }> })._graphics;
-    expect(gfx).toHaveLength(5);
+    expect(gfx).toHaveLength(6);
     for (let i = 0; i < 4; i++) {
       expect(gfx[i]!.setPosition).toHaveBeenCalledWith(updated.x, updated.y);
     }
+    expect(gfx[5]!.setPosition).toHaveBeenCalledWith(updated.x, updated.y);
   });
 
   it('recenter is a no-op if camera dimensions unchanged', () => {
@@ -582,6 +633,68 @@ describe('MapRenderer zoom floor + resize re-fit (DeepSeek Finding 1)', () => {
     expect(renderer.getMapZoom()).toBeCloseTo(renderer.getDefaultZoom(), 5);  // 始终回到铺满默认档
   });
 
+  it('手动平移后折叠、连续改尺寸和延迟重绘均保留中心点，重置后恢复开局自适应', () => {
+    const scene = makeZoomScene(1366, 768);
+    const resize = (scene as unknown as { _setCamSize(w: number, h: number): void })._setCamSize;
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap(80, 80)));
+    let collapsed = false;
+    renderer.setPanelLayoutSource({ isLeftCollapsed: () => collapsed, isRightCollapsed: () => true });
+    renderer.ensureFittedToViewport();
+    const zoom = renderer.setMapZoom(0.48, 643, 371);
+    renderer.panBy(176, 51);
+    const before = renderer.gridToScreenPixel(40, 40);
+    const expectFocus = (width: number, height: number) => {
+      const center = renderer.gridToScreenPixel(40, 40);
+      const inset = collapsed ? UI.buildPanelWidth - PANEL_COLLAPSED_WIDTH : 0;
+      expect(renderer.getMapZoom()).toBeCloseTo(zoom, 6);
+      expect(center.x - before.x).toBeCloseTo((width - 1366 - inset) / 2, 6);
+      expect(center.y - before.y).toBeCloseTo((height - 768) / 2, 6);
+    };
+    collapsed = true;
+    renderer.requestRefit();
+    renderer.ensureFittedToViewport();
+    expectFocus(1366, 768);
+    resize(4000, 2400); // 窗口中间帧的边界限制不能污染玩家实际焦点
+    renderer.ensureFittedToViewport();
+    resize(1512, 810);
+    renderer.ensureFittedToViewport();
+    renderer.rebuildAfterResize();
+    expectFocus(1512, 810);
+    collapsed = false;
+    resize(1366, 768);
+    renderer.requestRefit();
+    renderer.ensureFittedToViewport();
+    expectFocus(1366, 768);
+    renderer.resetView();
+    resize(1920, 1080);
+    renderer.ensureFittedToViewport();
+    expect(renderer.getMapZoom()).toBeCloseTo(renderer.getDefaultZoom(), 6);
+  });
+
+  it('玩家缩到最远再缩小窗口时仍显示整图', () => {
+    const scene = makeZoomScene(1920, 1080);
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap(80, 80)));
+    renderer.setMapZoom(0.6);
+    const oldMin = renderer.setMapZoom(0);
+    (scene as unknown as { _setCamSize(w: number, h: number): void })._setCamSize(1366, 800);
+    renderer.rebuildAfterResize();
+    expect(renderer.getMinZoom()).toBeLessThan(oldMin);
+    expect(renderer.getMapZoom()).toBeCloseTo(renderer.getMinZoom(), 6);
+  });
+
+  it('restores a fractional map focus and zoom on a newly created renderer', () => {
+    const before = new MapRenderer(makeZoomScene(1366, 768), new WorldMapAccessor(makeMap(80, 80)));
+    before.setMapZoom(0.65);
+    before.panBy(83, -41);
+    const saved = before.captureCameraView()!;
+    const after = new MapRenderer(makeZoomScene(1512, 810), new WorldMapAccessor(makeMap(80, 80)));
+    after.restoreCameraView(saved);
+    const restored = after.captureCameraView()!;
+    expect(restored.zoom).toBeCloseTo(saved.zoom, 6);
+    expect(restored.x).toBeCloseTo(saved.x, 6);
+    expect(restored.y).toBeCloseTo(saved.y, 6);
+  });
+
   it('v2: ensureFittedToViewport re-fits + centers on size change, no-ops when size unchanged', () => {
     const camW = 1920, camH = 1080;
     const scene = makeZoomScene(1366, 800);
@@ -638,7 +751,7 @@ describe('MapRenderer zoom floor + resize re-fit (DeepSeek Finding 1)', () => {
 });
 
 describe('MapRenderer.pulseBuildingCompleted (Slice H)', () => {
-  it('allocates a 6th graphics, draws gold strokeRect twice, and queues an alpha tween of 800ms', () => {
+  it('allocates a pulse graphics and draws a gold outline, and queues an alpha tween of 800ms', () => {
     const acc = new WorldMapAccessor(makeMap(8, 8));
     const scene = makeFakeScene();
     const renderer = new MapRenderer(scene, acc);
@@ -646,9 +759,8 @@ describe('MapRenderer.pulseBuildingCompleted (Slice H)', () => {
       defId: 'bld_farm', position: { x: 2, y: 2 }, status: 'working', tier: 1, constructionProgress: 100, modifiers: [],
     });
     const gfx = (scene as unknown as { _graphics: ReturnType<typeof makeFakeGraphics>[] })._graphics;
-    // 4 paint layers (terrain/nodes/buildings/hover) + 1 viewport mask + 1 pulse graphics
-    expect(gfx).toHaveLength(6);
-    const pulseGfx = gfx[5]!;
+    expect(gfx).toHaveLength(7);
+    const pulseGfx = gfx[6]!;
     // 等距：金边菱形脉冲（strokePoints 一次，tier1）
     expect(pulseGfx.strokePoints).toHaveBeenCalledTimes(1);
     // 一个 800ms alpha:0 tween
@@ -680,8 +792,7 @@ describe('MapRenderer.pulseBuildingCompleted (Slice H)', () => {
       defId: 'bld_farm', position: { x: 1, y: 1 }, status: 'working', tier: 1, constructionProgress: 100, modifiers: [],
     });
     const tweens = (scene as unknown as { _tweens: TweenConfig[] })._tweens;
-    // index 5 = pulse (0..3 paint layers, 4 viewportMask, 5 pulse)
-    const pulseGfx = (scene as unknown as { _graphics: ReturnType<typeof makeFakeGraphics>[] })._graphics[5]!;
+    const pulseGfx = (scene as unknown as { _graphics: ReturnType<typeof makeFakeGraphics>[] })._graphics[6]!;
     // run the registered onComplete to simulate tween end
     tweens[0]!.onComplete!();
     expect(pulseGfx.destroy).toHaveBeenCalledTimes(1);
@@ -724,10 +835,10 @@ describe('MapRenderer.pulseBuildingCompleted (Slice H)', () => {
       defId: 'bld_house', position: { x: 1, y: 1 }, status: 'working', tier: 1, constructionProgress: 100, modifiers: [],
     });
     const gfx = (scene as unknown as { _graphics: ReturnType<typeof makeFakeGraphics>[] })._graphics;
-    expect(gfx).toHaveLength(7); // 4 paint + 1 viewportMask + 2 pulses
+    expect(gfx).toHaveLength(8); // 5 paint + 1 viewportMask + 2 pulses
     renderer.destroy();
     // 4 paint + 1 viewportMask + 2 pulse = 7 个 destroy 各被调一次
-    for (let i = 0; i < 7; i++) expect(gfx[i]!.destroy).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < gfx.length; i++) expect(gfx[i]!.destroy).toHaveBeenCalledTimes(1);
   });
 
   it('pulseBuildingCompleted after destroy() is a silent no-op', () => {
@@ -811,5 +922,442 @@ describe('MapRenderer.floatTextAtTile (Phase4 Juice)', () => {
     // destroy() 把剩余 6 个也清掉，无泄漏
     renderer.destroy();
     expect(created.every(t => t.destroy.mock.calls.length > 0)).toBe(true);
+  });
+});
+
+
+describe('MapRenderer M1 spatial feedback', () => {
+  const building = (defId: string, x: number, y: number, status: import('../../data/schema').BuildingStatus = 'working'): import('../../data/schema').BuildingInstance => ({ defId, position: { x, y }, status, tier: 1, constructionProgress: 100, modifiers: [] });
+
+  it.each([
+    ['bld_stone_plaza', 1, 3, COLORS.STONE_GREEN],
+    ['bld_quarry', 3, 4, COLORS.CINNABAR],
+  ] as const)('tints only covered working housing while placing or relocating %s', (id, width, radius, color) => {
+    const scene = makeFakeScene();
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap(24, 24)));
+    const gfx = (renderer as unknown as { hoverGfx: ReturnType<typeof makeFakeGraphics> }).hoverGfx;
+    const boundary = 2 + width - 1 + radius;
+    const buildings = [
+      building(id, 14, 12), building('bld_tile_house', boundary, 2),
+      building('bld_house', boundary + 1, 4), building('bld_house', 2, 2, 'blueprint'),
+      building('bld_farm', 2, 4),
+    ];
+    renderer.setHoverPreview({ gridX: 2, gridY: 2, w: width, h: width, valid: true,
+      defId: id, buildings, ignoreIndex: 0 });
+    expect(gfx.fillStyle).toHaveBeenCalledWith(color, 0.28);
+    expect(gfx.fillPoints).toHaveBeenCalledTimes(2);
+    gfx.clear.mockClear();
+    gfx.fillPoints.mockClear();
+    renderer.setHoverPreview(null);
+    expect(gfx.clear).toHaveBeenCalledOnce();
+    expect(gfx.fillPoints).not.toHaveBeenCalled();
+    renderer.destroy();
+  });
+
+  it('uses working partners and the maximum adjacency multiplier, then clears labels on exit', () => {
+    const scene = makeFakeScene();
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap(16, 16)));
+    const buildings = [building('bld_well', 5, 2), building('bld_water_mill', 2, 5), building('bld_well', 2, 2, 'blueprint')];
+    renderer.setHoverPreview({ gridX: 2, gridY: 2, w: 3, h: 3, valid: true, defId: 'bld_farm', buildings });
+    const texts = (scene as unknown as { _texts: FakeText[] })._texts;
+    const label = texts.find(t => t.text.startsWith('+30% 粮'));
+    expect(label).toBeDefined();
+    expect(texts.some(t => t.text.includes('+50%'))).toBe(false);
+    renderer.setHoverPreview(null);
+    expect(label!.destroy).toHaveBeenCalledOnce();
+    renderer.destroy();
+  });
+
+  it('blueprints use translucent art and restore opacity when committed', () => {
+    const scene = makeFakeScene(1366, 800, key => key === 'bld_house');
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap()));
+    renderer.rerenderBuildings([building('bld_house', 2, 2, 'blueprint')]);
+    const image = (scene as unknown as { _images: ReturnType<typeof makeFakeImage>[] })._images.find(im => im.key === 'bld_house')!;
+    expect(image.alpha).toBe(0.3);
+    renderer.rerenderBuildings([building('bld_house', 2, 2)]);
+    expect(image.alpha).toBe(1);
+    renderer.destroy();
+  });
+
+  it('uses the calibrated artwork as the ground, while retaining blueprint geometry', () => {
+    const scene = makeFakeScene(1366, 800, key => key === 'bld_post_road' || key === 'bld_farm');
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap()));
+    const g = (renderer as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    renderer.rerenderBuildings([building('bld_post_road', 2, 2), building('bld_farm', 4, 2)]);
+    const images = (scene as unknown as { _images: ReturnType<typeof makeFakeImage>[] })._images;
+    const road = images.find(im => im.key === 'bld_post_road')!;
+    const field = images.find(im => im.key === 'bld_farm')!;
+    expect(road.setOrigin).toHaveBeenLastCalledWith(0.493, 0.800);
+    expect(field.setOrigin).toHaveBeenLastCalledWith(0.501, 0.819);
+    expect(g.fillPoints).not.toHaveBeenCalled();
+    expect(g.fillEllipse).toHaveBeenCalledTimes(2); // road only, not the painted farm
+    renderer.rerenderBuildings([building('bld_post_road', 2, 2, 'blueprint')]);
+    expect(g.fillPoints).toHaveBeenCalledOnce();
+    renderer.destroy();
+  });
+
+  it('keeps the procedural field shadow for missing art and unfinished art', () => {
+    const scene = makeFakeScene(1366, 800, key => key === 'bld_hemp_field' || key === 'bld_mulberry_grove');
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap(16, 16)));
+    const g = (renderer as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    renderer.rerenderBuildings([
+      building('bld_hemp_field', 2, 2), building('bld_mulberry_grove', 5, 2),
+      building('bld_farm', 2, 6), building('bld_hemp_field', 5, 6, 'constructing'),
+    ]);
+    expect(g.fillEllipse).toHaveBeenCalledTimes(4);
+    renderer.destroy();
+  });
+
+  it('does not draw an extra shadow under the finished painted market and water mill', () => {
+    const scene = makeFakeScene(1366, 800, key =>
+      key === 'bld_market' || key === 'bld_water_mill' || key === 'bld_house');
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap(16, 16)));
+    const g = (renderer as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    renderer.rerenderBuildings([building('bld_market', 2, 2), building('bld_water_mill', 6, 2)]);
+    expect(g.fillEllipse).not.toHaveBeenCalled();
+    renderer.rerenderBuildings([building('bld_market', 2, 2, 'constructing'), building('bld_house', 6, 2)]);
+    expect(g.fillEllipse).toHaveBeenCalledTimes(4);
+    renderer.destroy();
+  });
+
+  it('omits the extra contact oval only for finished painted riverside courtyards', () => {
+    const keys = ['bld_bamboo_garden', 'bld_willow_pavilion', 'bld_brewery'];
+    const scene = makeFakeScene(1366, 800, key => keys.includes(key));
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap(16, 16)));
+    const g = (renderer as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    renderer.rerenderBuildings(keys.map((key, i) => building(key, 2 + i * 3, 2)));
+    expect(g.fillEllipse).not.toHaveBeenCalled();
+    renderer.rerenderBuildings([
+      building('bld_bamboo_garden', 2, 2, 'constructing'), building('bld_willow_pavilion', 5, 2, 'blueprint'),
+      building('bld_house', 8, 2),
+    ]);
+    expect(g.fillEllipse).toHaveBeenCalledTimes(4);
+    const missing = new MapRenderer(makeFakeScene(1366, 800, () => false), new WorldMapAccessor(makeMap(16, 16)));
+    missing.rerenderBuildings([building('bld_brewery', 2, 2)]);
+    const fallback = (missing as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    expect(fallback.fillEllipse).toHaveBeenCalledTimes(2);
+    missing.destroy();
+    renderer.destroy();
+  });
+
+  it('uses the painted contacts for finished upgraded homes, plaza, and ward arch only', () => {
+    const keys = ['bld_tile_house', 'bld_manor', 'bld_stone_plaza', 'bld_ward_arch'];
+    const scene = makeFakeScene(1366, 800, key => keys.includes(key) || key === 'bld_house');
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap(16, 16)));
+    const g = (renderer as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    renderer.rerenderBuildings(keys.map((key, i) => building(key, 2 + i * 3, 2)));
+    expect(g.fillEllipse).not.toHaveBeenCalled();
+    renderer.rerenderBuildings([
+      building('bld_house', 2, 2), building('bld_manor', 5, 2, 'constructing'),
+      building('bld_ward_arch', 8, 2, 'blueprint'),
+    ]);
+    expect(g.fillEllipse).toHaveBeenCalledTimes(4);
+    renderer.destroy();
+  });
+
+  it('retains only the painted ground for finished civic courtyards with textures', () => {
+    const keys = ['bld_well', 'bld_academy', 'bld_ancestor_shrine', 'bld_stele_yard'];
+    const scene = makeFakeScene(1366, 800, key => keys.includes(key));
+    const world = new WorldMapAccessor(makeMap(20, 20));
+    const renderer = new MapRenderer(scene, world);
+    const g = (renderer as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    renderer.rerenderBuildings(keys.map((key, i) => building(key, 2 + i * 4, 2)));
+    expect(g.fillEllipse).not.toHaveBeenCalled();
+    renderer.rerenderBuildings([
+      building('bld_well', 2, 2, 'constructing'), building('bld_stele_yard', 6, 2, 'blueprint'),
+      building('bld_house', 10, 2),
+    ]);
+    expect(g.fillEllipse).toHaveBeenCalledTimes(4);
+    const missing = new MapRenderer(makeFakeScene(1366, 800, () => false), world);
+    missing.rerenderBuildings(keys.map((key, i) => building(key, 2 + i * 4, 2)));
+    const fallback = (missing as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    expect(fallback.fillEllipse).toHaveBeenCalledTimes(8);
+    missing.destroy();
+    renderer.destroy();
+  });
+
+  it('positions an inset rectangular illustration at the footprint tip, not the width midpoint', () => {
+    const scene = makeFakeScene(1366, 800, k => k === 'bld_training_ground' || k === 'bld_chariot_works');
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap(16, 16)));
+    renderer.rerenderBuildings([building('bld_training_ground', 2, 2), building('bld_chariot_works', 2, 2)]);
+    const images = (scene as unknown as { _images: ReturnType<typeof makeFakeImage>[] })._images;
+    const training = images.find(im => im.key === 'bld_training_ground')!;
+    const chariots = images.find(im => im.key === 'bld_chariot_works')!;
+    // 4×3 has a 24-pixel X offset between center and un-inset front.
+    expect(training.x - chariots.x).toBeCloseTo(24 * (0.17 - 0.14));
+    expect(training.y - chariots.y).toBeCloseTo(168 * (0.17 - 0.14) / 2);
+    const ground = (renderer as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    expect(ground.fillPoints).not.toHaveBeenCalled();
+    renderer.destroy();
+  });
+
+  it('rotates only the relay art and resets the angle when the pooled image is reused', () => {
+    const scene = makeFakeScene(1366, 800, k => k === 'bld_relay_station' || k === 'bld_house');
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap(16, 16)));
+    renderer.rerenderBuildings([building('bld_relay_station', 2, 2, 'blueprint')]);
+    const images = (scene as unknown as { _images: ReturnType<typeof makeFakeImage>[] })._images;
+    const sprite = images.find(im => im.key === 'bld_relay_station')!;
+    expect(sprite.rotation).toBeCloseTo(-2.5 * Math.PI / 180);
+    expect(sprite.alpha).toBe(0.3);
+    renderer.rerenderBuildings([building('bld_house', 2, 2)]);
+    expect(images.find(im => im.key === 'bld_house')).toBe(sprite);
+    expect(sprite.rotation).toBe(0);
+    expect(sprite.alpha).toBe(1);
+    renderer.destroy();
+  });
+
+  it('draws contact shadows only for committed buildings including missing art', () => {
+    const scene = makeFakeScene();
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap()));
+    const g = (renderer as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    renderer.rerenderBuildings([building('bld_house', 2, 2, 'blueprint')]);
+    expect(g.fillEllipse).not.toHaveBeenCalled();
+    expect(g.fillStyle).not.toHaveBeenCalledWith(0xa38b62, 0.94);
+    g.fillPoints.mockClear();
+    renderer.rerenderBuildings([building('bld_house', 2, 2)]);
+    expect(g.fillEllipse).toHaveBeenCalledTimes(2);
+    expect(g.fillStyle).toHaveBeenCalledWith(0xa38b62, 0.94);
+    expect(g.fillStyle).toHaveBeenCalledWith(0x806b4a, 0.94);
+    expect(g.fillStyle).toHaveBeenCalledWith(0x695839, 0.94);
+    expect(g.fillPoints).toHaveBeenCalledTimes(5); // fallback, top, two faces, entry step
+    expect(g.fillPoints.mock.calls[2]![0][2].y).toBeGreaterThan(g.fillPoints.mock.calls[2]![0][1].y);
+    renderer.destroy();
+  });
+
+  it('shows only genuine severe shortages and clears them as supply recovers', () => {
+    const scene = makeFakeScene();
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap()));
+    const buildings = [building('bld_loom_house', 2, 2), building('bld_loom_house', 5, 5, 'blueprint')];
+    const detail = { buildingIndex: 0, logisticsFactor: 1, roadStatus: 'unrestricted' as const, inputSupplyRatio: 0.05, shortageResource: 'hemp' as const, limitingResource: 'hemp' as const, actualOutput: {}, actualConsumption: {} };
+    renderer.setProductionDetails(buildings, [detail, { ...detail, buildingIndex: 1 }]);
+    const labels = (scene as unknown as { _texts: FakeText[] })._texts.filter(t => t.text.startsWith('缺麻'));
+    expect(labels).toHaveLength(1);
+    renderer.setProductionDetails(buildings, [{ ...detail, inputSupplyRatio: 1, shortageResource: null }]);
+    expect(labels[0]!.destroy).toHaveBeenCalledOnce();
+    renderer.destroy();
+  });
+
+  it('draws favorable terrain only in build mode and clears it immediately', () => {
+    const map = makeMap(12, 12);
+    map.tiles[4 * 12 + 4] = { terrain: 'river', buildable: false };
+    const scene = makeFakeScene();
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(map));
+    renderer.setHoverPreview({ gridX: 2, gridY: 2, w: 3, h: 3, valid: true, defId: 'bld_farm' });
+    const hint = (renderer as unknown as { terrainHintGfx: ReturnType<typeof makeFakeGraphics> }).terrainHintGfx;
+    expect(hint.fillPoints).toHaveBeenCalled();
+    hint.clear.mockClear();
+    renderer.setHoverPreview(null);
+    expect(hint.clear).toHaveBeenCalledOnce();
+    renderer.destroy();
+  });
+});
+
+
+describe('MapRenderer M1 complete hover contract', () => {
+  it('roads join both grades, and road, preview, coverage layers share clipping and follow recenter', () => {
+    const map = makeMap();
+    map.roads = new Array(64).fill(0);
+    map.roads[9] = 1;
+    map.roads[10] = 2;
+    const scene = makeFakeScene();
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(map));
+    renderer.setRoadPreview({ cells: [{ x: 3, y: 1 }], valid: false });
+    renderer.setLogisticsCoverage([{ x: 1, y: 1 }]);
+    const layers = renderer as unknown as { roadGfx: ReturnType<typeof makeFakeGraphics>; roadPreviewGfx: ReturnType<typeof makeFakeGraphics>; coverageGfx: ReturnType<typeof makeFakeGraphics>; viewportMask: unknown };
+    expect(layers.roadGfx.lineBetween).toHaveBeenCalledTimes(2);
+    expect(layers.roadGfx.lineStyle.mock.calls).toEqual([[11, 0xb69c72, 1], [15, 0xaaa48f, 1]]);
+    expect(layers.roadPreviewGfx.fillPoints).toHaveBeenCalledOnce();
+    expect(layers.coverageGfx.fillPoints).toHaveBeenCalledOnce();
+    (scene as unknown as { cameras: { main: { width: number } } }).cameras.main.width += 100;
+    renderer.recenter();
+    for (const g of [layers.roadGfx, layers.roadPreviewGfx, layers.coverageGfx]) {
+      expect(g.setMask).toHaveBeenCalledWith(layers.viewportMask);
+      expect(g.setPosition).toHaveBeenCalled();
+    }
+    const roads = layers.roadGfx;
+    renderer.destroy();
+    expect(roads.destroy).toHaveBeenCalledOnce();
+  });
+  it('gives a refused road stroke one endpoint cross and removes it on the next valid preview', () => {
+    const scene = makeFakeScene();
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap()));
+    const cells = [{ x: 2, y: 1 }, { x: 3, y: 1 }, { x: 4, y: 1 }];
+    renderer.setRoadPreview({ cells, valid: false });
+    const { roadPreviewGfx: gfx } = renderer as unknown as { roadPreviewGfx: ReturnType<typeof makeFakeGraphics> };
+    expect(gfx.fillPoints).toHaveBeenCalledTimes(3);
+    const strokes = gfx.lineBetween.mock.calls;
+    expect(strokes).toHaveLength(4);
+    expect(strokes[0]).toEqual(strokes[2]);
+    expect(strokes[1]).toEqual(strokes[3]);
+    expect(Math.abs((strokes[0]![2] - strokes[0]![0]) * renderer.getMapZoom())).toBeCloseTo(14);
+    gfx.lineBetween.mockClear();
+    gfx.clear.mockClear();
+    renderer.setRoadPreview({ cells, valid: true });
+    expect(gfx.clear).toHaveBeenCalledOnce();
+    expect(gfx.lineBetween).not.toHaveBeenCalled();
+    renderer.setRoadPreview(null);
+    expect(gfx.clear).toHaveBeenCalledTimes(2);
+    renderer.destroy();
+  });
+
+  it('shows partial supply at 40 percent even without a severe shortage flag', () => {
+    const scene = makeFakeScene();
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap()));
+    renderer.setProductionDetails([{ defId: 'bld_loom_house', position: { x: 1, y: 1 }, status: 'working', tier: 2, constructionProgress: 100, modifiers: [] }], [{ buildingIndex: 0, logisticsFactor: 1, roadStatus: 'unrestricted' as const, inputSupplyRatio: 0.4, shortageResource: null, limitingResource: 'hemp', actualOutput: {}, actualConsumption: {} }]);
+    expect((scene as unknown as { _texts: FakeText[] })._texts.some(t => t.text === '缺麻')).toBe(true);
+    renderer.destroy();
+  });
+
+  it('shows an existing farm benefit while placing its well partner', () => {
+    const scene = makeFakeScene();
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap(16, 16)));
+    renderer.setHoverPreview({ gridX: 5, gridY: 2, w: 2, h: 2, valid: true, defId: 'bld_well', buildings: [{ defId: 'bld_farm', position: { x: 2, y: 2 }, status: 'working', tier: 1, constructionProgress: 100, modifiers: [] }] });
+    expect((scene as unknown as { _texts: FakeText[] })._texts.some(t => t.text.includes('+30% 粮'))).toBe(true);
+    expect((renderer as unknown as { terrainHintGfx: unknown }).terrainHintGfx).toBeNull();
+    const graphics = (scene as unknown as { _graphics: ReturnType<typeof makeFakeGraphics>[] })._graphics;
+    expect(graphics.some(g => g.lineBetween.mock.calls.length > 0)).toBe(true);
+    renderer.destroy();
+  });
+
+  it('labels the same river factor used by production', () => {
+    const map = makeMap(12, 12);
+    map.tiles[4 * 12 + 4] = { terrain: 'river', buildable: false };
+    const scene = makeFakeScene();
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(map));
+    renderer.setHoverPreview({ gridX: 2, gridY: 2, w: 3, h: 3, valid: true, defId: 'bld_farm' });
+    expect((scene as unknown as { _texts: FakeText[] })._texts.some(t => t.text.includes('临河沃土 ×1.35'))).toBe(true);
+    renderer.destroy();
+  });
+});
+
+
+it('keeps map feedback at fourteen screen pixels as zoom changes', () => {
+  const scene = makeFakeScene();
+  const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap(80, 80)));
+  renderer.setHoverPreview({ gridX: 30, gridY: 30, w: 3, h: 3, valid: true, defId: 'bld_farm' });
+  const label = (scene as unknown as { _texts: FakeText[] })._texts.find(t => t.text.includes('地势产出'))!;
+  expect(label.setScale).toHaveBeenLastCalledWith(1 / renderer.getMapZoom());
+  renderer.setMapZoom(renderer.getMaxZoom());
+  expect(label.setScale).toHaveBeenLastCalledWith(1 / renderer.getMapZoom());
+  renderer.destroy();
+});
+
+
+it('releases generated ground and detail textures on each settlement renderer replacement', () => {
+  const registered = new Set<string>();
+  const scene = makeFakeScene(1366, 800, key => registered.has(key));
+  const fake = scene as unknown as {
+    textures: { createCanvas?: unknown; remove?: (key: string) => void };
+    _graphics: ReturnType<typeof makeFakeGraphics>[];
+    _images: ReturnType<typeof makeFakeImage>[];
+  };
+  fake.textures.createCanvas = vi.fn();
+  fake.textures.remove = key => { registered.delete(key); };
+  const bake = vi.spyOn(groundTexture, 'bakeGroundTexture');
+  try {
+    for (const town of ['capital', 'mining_town', 'jiangnan_town']) {
+      const key = 'ground_' + town;
+      const ground = makeFakeImage();
+      registered.add(key);
+      bake.mockReturnValue({ key, image: ground as unknown as Phaser.GameObjects.Image });
+      const map = makeMap();
+      map.tiles[28] = { terrain: 'river', buildable: false };
+      const renderer = new MapRenderer(scene, new WorldMapAccessor(map));
+      for (const graphics of fake._graphics) {
+        Object.assign(graphics, { generateTexture: (name: string) => { registered.add(name); } });
+      }
+      renderer.recenter();
+      expect([...registered].some(name => name.startsWith('__terrain_detail_'))).toBe(true);
+      renderer.destroy();
+      expect(registered.size).toBe(0);
+      expect(ground.destroy).toHaveBeenCalledOnce();
+      for (const image of fake._images.filter(image => image.key.startsWith('__terrain_detail_'))) {
+        expect(image.destroy).toHaveBeenCalledOnce();
+      }
+    }
+  } finally {
+    bake.mockRestore();
+  }
+});
+
+describe('MapRenderer scatter refresh', () => {
+  it.each([['rock_boulder', 144], ['tree_mulberry', 101], ['tree_locust', 56],
+    ['tree_pine', 41], ['tree_willow', 43], ['bush_shrub', 87]] as const)(
+    'aligns the %s art base without moving its logical cell or changing depth', (asset, padding) => {
+    const scene = makeFakeScene(1366, 800, key => key === 'scatter_' + asset || key === 'scatter_unpadded_control');
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap()));
+    const testScene = scene as unknown as { textures: never; _images: ReturnType<typeof makeFakeImage>[] };
+    const { x, y } = renderer['isoCenter'](2, 2);
+    const emit = (id: string) => renderer['emitScatter'](
+      { pool: [id], prob: 1, minScale: 1.5, maxScale: 1.5 },
+      { next: () => 0.5 } as never, x, y, testScene.textures,
+    );
+    emit(asset);
+    emit('unpadded_control');
+    const [subject, control] = testScene._images.slice(-2);
+    expect(subject!.x).toBe(control!.x);
+    expect(subject!.y - control!.y).toBeCloseTo(1.5 * 48 * padding / 1024);
+    expect(subject!.setScale.mock.calls).toEqual(control!.setScale.mock.calls);
+    expect(subject!.setDepth.mock.calls).toEqual(control!.setDepth.mock.calls);
+    expect(renderer['scatterCell'].get(subject! as never)).toEqual({ x: 2, y: 2 });
+  });
+
+  it.each([['reed_clump', 114], ['grass_tuft', 179]] as const)(
+    'anchors the visible base of shoreline %s without changing depth or creating a land cell',
+    (id, pad) => {
+      const scene = makeFakeScene(1366, 800, key => key === 'scatter_' + id);
+      const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap()));
+      const testScene = scene as unknown as { textures: never; _images: ReturnType<typeof makeFakeImage>[] };
+      const { x, y } = renderer['isoCenter'](2, 2);
+      const rng = { next: () => 0.5 } as never;
+      renderer['emitScatter']({ ...RIVER_EDGE }, rng, x, y, testScene.textures, 0.18);
+      renderer['emitScatter'](RIVER_EDGE, rng, x, y, testScene.textures, 0.18);
+      const [control, bank] = testScene._images.slice(-2);
+      expect(bank!.x).toBe(control!.x);
+      expect(bank!.y - control!.y).toBeCloseTo(48 * ((RIVER_EDGE.minScale + RIVER_EDGE.maxScale) / 2) * pad / 1024);
+      expect(bank!.setScale.mock.calls).toEqual(control!.setScale.mock.calls);
+      expect(bank!.setDepth.mock.calls).toEqual(control!.setDepth.mock.calls);
+      expect(renderer['scatterCell'].has(bank! as never)).toBe(false);
+    },
+  );
+
+  it('retains existing scatter on unchanged construction/season, and resyncs changed footprint and assets', () => {
+    let artReady = true;
+    const map = makeMap();
+    for (const tile of map.tiles) tile.terrain = 'forest';
+    const scene = makeFakeScene(1366, 800, key => artReady && key.startsWith('scatter_tree_'));
+    const renderer = new MapRenderer(scene, new WorldMapAccessor(map));
+    const sprites = (scene as unknown as { _images: ReturnType<typeof makeFakeImage>[] })._images;
+    const building = (x: number, status: 'constructing' | 'working'): BuildingInstance => ({
+      defId: 'bld_farm', position: { x, y: 2 }, status, tier: 1, constructionProgress: 50, modifiers: [],
+    });
+    const count = sprites.length;
+    expect(count).toBeGreaterThan(0);
+    renderer.rerenderBuildings([]);
+    expect(sprites).toHaveLength(count);
+    renderer.rerenderBuildings([building(2, 'constructing')]);
+    const placedCount = sprites.length;
+    expect(placedCount).toBeGreaterThan(count);
+    renderer.setSeasonTint(2, false);
+    renderer.rerenderBuildings([building(2, 'working')]);
+    expect(sprites).toHaveLength(placedCount);
+    expect(sprites[placedCount - 1]!.destroy).not.toHaveBeenCalled();
+    expect(sprites[placedCount - 1]!.setTint).toHaveBeenCalledWith(0xf0c070);
+    renderer.rerenderBuildings([building(4, 'working')]);
+    const movedCount = sprites.length;
+    expect(movedCount).toBeGreaterThan(placedCount);
+    expect(sprites[placedCount - 1]!.destroy).toHaveBeenCalledOnce();
+    expect(sprites[movedCount - 1]!.setTint).toHaveBeenCalledWith(0xf0c070);
+    renderer.clearSeasonTint();
+    renderer.rerenderBuildings([]);
+    const clearedCount = sprites.length;
+    expect(clearedCount).toBeGreaterThan(movedCount);
+    expect(sprites[clearedCount - 1]!.setTint).not.toHaveBeenCalled();
+    artReady = false;
+    renderer.rerenderBuildings([]);
+    expect(sprites[clearedCount - 1]!.destroy).toHaveBeenCalledOnce();
+    artReady = true;
+    renderer.rerenderBuildings([]);
+    expect(sprites).toHaveLength(clearedCount + count);
   });
 });

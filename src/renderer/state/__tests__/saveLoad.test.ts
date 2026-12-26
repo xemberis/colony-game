@@ -4,9 +4,14 @@ import { serialize, deserialize, validateSlot, saveToSlot, SaveLoadError, SAVE_S
 import { GameStore } from '../gameStore';
 import type { GameState, IEventEmitter } from '../gameStore';
 import { generateMap } from '../mapGen';
+import { BUILDINGS } from '../../data/buildings';
+import { canPlaceFootprint } from '../placementSystem';
 
 function makeGameState(): GameState {
   return {
+    activeSettlementId: 'capital',
+    tradeRoutes: [],
+    settlements: [],
     resources: { grain: 100, wood: 50 },
     buildings: [],
     policies: [],
@@ -71,6 +76,35 @@ function makeStoreWithState(state: GameState): GameStore {
 }
 
 describe('serialize + deserialize round-trip', () => {
+  it('keeps valid founding labels without inferring labels for older or malformed saves', () => {
+    const state = makeGameState();
+    const legacy = serialize(state);
+    expect(deserialize(legacy).founding).toBeUndefined();
+    state.founding = { countryName: '青禾', identity: 'lord_minor' };
+    const current = serialize(state);
+    expect(deserialize(current).founding).toEqual(state.founding);
+    expect(current.state.founding).not.toBe(state.founding);
+    for (const founding of [null, '青禾', { ...state.founding, countryName: '四个汉字' },
+      { ...state.founding, identity: 'other' }, { ...state.founding, countryName: '<>' }]) {
+      expect(deserialize({ ...current, state: { ...current.state, founding } }).founding).toBeUndefined();
+    }
+  });
+
+  it('保留 v10 炭窑、木炭库存与小数余量，并能继续烧炭', () => {
+    const state = makeGameState();
+    state.buildings.push({ defId: 'bld_charcoal_kiln', position: { x: 2, y: 2 },
+      tier: 1, status: 'working', constructionProgress: 100, modifiers: [] });
+    state.resources.charcoal = 3;
+    state.productionCarry.charcoal = 0.25;
+    const saved = serialize(state);
+    expect(saved.schemaVersion).toBe(13);
+    const restored = makeStoreWithState(deserialize(saved));
+    expect(restored.getState().productionCarry.charcoal).toBe(0.25);
+    expect(restored.getResources().charcoal).toBe(3);
+    restored.tickDay();
+    expect(restored.getResources().charcoal).toBeGreaterThan(3);
+  });
+
   it('produces structurally equal state', () => {
     const original = makeGameState();
     const restored = deserialize(serialize(original));
@@ -464,7 +498,7 @@ describe('Phase1 新字段存档（国格/低谷/模式）', () => {
     const legacyBlob = {
       schemaVersion: SAVE_SCHEMA_VERSION,
       savedAt: 0,
-      state: {
+      state: { tradeRoutes: [],
         resources: { grain: 10 },
         buildings: [],
         policies: [],
@@ -497,7 +531,7 @@ describe('Phase1 新字段存档（国格/低谷/模式）', () => {
   it('gradeReached 不低于 grade（迁移钳制）', () => {
     const blob = {
       schemaVersion: SAVE_SCHEMA_VERSION, savedAt: 0,
-      state: {
+      state: { tradeRoutes: [],
         resources: {}, buildings: [], policies: [], activeModifiers: [], activeDecrees: [],
         eventHistory: [], tutorialStepId: null, lastSeenTimestamp: 0, currentDay: 0,
         rngSeed: 1, speed: 1 as const,
@@ -540,7 +574,7 @@ describe('B-0 人口阶层存档迁移', () => {
   it('损坏的 populationClasses → 全归 farmer 兜底', () => {
     const blob = {
       schemaVersion: SAVE_SCHEMA_VERSION, savedAt: 0,
-      state: {
+      state: { tradeRoutes: [],
         resources: { people: 15 }, buildings: [], policies: [], activeModifiers: [], activeDecrees: [],
         eventHistory: [], tutorialStepId: null, lastSeenTimestamp: 0, currentDay: 0,
         rngSeed: 1, speed: 1 as const,
@@ -645,7 +679,7 @@ describe('Phase2 故事 storyFlags 存档', () => {
   it('sandbox 存档 storyFlags=null（即使误带 storyFlags 也按 mode 归 null）', () => {
     const blob = {
       schemaVersion: SAVE_SCHEMA_VERSION, savedAt: 0,
-      state: {
+      state: { tradeRoutes: [],
         resources: {}, buildings: [], policies: [], activeModifiers: [], activeDecrees: [],
         eventHistory: [], tutorialStepId: null, lastSeenTimestamp: 0, currentDay: 0, rngSeed: 1,
         speed: 1 as const, mode: 'sandbox' as const,
@@ -691,5 +725,142 @@ describe('c22 schema v3 compat read', () => {
     // c924-05 收紧：裸 .toThrow() 钉成实测类型 TypeError。SaveLoadError 继承 Error 而非 TypeError，
     // 故此断言同时排除"已统一通道化"——真要改判 SaveLoadError 得动生产码，不属本单。
     expect(() => deserialize({ schemaVersion: 3, state: null, worldMap: null })).toThrow(TypeError);
+  });
+});
+
+
+describe('M1-B schema v10 blueprints', () => {
+  it.each([{ constructionProgress: 10 }, { upgradingTo: 'bld_palace' }])(
+    'rejects an uncommitted blueprint carrying construction state %j', extra => {
+      const state = makeGameState();
+      state.buildings = [{ defId: 'bld_house', position: { x: 7, y: 8 }, status: 'blueprint',
+        tier: 1, constructionProgress: 0, modifiers: [], ...extra }];
+      expect(() => deserialize(serialize(state))).toThrow(/blueprint must have zero progress and no upgrade target/);
+    },
+  );
+
+  it('roundtrips blueprint and relocated coordinates without changing resources or map', () => {
+    const state = makeGameState();
+    state.buildings = [{ defId: 'bld_house', position: { x: 7, y: 8 }, status: 'blueprint',
+      tier: 1, constructionProgress: 0, modifiers: [] }];
+    const restored = deserialize(serialize(state));
+    expect(restored.buildings).toEqual(state.buildings);
+    expect(restored.resources).toEqual(state.resources);
+    expect(restored.worldMap).toEqual({ ...state.worldMap, roads: state.worldMap.roads ?? new Array(256).fill(0) });
+  });
+
+  it.each(Array.from({ length: 10 }, (_, i) => i + 1))('migrates v%i through the complete v11 chain', (version) => {
+    const blob = serialize(makeGameState());
+    blob.schemaVersion = version;
+    const existing = { defId: 'bld_house', position: { x: 4, y: 5 }, status: 'working' as const,
+      tier: 1 as const, constructionProgress: 100, modifiers: [] };
+    blob.state.buildings = [existing];
+    const restored = deserialize(blob);
+    expect(blob.schemaVersion).toBe(13);
+    expect(restored.buildings).toEqual([existing]);
+    expect(serialize(restored).schemaVersion).toBe(13);
+  });
+
+  it('rejects unknown blueprint-like status rather than silently loading it', () => {
+    const blob = serialize(makeGameState());
+    blob.state.buildings = [{ defId: 'bld_house', position: { x: 1, y: 1 }, status: 'blueprint',
+      tier: 1, constructionProgress: 0, modifiers: [] }];
+    (blob.state.buildings[0] as unknown as Record<string, unknown>).status = 'blueprints';
+    expect(() => deserialize(blob)).toThrow(/buildings\[0\].status invalid/);
+  });
+});
+
+
+it('store blueprint relocation survives save/load, reserves its new footprint, and commits exactly once', () => {
+  const state = makeGameState();
+  state.mode = 'story';
+  state.currentDay = 60;
+  state.resources = { wood: 100, stone: 100, people: 30 };
+  state.populationClasses.farmer = 30;
+  state.worldMap.tiles = state.worldMap.tiles.map(() => ({ terrain: 'plain', buildable: true }));
+  state.worldMap.resourceNodes = [];
+  const house = BUILDINGS.find(def => def.id === 'bld_house')!;
+  const bounds = { width: 16, height: 16 };
+  const store = makeStoreWithState(state);
+  expect(store.placeBlueprint(house, 1, 1, bounds)).toEqual({ ok: true });
+  expect(store.relocateBuilding(0, 7, 8)).toEqual({ ok: true });
+  // An unpaid blueprint is free to move even after the early settlement period.
+  expect(store.getResources()).toEqual(state.resources);
+
+  const restored = makeStoreWithState(deserialize(JSON.parse(JSON.stringify(serialize(store.getState())))));
+  expect(restored.getBuildings()).toEqual([{ defId: house.id, position: { x: 7, y: 8 },
+    status: 'blueprint', tier: 1, constructionProgress: 0, modifiers: [] }]);
+  const footprint = (x: number, y: number) => canPlaceFootprint(restored.getBuildings(), house,
+    x, y, bounds, restored.getWorldMap());
+  expect(footprint(1, 1)).toEqual({ ok: true });
+  expect(footprint(7, 8).ok).toBe(false);
+  expect(footprint(8, 9).ok).toBe(false); // entire 2x2 footprint is reserved
+
+  expect(restored.commitBlueprint(0)).toEqual({ ok: true });
+  expect(restored.getResources()).toEqual({ wood: 85, stone: 95, people: 30 });
+  expect(restored.getBuildings()[0]).toMatchObject({ position: { x: 7, y: 8 }, status: 'constructing' });
+  expect(restored.commitBlueprint(0)).toEqual({ ok: false, reason: 'not_blueprint' });
+  expect(restored.getResources()).toEqual({ wood: 85, stone: 95, people: 30 });
+  expect(restored.getBuildings()).toHaveLength(1);
+});
+
+
+describe('M2-A road persistence', () => {
+  it('encodes mixed road runs and restores a detached full layer', () => {
+    const state = makeGameState();
+    state.worldMap.roads = new Array<number>(256).fill(0);
+    state.worldMap.roads[2] = 1;
+    state.worldMap.roads[3] = 1;
+    state.worldMap.roads[4] = 2;
+    const saved = serialize(state);
+    expect(saved.state.worldMap?.roads).toBeUndefined();
+    expect(saved.state.worldMap?.roadsRle).toEqual([[0, 2], [1, 2], [2, 1], [0, 251]]);
+    const restored = deserialize(saved);
+    expect(restored.worldMap.roads).toEqual(state.worldMap.roads);
+    expect(restored.worldMap.roads).not.toBe(state.worldMap.roads);
+  });
+
+  it.each([[[3, 256]], [[1, 0]], [[1, -1]], [[1, 0.5]], [[1, 257]], [[1, 255]], [[1, 256, 0]]].map(runs => ({ runs })))(
+    'rejects malformed RLE $runs', ({ runs }) => {
+      const saved = serialize(makeGameState());
+      saved.state.worldMap!.roadsRle = runs;
+      expect(() => deserialize(saved)).toThrow(/roadsRle/);
+    },
+  );
+
+  it.each(Array.from({ length: 10 }, (_, i) => i + 1))('migrates real roadless v%i maps to an empty road layer', version => {
+    const saved = serialize(makeGameState());
+    saved.schemaVersion = version;
+    delete saved.state.worldMap!.roadsRle;
+    const restored = deserialize(saved);
+    expect(restored.worldMap.roads).toEqual(new Array(256).fill(0));
+    expect(serialize(restored).schemaVersion).toBe(13);
+  });
+});
+
+
+describe('road array hardening', () => {
+  it('rejects sparse road cells when saving and loading raw arrays', () => {
+    const state = makeGameState();
+    state.worldMap.roads = new Array<number>(256);
+    expect(() => serialize(state)).toThrow(/roads is malformed/);
+    delete state.worldMap.roads;
+    const saved = serialize(state);
+    delete saved.state.worldMap!.roadsRle;
+    saved.state.worldMap!.roads = new Array<number>(256);
+    expect(() => deserialize(saved)).toThrow(/roads is malformed/);
+  });
+
+  it('loads raw road layers larger than the JavaScript argument limit', () => {
+    const state = makeGameState();
+    const saved = serialize(state);
+    saved.state.worldMap = {
+      width: 400, height: 400, seed: 1,
+      tiles: Array.from({ length: 160000 }, () => ({ terrain: 'plain' as const, buildable: true })),
+      resourceNodes: [], roads: new Array<number>(160000).fill(2),
+    };
+    const restored = deserialize(saved);
+    expect(restored.worldMap.roads).toHaveLength(160000);
+    expect(restored.worldMap.roads?.[159999]).toBe(2);
   });
 });

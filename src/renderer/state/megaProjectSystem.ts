@@ -6,6 +6,7 @@
 import type { MegaProjectDef } from '../data/megaProjects';
 import { MEGA_PROJECTS } from '../data/megaProjects';
 import type { ResourceId } from '../data/resourceRegistry';
+import type { BuildingStatus } from '../data/schema';
 
 export interface MegaProjectProgress {
   projectId: string;
@@ -16,7 +17,7 @@ export interface MegaProjectProgress {
 
 export function canStartProject(
   projectId: string,
-  buildings: readonly { defId: string }[],
+  buildings: readonly { defId: string; status?: BuildingStatus }[],
   activeProjects: readonly MegaProjectProgress[],
 ): { ok: boolean; reason?: string } {
   const def = MEGA_PROJECTS.find(p => p.id === projectId);
@@ -24,7 +25,7 @@ export function canStartProject(
   if (activeProjects.some(p => p.projectId === projectId)) {
     return { ok: false, reason: 'already_in_progress' };
   }
-  if (def.prerequisiteBuilding && !buildings.some(b => b.defId === def.prerequisiteBuilding)) {
+  if (def.prerequisiteBuilding && !buildings.some(b => b.defId === def.prerequisiteBuilding && b.status !== 'blueprint')) {
     return { ok: false, reason: 'missing_prerequisite' };
   }
   return { ok: true };

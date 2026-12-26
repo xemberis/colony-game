@@ -206,7 +206,7 @@ describe('A 快照内容清点：版本 / seed / 事件面 / 关键状态 是否
     expect(typeof wm['seed']).toBe('number');
     expect(Number.isFinite(wm['seed'] as number)).toBe(true);
     // 两个 seed 位点在盘面各自独立存在（worldMap.seed 只喂地图，rngSeed 喂模拟）
-    expect(Object.keys(wm).sort()).toEqual(['height', 'resourceNodes', 'seed', 'tiles', 'width']);
+    expect(Object.keys(wm).sort()).toEqual(['height', 'resourceNodes', 'roadsRle', 'seed', 'tiles', 'width']);
   });
 
   it('A3 输入事件要素：盘上只有"事件账本"，没有任何玩家输入日志位点（否证卷宗字面前提）', () => {
@@ -307,7 +307,7 @@ function minimalBlob(): SaveBlob {
     savedAt: 1700000000000,
     // r5 B2：eventHistory 是载荷字段（缺它＝拒载）⇒ 本组"最小合法档"必须带上它，
     // 否则 C1 的形状反例会被缺字段闸先拦下，测不到目标判据（下面 C2 组专门测"删掉它"）。
-    state: { currentDay: 30, rngSeed: 777, resources: { grain: 10 }, buildings: [], eventHistory: [] },
+    state: { tradeRoutes: [], currentDay: 30, rngSeed: 777, resources: { grain: 10 }, buildings: [], eventHistory: [] },
   };
 }
 
@@ -443,8 +443,10 @@ describe('D 主进程透传钉桩：save/load 不加工载荷，四要素不会�
     expect(saveBody).toContain("if (typeof json !== 'string')");
   });
 
-  it('load-game 原样 readFile 返回，不读 .tmp/.bak ⇒ 渲染层拿到的字节与写进去的同一份', () => {
-    expect(loadBody).toContain('await readFile(fp,');
+  it('load-game 原样返回有界快照，主档与备份分开读取', () => {
+    const primaryBody = loadBody.slice(0, loadBody.indexOf("ipcMain.handle('load-game-bak'"));
+    expect(primaryBody).toContain('await readSaveSnapshot(fp, MAX_SAVE_BYTES)');
+    expect(primaryBody).not.toContain('${slot}.json.bak');
     expect(loadBody).not.toMatch(/JSON\.(parse|stringify)/);
     expect(loadBody).toContain('${slot}.json');
     expect(loadBody).not.toContain('.tmp');

@@ -21,6 +21,7 @@ export const BUILDING_SIGIL: Record<string, string> = {
   bld_woodcutter: '林',
   bld_quarry: '石',
   bld_pottery_kiln: '陶',
+  bld_charcoal_kiln: '炭',
   bld_loom_house: '织',
   bld_smithy: '冶',
   bld_ancestor_shrine: '祖',
@@ -55,6 +56,13 @@ export const BUILDING_SIGIL: Record<string, string> = {
   // B3 加工链新建筑沙印
   bld_hemp_field: '绩',
   bld_tin_mine: '矿',
+  bld_stone_plaza: '坪',
+  bld_willow_pavilion: '榭',
+  bld_ward_arch: '坊',
+  bld_bamboo_garden: '竹',
+  bld_brewery: '酿',
+  bld_tile_house: '瓦',
+  bld_manor: '闾',
 };
 
 /** 安全查询：未配 sigil 的兜底用首字（建筑名第一个汉字），不返回 undefined。 */

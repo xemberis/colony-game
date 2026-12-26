@@ -2,7 +2,6 @@ import Phaser from 'phaser';
 import { COLORS, FONTS, UI } from './palette';
 import type { GameStore } from '../state/gameStore';
 import { STATE_EVENTS } from '../state/gameStore';
-import { TUTORIAL_STEPS } from '../data/tutorial';
 
 /**
  * TutorialModal：首次启动欢迎引导。
@@ -10,9 +9,8 @@ import { TUTORIAL_STEPS } from '../data/tutorial';
  * Slice G 教程玩法：
  *   - 新建游戏时 store.tutorialStepId='tut_welcome'，本模态自动显示
  *   - 加载存档：tutorialStepId 由存档决定（已通关的玩家不会再被打扰）
- *   - 内容：邦国录介绍 + 三步上手清单（取自 TUTORIAL_STEPS.textPlain）
- *   - 玩家点击"开始游戏" → setTutorialStepId(null) → 模态关闭
- *   - HUD 提供"?"按钮，再次调用 setTutorialStepId('tut_welcome') 即可重读
+ *   - 内容：第一座建筑、粮食收支、晋升条件和手动存档
+ *   - 玩家点击「进入地图」→ setTutorialStepId(null) → 模态关闭
  *
  * 暂停语义：与 EventModal 一致——打开时 setPaused(true)；关闭时恢复 prevPaused，
  * 不强制 unpause（玩家可能为读说明先按了暂停）。
@@ -22,11 +20,17 @@ import { TUTORIAL_STEPS } from '../data/tutorial';
  */
 
 const PANEL_WIDTH = 520;
-const PANEL_HEIGHT = 380;
+const PANEL_HEIGHT = 292;
 const WELCOME_STEP_ID = 'tut_welcome';
 
 const WELCOME_TITLE = '邦国录 · 入门';
-const WELCOME_INTRO = '春秋之世，主公新立。请掌邦国之柄，徐图王业。';
+const WELCOME_INTRO = '先让小邦有粮，再谋升格。';
+const WELCOME_STEPS = [
+  '1. 左侧「建造」选「农田」，点地图空地放下。建成后才产粮。',
+  '2. 点顶栏「粮」→「每日出入」→「备粮试算」，看还需几块田。',
+  '3. 点顶栏国格徽章，在「升格之途」看晋升还差什么。',
+  '4. 离开前点「档」手动存档。游戏不会自动保存。',
+].join('\n');
 
 export class TutorialModal {
   private readonly scene: Phaser.Scene;
@@ -50,6 +54,10 @@ export class TutorialModal {
   // store 监听器引用（destroy 解绑）
   private onTutorialStep = (id: unknown): void => this.handleStepChanged(id);
   private onReplaced = (): void => this.handleReplaced();
+  private onEnter = (event?: KeyboardEvent): void => {
+    if (event?.isComposing || event?.repeat || this.destroyed || !this.container.visible) return;
+    this.handleDismiss();
+  };
 
   constructor(scene: Phaser.Scene, store: GameStore) {
     this.scene = scene;
@@ -68,35 +76,35 @@ export class TutorialModal {
     this.titleText = scene.add.text(0, 0, WELCOME_TITLE, {
       ...FONTS.title,
       color: '#3E2723',
-      wordWrap: { width: PANEL_WIDTH - 48 },
+      wordWrap: { width: PANEL_WIDTH - 48, useAdvancedWrap: true },
     } as Phaser.Types.GameObjects.Text.TextStyle);
     this.container.add(this.titleText);
 
     this.introText = scene.add.text(0, 0, WELCOME_INTRO, {
       ...FONTS.body,
       color: '#2B2118',
-      wordWrap: { width: PANEL_WIDTH - 48 },
+      wordWrap: { width: PANEL_WIDTH - 48, useAdvancedWrap: true },
       lineSpacing: 4,
     } as Phaser.Types.GameObjects.Text.TextStyle);
     this.container.add(this.introText);
 
-    this.stepsText = scene.add.text(0, 0, this.formatSteps(), {
+    this.stepsText = scene.add.text(0, 0, WELCOME_STEPS, {
       ...FONTS.body,
       color: '#2B2118',
-      wordWrap: { width: PANEL_WIDTH - 48 },
+      wordWrap: { width: PANEL_WIDTH - 48, useAdvancedWrap: true },
       lineSpacing: 6,
     } as Phaser.Types.GameObjects.Text.TextStyle);
     this.container.add(this.stepsText);
 
-    this.footerText = scene.add.text(0, 0, '稍后可在顶栏右侧"?"按钮再阅。', {
+    this.footerText = scene.add.text(0, 0, '按回车进入地图，空格暂停或继续。点顶栏「?」查典册。', {
       ...FONTS.small,
       color: '#6D635B',
     } as Phaser.Types.GameObjects.Text.TextStyle);
     this.container.add(this.footerText);
 
-    // 单按钮：开始游戏
+    // 单按钮：进入地图
     this.btnBg = scene.add.graphics();
-    this.btnText = scene.add.text(0, 0, '开始游戏', {
+    this.btnText = scene.add.text(0, 0, '进入地图', {
       ...FONTS.body,
       color: '#F5ECD7',
       fontStyle: 'bold',
@@ -107,19 +115,10 @@ export class TutorialModal {
 
     store.on(STATE_EVENTS.TUTORIAL_STEP_CHANGED, this.onTutorialStep);
     store.on(STATE_EVENTS.STATE_REPLACED, this.onReplaced);
+    scene.input?.keyboard?.on('keydown-ENTER', this.onEnter);
 
     // 启动时若已经处于 welcome step，立即弹起
     if (store.getTutorialStepId() === WELCOME_STEP_ID) this.openModal();
-  }
-
-  /** 把 TUTORIAL_STEPS 的 textPlain 拼成一个有序清单 */
-  private formatSteps(): string {
-    const lines: string[] = [];
-    for (let i = 0; i < TUTORIAL_STEPS.length; i++) {
-      const step = TUTORIAL_STEPS[i]!;
-      lines.push(`${i + 1}. ${step.textPlain}`);
-    }
-    return lines.join('\n');
   }
 
   private openModal(): void {
@@ -167,8 +166,9 @@ export class TutorialModal {
     // 加载新存档：按存档里的 tutorialStepId 决定是否显示
     const id = this.store.getTutorialStepId();
     if (id === WELCOME_STEP_ID) {
-      if (!this.container.visible) this.openModal();
-      else this.layout();
+      // replaceState clears pause holders, even if this overlay was already visible.
+      this.holdsPause = false;
+      this.openModal();
     } else if (this.container.visible) {
       // 新存档已通关 → 关掉；释放 hold（存档自己的 paused 是权威）
       this.container.setVisible(false);
@@ -193,17 +193,25 @@ export class TutorialModal {
     this.overlay.fillRect(0, 0, sceneW, sceneH);
     this.overlayZone.setPosition(0, 0).setSize(sceneW, sceneH);
 
+    const btnW = 174;
+    const btnH = 44;
+    // 中文换行、系统字体都会影响文字实高，底注和按钮需跟在正文之后。
+    const footerGap = this.footerText.displayHeight + 8;
+    const panelHeight = Math.max(PANEL_HEIGHT, padding * 2 + this.titleText.displayHeight + 12
+      + this.introText.displayHeight + 16 + this.stepsText.displayHeight + 12 + footerGap + btnH);
     const panelX = Math.floor((sceneW - PANEL_WIDTH) / 2);
-    const panelY = Math.floor((sceneH - PANEL_HEIGHT) / 2);
+    const panelY = Math.floor((sceneH - panelHeight) / 2);
 
     // 面板背景：纸面 + 双边框
     this.panelBg.clear();
     this.panelBg.fillStyle(COLORS.PAPER, 1);
-    this.panelBg.fillRect(panelX, panelY, PANEL_WIDTH, PANEL_HEIGHT);
+    this.panelBg.fillRect(panelX, panelY, PANEL_WIDTH, panelHeight);
     this.panelBg.lineStyle(UI.panelBorderWidth, COLORS.GOLD_DIM, 1);
-    this.panelBg.strokeRect(panelX, panelY, PANEL_WIDTH, PANEL_HEIGHT);
+    this.panelBg.strokeRect(panelX, panelY, PANEL_WIDTH, panelHeight);
     this.panelBg.lineStyle(UI.panelInnerWoodWidth, COLORS.WOOD_LIGHT, 0.7);
-    this.panelBg.strokeRect(panelX + 4, panelY + 4, PANEL_WIDTH - 8, PANEL_HEIGHT - 8);
+    this.panelBg.strokeRect(panelX + 4, panelY + 4, PANEL_WIDTH - 8, panelHeight - 8);
+    this.panelBg.fillStyle(COLORS.GOLD_DIM, 0.92);
+    this.panelBg.fillRect(panelX + 24, panelY + 16, 32, 2);
 
     // 标题
     this.titleText.setPosition(panelX + padding, panelY + padding);
@@ -214,16 +222,14 @@ export class TutorialModal {
     this.introText.setPosition(panelX + padding, introY);
     const introH = this.introText.displayHeight;
 
-    // 三步清单
+    // 入门清单
     const stepsY = introY + introH + 16;
     this.stepsText.setPosition(panelX + padding, stepsY);
 
     // 底注（紧贴按钮上方）
-    const btnW = 160;
-    const btnH = 44;
     const btnX = panelX + Math.floor((PANEL_WIDTH - btnW) / 2);
-    const btnY = panelY + PANEL_HEIGHT - padding - btnH;
-    this.footerText.setPosition(panelX + padding, btnY - 22);
+    const btnY = panelY + panelHeight - padding - btnH;
+    this.footerText.setPosition(panelX + padding, btnY - footerGap);
 
     // 按钮
     this.btnZone.setPosition(btnX, btnY).setSize(btnW, btnH);
@@ -240,6 +246,7 @@ export class TutorialModal {
     this.destroyed = true;
     this.store.off(STATE_EVENTS.TUTORIAL_STEP_CHANGED, this.onTutorialStep);
     this.store.off(STATE_EVENTS.STATE_REPLACED, this.onReplaced);
+    this.scene.input?.keyboard?.off('keydown-ENTER', this.onEnter);
     // hot reload 留下的 pause holder 必须释放
     this.releaseHeldPause();
     this.container.destroy(true);

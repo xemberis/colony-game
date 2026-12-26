@@ -19,4 +19,6 @@ test('audit-dead-exports 无参运行＝只读：默认 JSON mtime/内容不变'
   const afterContent = readFileSync(TARGET, 'utf8');
   expect(afterMtime).toBe(beforeMtime);
   expect(afterContent).toBe(beforeContent);
-});
+// The whole-repository subprocess scan takes about 4s alone and can exceed Vitest's
+// default 5s while the full suite competes for CPU. Keep both read-only assertions exact.
+}, 30_000);

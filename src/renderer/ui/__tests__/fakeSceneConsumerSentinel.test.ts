@@ -36,6 +36,7 @@ function fakeSceneConsumers(): string[] {
 const BASELINE = new Set([
   'src/renderer/render/__tests__/MapRenderer.panby-nan.test.ts',
   'src/renderer/scenes/__tests__/BootScene.runtime-error.test.ts',
+  'src/renderer/scenes/__tests__/GameSceneBuildTools.test.ts',
   'src/renderer/scenes/__tests__/GameSceneFeedbackBatch2.test.ts',
   'src/renderer/scenes/__tests__/GameSceneLifecycle.test.ts',
   'src/renderer/scenes/__tests__/GameSceneToastFailure.test.ts',
@@ -69,10 +70,12 @@ const BASELINE = new Set([
   'src/renderer/ui/__tests__/ScoreCardPanel.test.ts',
   'src/renderer/ui/__tests__/SettingsPanel.test.ts',
   'src/renderer/ui/__tests__/TutorialModal.test.ts',
+  'src/renderer/ui/__tests__/TradeRoutePanel.test.ts', // M4-B logistics controls, pagination and teardown
   'src/renderer/ui/__tests__/fakeScene.ts', // 共享件本体
   'src/renderer/ui/__tests__/fakeSceneConsumerSentinel.test.ts', // 本件（含字面串 "fakeScene"）
   'src/renderer/ui/__tests__/hudRefreshCost.test.ts',
   'src/renderer/ui/__tests__/panelDecoration.test.ts',
+  'src/renderer/ui/__tests__/panelHitArea.test.ts', // 验证存档与史官面板、遮罩的 Phaser 命中区域
 ]);
 
 describe('fakeScene 消费面清单哨兵（c1002-33）', () => {

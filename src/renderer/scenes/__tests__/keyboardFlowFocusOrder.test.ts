@@ -121,19 +121,28 @@ function bareGameScene(): KeyboardHandlers {
 }
 
 describe('① 键盘面普查：卷宗六个名词在盘上的真实落点', () => {
-  it('renderer 生产源的键盘绑定共 32 处（21 键名唯一面：ESC/SPACE/ONE…NINE/UP/DOWN/ENTER）', () => {
+  it('renderer 生产源的键盘绑定共 55 处，含过场翻页及原有键盘入口', () => {
     const got = keydownBindings().map(b => `${b.file}#${b.ev}`);
     const unique = [...new Set(got)].sort();
     expect(unique).toEqual([
       'scenes/GameScene.ts#ESC',
       'scenes/GameScene.ts#ONE',
+      'scenes/GameScene.ts#Q',
       'scenes/GameScene.ts#SPACE',
       'scenes/GameScene.ts#THREE',
       'scenes/GameScene.ts#TWO',
+      'scenes/GameScene.ts#Z',
+      'scenes/IntroScene.ts#DOWN',
       'scenes/IntroScene.ts#ENTER',
+      'scenes/IntroScene.ts#UP',
       'scenes/ModeSelectScene.ts#DOWN',
       'scenes/ModeSelectScene.ts#ENTER',
+      'scenes/ModeSelectScene.ts#ESC',
+      'scenes/ModeSelectScene.ts#L',
+      'scenes/ModeSelectScene.ts#LEFT',
+      'scenes/ModeSelectScene.ts#RIGHT',
       'scenes/ModeSelectScene.ts#UP',
+      'scenes/TransitionScene.ts#ENTER',
       'ui/BuildingPopover.ts#ESC',
       'ui/EventModal.ts#EIGHT',
       'ui/EventModal.ts#ENTER',
@@ -146,20 +155,22 @@ describe('① 键盘面普查：卷宗六个名词在盘上的真实落点', () 
       'ui/EventModal.ts#THREE',
       'ui/EventModal.ts#TWO',
       'ui/PolicyTreePanel.ts#ESC',
+      'ui/TradeRoutePanel.ts#ESC',
+      'ui/TutorialModal.ts#ENTER',
     ]);
     // 字面串总量棘轮（c1001-01 重落 c927-07 后 14→32）：⚠ 32 不是「on/off 配对数」——
     // EventModal 的数字键 off 侧走运行值变量（h.ev）无字面串，ModeSelectScene/IntroScene 的
     // off 侧才是 1:1 字面串。真正的配对棘轮由 keyboardThreeEntries.test.ts 行为钉承责
     // （shutdown/关闭路径三例逐键断言 off 与 on 同函数）。
-    expect(got.length).toBe(32);
+    expect(got.length).toBe(55);
   });
 
   it('导航/确认键已入世（UP/DOWN/ENTER 三入口在世）；TAB 等切焦键与未接键名仍 0 命中', () => {
     const keys = keydownBindings().map(b => b.ev);
-    for (const nav of ['ENTER', 'UP', 'DOWN']) {
+    for (const nav of ['ENTER', 'UP', 'DOWN', 'LEFT', 'RIGHT']) {
       expect(keys, nav).toContain(nav);
     }
-    for (const absent of ['NUMPAD_ENTER', 'TAB', 'LEFT', 'RIGHT', 'A', 'B']) {
+    for (const absent of ['NUMPAD_ENTER', 'TAB', 'A', 'B']) {
       expect(keys, absent).not.toContain(absent);
     }
   });
@@ -189,15 +200,15 @@ describe('① 键盘面普查：卷宗六个名词在盘上的真实落点', () 
   });
 });
 
-describe('② 取消（ESC）：三处注册、解绑成对，且无"焦点栈"协调', () => {
-  it('ESC 的 on/off 在三个文件里各 1:1（"焦点丢失"口径的实测面）', () => {
+describe('② 取消（ESC）：四处注册、解绑成对，且无"焦点栈"协调', () => {
+  it('ESC 的 on/off 在四个文件里各 1:1（"焦点丢失"口径的实测面）', () => {
     const perFile = (rel: string) => {
       const src = read(`src/renderer/${rel}`);
       const on = src.match(new RegExp("keyboard\\?\\.on\\('keydown-ESC'", 'g')) ?? [];
       const off = src.match(new RegExp("keyboard\\?\\.off\\('keydown-ESC'", 'g')) ?? [];
       return { on: on.length, off: off.length };
     };
-    for (const rel of ['scenes/GameScene.ts', 'ui/BuildingPopover.ts', 'ui/PolicyTreePanel.ts']) {
+    for (const rel of ['scenes/GameScene.ts', 'ui/BuildingPopover.ts', 'ui/PolicyTreePanel.ts', 'ui/TradeRoutePanel.ts']) {
       expect(perFile(rel), rel).toEqual({ on: 1, off: 1 });
     }
   });
@@ -216,7 +227,7 @@ describe('② 取消（ESC）：三处注册、解绑成对，且无"焦点栈"�
   });
 });
 
-describe('③ 键盘缺口收口面（c1001-01 重落 c927-07 后）：两屏键盘在世、剩余三模态仍只有指针口', () => {
+describe('③ 菜单与教程支持键盘，其余两模态仍只支持指针', () => {
   it('两个"菜单"屏（择途 / 立国）键盘在世且指针交互未删（键盘口与鼠标口并存）', () => {
     for (const rel of ['src/renderer/scenes/ModeSelectScene.ts', 'src/renderer/scenes/IntroScene.ts']) {
       const src = read(rel);
@@ -225,9 +236,10 @@ describe('③ 键盘缺口收口面（c1001-01 重落 c927-07 后）：两屏键
     }
   });
 
-  it('危机/宗族/教程三张模态仍只有指针口（EventModal 已收键盘口并移出本缺口清单）', () => {
+  it('危机和宗族模态保留指针口，教程也可键盘确认', () => {
     const bound = new Set(keydownBindings().map(b => b.file));
-    for (const rel of ['ui/CrisisModal.ts', 'ui/FactionDemandModal.ts', 'ui/TutorialModal.ts']) {
+    expect(bound.has('ui/TutorialModal.ts')).toBe(true);
+    for (const rel of ['ui/CrisisModal.ts', 'ui/FactionDemandModal.ts']) {
       expect(bound.has(rel), rel).toBe(false);
       expect(read(`src/renderer/${rel}`), rel).toMatch(/pointer(down|up)/);
     }
@@ -287,7 +299,8 @@ describe('⑤ 遮挡：暂停遮罩/提示的层级实际低于所有面板（�
     expect(depths('ui/HUD.ts')).toContain(1000);
     expect(depths('ui/BuildPanel.ts')).toContain(1000);
     expect(depths('ui/EventModal.ts')).toContain(2000);
-    expect(depths('ui/Toast.ts')).toContain(2400);
+    const toast = readFileSync(join(RENDERER_ROOT, 'ui/Toast.ts'), 'utf8');
+    expect(toast).toContain("layer === 'world' ? 1700 : 2400");
   });
 
   it('🔴 在册缺口：UIScene 注释称"面板之上"，实际遮罩 depth 小于每一类面板容器', () => {

@@ -3,18 +3,33 @@ import { findUnlabeledTargets } from '../state/modifierDescriber';
 import { GameStore, STATE_EVENTS } from '../state/gameStore';
 import { REGISTRY_KEYS, registryGet, registrySet } from '../ui/registry';
 import type { GameStateEventMap } from '../state/stateEvents';
-import { MapRenderer, MAP_ZOOM_STEP_FACTOR } from '../render/MapRenderer';
+import { MapRenderer, MAP_ZOOM_STEP_FACTOR, type MapCameraView } from '../render/MapRenderer';
 import { BuildMode, checkBuildAt } from '../state/buildMode';
+import { computeOrthogonalRoadPath, type RoadCell } from '../state/roadPath';
+import { getSettlementAnchor } from '../state/roadNetwork';
 import type { BuildingInstance } from '../data/schema';
 import { getBuildingDef } from '../data/buildingRegistry';
-import type { Toast } from '../ui/Toast';
 import { BuildingPopover } from '../ui/BuildingPopover';
+import { formatCost as materialList } from '../ui/courtFormat';
+import type { ResumeNotice } from '../ui/SaveLoadPanel';
 import { TimeSystem } from '../state/timeSystem';
 import { dayToCalendar } from '../state/calendar';
 import { FONTS, UI } from '../../shared/palette';
 import { DYNASTY_TRANSITION_NARRATION, ENDING_NARRATION } from '../data/storyChapters';
 import type { TransitionData } from './TransitionScene';
 import type { EndingId } from '../state/storyDriver';
+import { computeAmbientMix, SILENT_AMBIENT_MIX } from '../state/ambientMix';
+import type { BuildingProductionDetail } from '../state/productionSystem';
+import type { SettlementId } from '../data/settlements';
+
+type BuildingFeedback = 'placed' | 'completed' | 'upgraded';
+
+// 这些经营面板不暂停时间，打开时仍要隔离地图输入。按 UIScene 同层创建顺序倒排。
+const MANAGEMENT_PANELS = [
+  REGISTRY_KEYS.influencePanel, REGISTRY_KEYS.saveLoadPanel, REGISTRY_KEYS.settingsPanel,
+  REGISTRY_KEYS.scoreCardPanel, REGISTRY_KEYS.gradePanel, REGISTRY_KEYS.productionPanel,
+  REGISTRY_KEYS.populationPanel, REGISTRY_KEYS.diplomacyPanel, REGISTRY_KEYS.megaProjectPanel,
+] as const;
 
 /**
  * GameScene：主舞台。
@@ -32,6 +47,9 @@ export class GameScene extends Phaser.Scene {
   private store: GameStore | null = null;
   private buildMode: BuildMode | null = null;
   private timeSystem: TimeSystem | null = null;
+  private advancing = false;
+  private buildingsDirty = false;
+  private readonly buildingFeedback = new Map<BuildingInstance, BuildingFeedback>();
   private offBuildModeChange: (() => void) | null = null;
   // v0.9 Pillar 2.4：建筑升级 popover（点击已建建筑时弹出）
   private buildingPopover: BuildingPopover | null = null;
@@ -39,10 +57,36 @@ export class GameScene extends Phaser.Scene {
   private lastCamZoom = -1;
   private lastCamScrollX = Number.NaN;
   private lastCamScrollY = Number.NaN;
+  private ambientElapsed = 250;
   // pointermove last-frame cache（DeepSeek Medium：避免同格重绘 hover 预览）
   private lastHoverGridX = Number.NaN;
   private lastHoverGridY = Number.NaN;
-  private lastHoverValid: boolean | null = null;
+  private previewVisible = false;
+  private roadStart: RoadCell | null = null;
+  private selectedLogisticsHub = false;
+  private roadChangedListener = (): void => {
+    this.mapRenderer?.rerenderRoads();
+    this.markForecastDirty();
+    this.buildingPopover?.hide();
+    this.refreshRoadCoverage();
+  };
+
+  private refreshRoadCoverage(): void {
+    if (!this.store || !this.mapRenderer) return;
+    const cells: RoadCell[] = [];
+    const selected = this.buildMode?.getSelected()?.id;
+    if (this.buildMode?.isRoad() || this.selectedLogisticsHub || selected === 'bld_granary' || selected === 'bld_market') {
+      const { distances } = this.store.getRoadNetwork();
+      const { width } = this.store.getWorldMap().getDimensions();
+      for (let i = 0; i < distances.length; i++) {
+        if ((distances[i] ?? Infinity) <= 30) cells.push({ x: i % width, y: Math.floor(i / width) });
+      }
+      if (!this.store.getBuildings().some(b => b.status === 'working' && ['bld_granary', 'bld_market', 'bld_palace'].includes(b.defId))) {
+        cells.push(getSettlementAnchor(this.store.getWorldMap().toRaw()));
+      }
+    }
+    this.mapRenderer.setLogisticsCoverage?.(cells);
+  }
   // v0.9 hotfix#4：handleResize debounce + 安全网（同 UIScene 思路）。
   // maximize 时 Phaser RESIZE mode 会发若干次 resize 事件，每次同步 recenter() 会重画
   // viewport mask graphic；中间帧若给 0×0 / 极小尺寸，mask 形状变成 0×0 让整个地图层不可见。
@@ -64,18 +108,25 @@ export class GameScene extends Phaser.Scene {
 
   // Slice I：建筑落地额外触发 fade+scale 脉冲（与 BUILDING_PLACED 一起接线，建造瞬间给玩家反馈）
   private placedListener = (b: GameStateEventMap['state:buildingPlaced']): void => {
-    this.rerenderBuildings();
-    if (b && b.position) this.mapRenderer?.pulseBuildingPlacement(b);
+    this.buildingsChanged(b, 'placed');
+  };
+  private blueprintBatchListener = (): void => {
+    if (!this.advancing) this.flushBuildingChanges();
+  };
+  private relocatedListener = ({ instance }: GameStateEventMap['state:buildingRelocated']): void => {
+    this.placedListener(instance);
+  };
+
+  // 一帧可结算多笔出入库；汇总后按最终库存刷新徽章。
+  private forecastDirty = true;
+  private forgeProduction: readonly BuildingProductionDetail[] = [];
+  private markForecastDirty = (): void => {
+    this.forecastDirty = true;
+    this.invalidateHoverCache();
   };
   // Slice H：建造完成额外触发金边脉冲（先重画再 pulse 顺序很重要——pulse 画在最上层）
   private completedListener = (b: GameStateEventMap['state:buildingCompleted']): void => {
-    this.rerenderBuildings();
-    if (b && b.position) {
-      this.mapRenderer?.pulseBuildingCompleted(b);
-      // Phase4 Juice：建成飘字（建筑名）——金色，与金边脉冲呼应
-      const def = getBuildingDef(b.defId);
-      this.mapRenderer?.floatTextAtTile(b.position.x, b.position.y, `${def?.name ?? '营建'}　成`, 0xe0b94a);
-    }
+    this.buildingsChanged(b, 'completed');
   };
   // c1002-25（c920-13 遗留首批）：朝令停滞 toast 反馈（此前 DECREE_STALLED 仅 PolicyTreePanel
   // 刷新面板、玩家无主动提示＝真缺口）。error toast 自带 sfx_warn 音（Toast.ts:24-25）；
@@ -89,31 +140,62 @@ export class GameScene extends Phaser.Scene {
   };
 
   // STATE_REPLACED：除了重画 buildings 还要把 BuildMode 重置（DeepSeek Medium #5）
+  private readonly settlementViews = new Map<SettlementId, MapCameraView>();
   private replacedListener = (): void => {
-    this.rerenderBuildings();
+    this.timeSystem?.resetForLoad();
+    this.settlementViews.clear();
+    this.replaceMap();
+  };
+  private settlementSwitchedListener = ({ from, to }: GameStateEventMap['state:settlementSwitched']): void => {
+    const view = this.mapRenderer?.captureCameraView?.();
+    if (view) this.settlementViews.set(from, view);
+    this.replaceMap();
+    const target = this.settlementViews.get(to);
+    if (target) this.mapRenderer?.restoreCameraView?.(target);
+  };
+
+  private replaceMap(): void {
+    if (!this.store) return;
+    this.buildingFeedback.clear();
+    this.buildingsDirty = false;
     this.buildMode?.cancel();
-    this.invalidateHoverCache();
-    // v0.9/v2：state replaced（读档）后布局可能变了，请求下一帧重新整图居中。
-    this.mapRenderer?.requestRefit();
+    this.buildingPopover?.hide();
+    this.clearPreview();
+    this.roadStart = null;
+    this.selectedLogisticsHub = false;
+    this.isPanning = false;
+    this.isLeftPanning = false;
+    this.leftPanDragging = false;
+    this.forecastDirty = true;
+    // 读档重建 WorldMapAccessor；地形热区、选址校验和底图须来自同一份地图。
+    this.mapRenderer?.destroy();
+    this.createMapRenderer(this.store);
+  }
+  private settlementUnlockedListener = ({ id }: GameStateEventMap['state:settlementUnlocked']): void => {
+    const name = this.store?.getSettlements().find(settlement => settlement.id === id)?.name ?? '新邑';
+    registryGet(this.registry, REGISTRY_KEYS.toast)?.show(`新邑开辟：${name}，可在顶栏切换`, 'info');
   };
   // v0.9：面板折叠 → 重算视口（同时 hover preview cache 失效）
-  // v2：折叠/展开让可用区变了但画布尺寸没变——请求下一帧重新整图居中，避免地图被挤偏。
+  // 折叠/展开不改变画布尺寸，下一帧按新视口恢复玩家的焦点。
   private panelCollapsedListener = (): void => {
     this.mapRenderer?.requestRefit();
     this.invalidateHoverCache();
   };
   // v0.9：建筑升级完成 → 重画 + 金边脉冲
   private upgradedListener = (payload: GameStateEventMap['state:buildingUpgraded']): void => {
-    this.rerenderBuildings();
     const b = 'instance' in payload ? payload.instance : payload;
-    if (b && b.position) {
-      this.mapRenderer?.pulseBuildingCompleted(b);
-      this.mapRenderer?.floatTextAtTile(b.position.x, b.position.y, '营建　升', 0xe0b94a);
-    }
+    this.buildingsChanged(b, 'upgraded');
   };
   // 拆除 → 重画建筑层（建筑已移除，无需脉冲）
-  private removedListener = (): void => {
-    this.rerenderBuildings();
+  private removedListener = ({ instance, receipt }: GameStateEventMap['state:buildingRemoved']): void => {
+    // 移除会改变数组索引，取消待移建目标，避免移错相邻建筑。
+    if (this.buildMode?.isRelocating()) this.buildMode.cancel();
+    this.buildingsChanged();
+    const name = getBuildingDef(instance.defId)?.name ?? '建筑';
+    const message = [instance.status === 'blueprint' ? `已撤除${name}蓝图` : `已拆除${name}`];
+    if (Object.keys(receipt.received).length) message.push(`本邑入仓 ${materialList(receipt.received)}`);
+    if (Object.keys(receipt.overflow).length) message.push(`满仓未收 ${materialList(receipt.overflow)}`);
+    registryGet(this.registry, REGISTRY_KEYS.toast)?.show(message.join(' · '), 'info');
   };
 
   // Phase2：序章统一 → 暂停游戏 + UI → 播建朝跳变旁白 → 推进第一章 → 恢复
@@ -158,13 +240,74 @@ export class GameScene extends Phaser.Scene {
   };
   // A-3/A-4：季节色调切换（散布层 tint + 农田色 + 雪花）
   private seasonTintListener = (payload: GameStateEventMap['state:seasonTick']): void => {
-    this.mapRenderer?.setSeasonTint(payload.season);
-    this.rerenderBuildings();
+    this.mapRenderer?.setSeasonTint(payload.season, false);
+    this.buildingsChanged();
   };
-  // v2 DeepSeek 复审[边界]：ESC 同时关掉可能开着的建筑 popover，避免残留悬浮 UI
-  private escHandler = (): void => { this.buildMode?.cancel(); this.buildingPopover?.hide(); };
+  private managementPanel() {
+    for (const key of MANAGEMENT_PANELS) {
+      const panel = registryGet(this.registry, key);
+      if (panel?.isVisible()) return panel;
+    }
+    return null;
+  }
+
+  // 软暂停事件需先完成选择。国策树和商路有自己的键盘处理器。
+  private modalOwnsInput(): boolean {
+    return !!(this.store?.hasPauseHolders() || registryGet(this.registry, REGISTRY_KEYS.treePanelOpen)
+      || registryGet(this.registry, REGISTRY_KEYS.tradeRoutePanel)?.isVisible());
+  }
+
+  private mapInputBlocked(): boolean {
+    return this.modalOwnsInput() || !!this.managementPanel();
+  }
+
+  private cancelMapGesture(): void {
+    this.roadStart = null;
+    this.isPanning = this.isLeftPanning = this.leftPanDragging = false;
+    if (this.previewVisible) this.clearPreview();
+  }
+
+  private undoRoadKey = (event: KeyboardEvent): void => {
+    if ((!event.ctrlKey && !event.metaKey) || event.repeat || event.shiftKey || event.altKey) return;
+    if (!this.buildMode?.isRoad() || this.roadStart || this.isPanning || this.mapInputBlocked()) return;
+    event.preventDefault();
+    registryGet(this.registry, REGISTRY_KEYS.buildPanel)?.undoRoad();
+  };
+
+  private escHandler = (event?: KeyboardEvent): void => {
+    if (event?.repeat) return;
+    const codex = registryGet(this.registry, REGISTRY_KEYS.codexPanel);
+    if (codex?.isVisible()) {
+      codex.closeFromKeyboard();
+      return;
+    }
+    if (this.modalOwnsInput()) return;
+    const panel = this.managementPanel();
+    if (panel) {
+      this.cancelMapGesture();
+      panel.toggle();
+      return;
+    }
+    this.buildMode?.cancel();
+    this.buildingPopover?.hide();
+  };
+  private pickBuilding = (): void => {
+    const pointer = this.input.activePointer;
+    if (!pointer || !this.store || this.mapInputBlocked() || this.isPointerOverPanel(pointer)) return;
+    pointer.updateWorldPoint(this.cameras.main);
+    const grid = this.mapRenderer?.screenToGrid(pointer.worldX, pointer.worldY);
+    const instance = grid && this.findBuildingAt(grid.x, grid.y);
+    const def = instance && getBuildingDef(instance.defId);
+    if (def && this.store.isBuildingUnlocked(def)) {
+      this.buildingPopover?.hide();
+      this.buildMode?.select(def);
+    }
+  };
   // A-9：速度快捷键
-  private spaceHandler = (): void => { this.store?.setPaused(!this.store.isPaused()); };
+  private spaceHandler = (event?: KeyboardEvent): void => {
+    if (!this.store || event?.repeat || this.store.hasPauseHolders()) return;
+    this.store.setPaused(!this.store.isPaused());
+  };
   // c930-02: 模态软暂停持有中（pauseHolders>0）时数字键不得串扰速度档（s927-07 遗留 2）
   private speedKeyHandler1 = (): void => { if (this.store?.hasPauseHolders()) return; this.store?.setPaused(false); this.store?.setSpeed(1); };
   private speedKeyHandler2 = (): void => { if (this.store?.hasPauseHolders()) return; this.store?.setPaused(false); this.store?.setSpeed(2); };
@@ -174,7 +317,7 @@ export class GameScene extends Phaser.Scene {
     super({ key: 'GameScene' });
   }
 
-  create(): void {
+  create(data?: ResumeNotice): void {
     // 关键修复(2026-06-02)：Phaser 不自动调 scene.shutdown()——必须手动绑 SHUTDOWN 事件，
     // 否则 scene 重启/停止后 store 监听 + scale 'resize' 监听全部残留泄漏。
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, this.shutdown, this);
@@ -196,30 +339,29 @@ export class GameScene extends Phaser.Scene {
     this.store = store;
     this.buildMode = buildMode;
 
-    this.mapRenderer = new MapRenderer(this, store.getWorldMap());
-    // v0.9：注入折叠态 source，让 MapRenderer 视口考虑面板折叠
-    this.mapRenderer.setPanelLayoutSource({
-      isLeftCollapsed: () => store.getPanelCollapsed('left'),
-      // 2026-06-19：右侧朝堂面板已退休（改为全屏国策树），右侧恒按"已折叠"算，地图多占右边空间。
-      isRightCollapsed: () => true,
-    });
-    // v1.0 #5：注册到 registry，让 UIScene 的 ZoomControl 能拿到引用
-    registrySet(this.registry, REGISTRY_KEYS.mapRenderer, this.mapRenderer);
-    this.rerenderBuildings();
-    // A-3：初始季节色调
-    const initSeason = dayToCalendar(store.getCurrentDay()).season;
-    this.mapRenderer.setSeasonTint(initSeason);
+    this.createMapRenderer(store);
 
     this.timeSystem = new TimeSystem(store);
 
     // v0.9 Pillar 2.4：升级 popover 在 toast 之后挂；popover 失败时 toast.show 反馈
     const toastForPopover = registryGet(this.registry, REGISTRY_KEYS.toast) ?? null;
-    this.buildingPopover = new BuildingPopover(this, store, toastForPopover);
+    this.buildingPopover = new BuildingPopover(this, store, toastForPopover, buildMode, () => {
+      this.selectedLogisticsHub = false;
+      this.refreshRoadCoverage();
+    });
 
     store.on(STATE_EVENTS.BUILDING_PLACED, this.placedListener);
+    store.on(STATE_EVENTS.ROAD_CHANGED, this.roadChangedListener);
+    store.on(STATE_EVENTS.BLUEPRINT_PLACED, this.placedListener);
+    store.on(STATE_EVENTS.BLUEPRINT_BATCH_FINISHED, this.blueprintBatchListener);
+    store.on(STATE_EVENTS.BUILDING_RELOCATED, this.relocatedListener);
+    store.on(STATE_EVENTS.RESOURCES_CHANGED, this.markForecastDirty);
+    store.on(STATE_EVENTS.DAY_TICK, this.markForecastDirty);
     store.on(STATE_EVENTS.BUILDING_COMPLETED, this.completedListener);
     store.on(STATE_EVENTS.BUILDING_REMOVED, this.removedListener);
     store.on(STATE_EVENTS.STATE_REPLACED, this.replacedListener);
+    store.on(STATE_EVENTS.SETTLEMENT_SWITCHED, this.settlementSwitchedListener);
+    store.on(STATE_EVENTS.SETTLEMENT_UNLOCKED, this.settlementUnlockedListener);
     // v0.9：面板折叠态变化 → 重算视口 + 居中
     store.on(STATE_EVENTS.PANEL_COLLAPSED_CHANGED, this.panelCollapsedListener);
     // v0.9：建筑升级完成 → 走完成脉冲（与 BUILDING_COMPLETED 同款金边）
@@ -234,17 +376,14 @@ export class GameScene extends Phaser.Scene {
     store.on(STATE_EVENTS.DECREE_STALLED, this.decreeStalledListener);
 
     // BuildMode 取消时清掉 hover 预览
-    this.offBuildModeChange = buildMode.onChange((def) => {
-      if (def === null) {
-        this.mapRenderer?.setHoverPreview(null);
-        this.invalidateHoverCache();
-      } else {
-        // v2：进入建造态时取消进行中的左键拖动，避免拖动态残留
-        this.isLeftPanning = false;
-        this.leftPanDragging = false;
-        // 切换到不同建筑时也得让下一次 pointermove 强制重算
-        this.invalidateHoverCache();
-      }
+    this.offBuildModeChange = buildMode.onChange(() => {
+      this.roadStart = null;
+      this.selectedLogisticsHub = false;
+      this.clearPreview();
+      this.refreshRoadCoverage();
+      this.buildingPopover?.hide();
+      this.isLeftPanning = false;
+      this.leftPanDragging = false;
     });
 
     // pointer 路由
@@ -252,12 +391,14 @@ export class GameScene extends Phaser.Scene {
     this.input.on('pointerdown', this.handlePointerDown, this);
     // v1.0 #5：松开任何键都退出 panning（避免拖出窗口卡 panning 态）
     this.input.on('pointerup', this.handlePointerUp, this);
-    this.input.on('pointerupoutside', this.handlePointerUp, this);
+    this.input.on('pointerupoutside', this.handlePointerUpOutside, this);
     // v1.0 #5：滚轮缩放（命中地图区，不抢面板/HUD）
     this.input.on('wheel', this.handleWheel, this);
 
     // ESC 取消建造模式（Slice E High #2：保存引用以便 shutdown 解绑）
     this.input.keyboard?.on('keydown-ESC', this.escHandler);
+    this.input.keyboard?.on('keydown-Q', this.pickBuilding);
+    this.input.keyboard?.on('keydown-Z', this.undoRoadKey);
 
     // A-9：速度快捷键（空格=暂停切换，1/2/3=速度档）
     this.input.keyboard?.on('keydown-SPACE', this.spaceHandler);
@@ -266,7 +407,9 @@ export class GameScene extends Phaser.Scene {
     this.input.keyboard?.on('keydown-THREE', this.speedKeyHandler3);
 
     // 启动 UIScene（HUD + BuildPanel）
-    if (!this.scene.isActive('UIScene')) this.scene.launch('UIScene');
+    if (!this.scene.isActive('UIScene')) this.scene.launch('UIScene', {
+      usedBackup: data?.usedBackup, offlineSummary: data?.offlineSummary,
+    });
 
     // 监听 ScaleManager resize；Slice E 仅 resize 相机
     this.scale.on('resize', this.handleResize, this);
@@ -275,21 +418,77 @@ export class GameScene extends Phaser.Scene {
     // 一份资源恰好为零的合法存档时被错误地再次注入（Kimi cross-critique 提报的 High）
   }
 
+  private createMapRenderer(store: GameStore): void {
+    this.mapRenderer = new MapRenderer(this, store.getWorldMap());
+    // v0.9：注入折叠态 source，让 MapRenderer 视口考虑面板折叠
+    this.mapRenderer.setPanelLayoutSource({
+      isLeftCollapsed: () => store.getPanelCollapsed('left'),
+      // 2026-06-19：右侧朝堂面板已退休（改为全屏国策树），右侧恒按"已折叠"算，地图多占右边空间。
+      isRightCollapsed: () => true,
+      extraTopInset: () => store.getMode() === 'story' ? UI.storybarHeight : 0,
+    });
+    // v1.0 #5：注册到 registry，让 UIScene 的 ZoomControl 能拿到引用
+    registrySet(this.registry, REGISTRY_KEYS.mapRenderer, this.mapRenderer);
+    // A-3：初始季节色调
+    const initSeason = dayToCalendar(store.getCurrentDay()).season;
+    this.mapRenderer.setSeasonTint(initSeason, false);
+    this.rerenderBuildings();
+  }
+
   override update(_time: number, delta: number): void {
-    // v2：每帧守护——视口尺寸真正稳定后把地图重新 fit 到整图并居中（修构造/最大化时序导致的右下角偏移）。
+    // 视口尺寸稳定后按手动焦点或开局默认视野重新布局。
     // 尺寸不变时为 O(1) no-op，不影响用户缩放/拖动。
     this.mapRenderer?.ensureFittedToViewport();
-    this.timeSystem?.update(delta);
+    this.advancing = true;
+    try {
+      this.timeSystem?.update(delta);
+    } finally {
+      this.advancing = false;
+      this.flushBuildingChanges();
+    }
+    if (this.forecastDirty && this.store && this.mapRenderer) {
+      this.forecastDirty = false;
+      const buildings = this.store.getBuildings();
+      const forecast = this.store.getProductionForecast().buildingDetails;
+      this.mapRenderer.setProductionDetails(buildings, forecast);
+      // Missing history after loading is unknown. The forecast still drives
+      // the supply labels, while the furnace waits for the first real output.
+      this.forgeProduction = this.store.getLastTownProduction?.()?.buildingDetails ?? [];
+      this.mapRenderer.setForgeProduction?.(buildings, this.forgeProduction);
+    }
+    if (this.store) this.mapRenderer?.updateTraffic?.(delta, this.store.isPaused());
     // 相机一动（缩放/平移/重新 fit）就关掉建筑详情弹窗：屏幕固定的弹窗跟随相机换算易错位，
     // 关掉最干净（再点建筑重开）。点击本身不移动相机，故开窗当帧不会被误关。
-    const pop = this.buildingPopover;
     const cam = this.cameras.main;
-    if (pop?.isVisible() && cam) {
-      if (this.lastCamZoom !== cam.zoom || this.lastCamScrollX !== cam.scrollX || this.lastCamScrollY !== cam.scrollY) {
-        pop.hide();
-      }
-    }
     if (cam) {
+      this.ambientElapsed += Math.max(0, delta);
+      if (this.ambientElapsed >= 250 && this.store && this.mapRenderer) {
+        this.ambientElapsed = 0;
+        const buildings = this.store.getBuildings();
+        registryGet(this.registry, REGISTRY_KEYS.audioManager)?.setAmbientMix?.(computeAmbientMix(
+          this.mapRenderer.viewportCenterTile(), cam.zoom, buildings, this.store.getWorldMap().toRaw(), this.forgeProduction,
+        ));
+      }
+      if (this.lastCamZoom !== cam.zoom || this.lastCamScrollX !== cam.scrollX || this.lastCamScrollY !== cam.scrollY) {
+        if (this.buildingPopover?.isVisible()) this.buildingPopover.hide();
+        this.invalidateHoverCache();
+      }
+      const pointer = this.input.activePointer;
+      const showingTool = pointer && (this.buildMode?.getSelected() || this.buildMode?.getRelocateIndex() != null || this.buildMode?.isRoad() || this.buildMode?.isDemolish());
+      // UIScene can capture pointerup over a control after a drag started on
+      // the map. Dropping the unfinished stroke must never commit it later.
+      if (this.roadStart && pointer?.leftButtonDown?.() === false) this.cancelMapGesture();
+      if ((showingTool || this.roadStart || this.isPanning || this.isLeftPanning) && this.mapInputBlocked()) {
+        // Phaser 的 activePointer 仍跟随遮罩上的光标，不能只靠事件拦截。
+        this.cancelMapGesture();
+      } else if (showingTool) {
+        pointer.updateWorldPoint(cam);
+        if (this.input.manager?.isOver === false || this.isPanning || this.leftPanDragging || this.isPointerOverPanel(pointer)) {
+          if (this.previewVisible) this.clearPreview();
+        } else {
+          this.refreshPreview(pointer);
+        }
+      }
       this.lastCamZoom = cam.zoom;
       this.lastCamScrollX = cam.scrollX;
       this.lastCamScrollY = cam.scrollY;
@@ -299,7 +498,6 @@ export class GameScene extends Phaser.Scene {
   private invalidateHoverCache(): void {
     this.lastHoverGridX = Number.NaN;
     this.lastHoverGridY = Number.NaN;
-    this.lastHoverValid = null;
   }
 
   /** v1.0 #5：判断 pointer 是否在 HUD/左面板/右面板覆盖区。命中时滚轮归面板/HUD，不缩放地图。 */
@@ -313,10 +511,11 @@ export class GameScene extends Phaser.Scene {
     const rightW = 28; // 朝堂面板退休：右侧只留 28px 边距，不再预留整块面板
     const x = pointer.x;
     const y = pointer.y;
-    if (y < UI.topbarHeight + UI.toolbarHeight) return true; // 顶栏 + 主功能工具栏区域不放置/不平移
+    if (y < UI.topbarHeight + UI.toolbarHeight + UI.settlementbarHeight + (this.store?.getMode() === 'story' ? UI.storybarHeight : 0)) return true; // 顶栏 + 主功能工具栏区域不放置/不平移
     if (x < 8 + leftW + 8) return true;
     if (x > cam.width - rightW - 8 - 8) return true;
-    return false;
+    return !!registryGet(this.registry, REGISTRY_KEYS.legend)?.coversMapPoint(x, y)
+      || !!registryGet(this.registry, REGISTRY_KEYS.zoomControl)?.coversMapPoint(x, y);
   }
 
   /** v1.0 #5：滚轮 → 缩放地图，锚定鼠标位置（鼠标停哪缩哪）。 */
@@ -326,10 +525,10 @@ export class GameScene extends Phaser.Scene {
     _dx: number,
     dy: number,
   ): void => {
-    if (!this.mapRenderer) return;
+    // 触控板纯横滑也会发 wheel，此时 dy=0。
+    if (!this.mapRenderer || !Number.isFinite(dy) || dy === 0) return;
     if (this.isPointerOverPanel(pointer)) return;
-    // 2026-06-19：全屏国策树打开时，滚轮归它缩放树，不缩放底层地图。
-    if (registryGet(this.registry, REGISTRY_KEYS.treePanelOpen)) return;
+    if (this.mapInputBlocked()) return;
     const cur = this.mapRenderer.getMapZoom();
     // v2：乘法步进（每档 ×/÷ MAP_ZOOM_STEP_FACTOR）。开局 zoom 很小（fit≈0.1），加法步进会一步越界。
     const target = dy < 0 ? cur * MAP_ZOOM_STEP_FACTOR : cur / MAP_ZOOM_STEP_FACTOR;
@@ -340,32 +539,46 @@ export class GameScene extends Phaser.Scene {
   /** v1.0 #5：松开任何鼠标键 → 退出 panning。
    *  v2：左键空闲态——若本次没有越过拖动阈值（= 点击而非拖动），在松开时执行 popover 显隐。 */
   private handlePointerUp = (pointer: Phaser.Input.Pointer): void => {
+    if (this.mapInputBlocked()) {
+      this.cancelMapGesture();
+      return;
+    }
+    if (this.roadStart) {
+      const start = this.roadStart;
+      this.roadStart = null;
+      const type = this.buildMode?.getRoadType();
+      const grid = this.mapRenderer?.screenToGrid(pointer.worldX, pointer.worldY);
+      if (grid && type != null && !this.isPointerOverPanel(pointer) && this.input.manager?.isOver !== false) {
+        const result = this.store?.placeRoadBatch(computeOrthogonalRoadPath(start, grid), type);
+        if (result && !result.ok) this.toastFailure(result.reason);
+      }
+      this.clearPreview();
+      this.isPanning = false;
+      return;
+    }
     this.isPanning = false;
     if (this.isLeftPanning) {
       if (!this.leftPanDragging) {
         const renderer = this.mapRenderer;
         const store = this.store;
         const bm = this.buildMode;
-        if (renderer && store && bm && !bm.getSelected()) {
+        if (renderer && store && bm && !bm.isActive() && !this.isPointerOverPanel(pointer)) {
           const grid = renderer.screenToGrid(pointer.worldX, pointer.worldY);
           if (grid) {
             const inst = this.findBuildingAt(grid.x, grid.y);
-            if (bm.isDemolish()) {
-              // 拆除工具：点中建筑即拆，保持模式以连拆（ESC/右键/再点工具退出）。
-              if (inst) {
-                const name = getBuildingDef(inst.defId)?.name ?? '建筑';
-                store.removeBuilding(inst);
-                registryGet(this.registry, REGISTRY_KEYS.toast)?.show(`已拆除${name}，返还半数材料`, 'info');
-              }
-            } else if (inst) {
+            if (inst) {
               // popover 锚到建筑地基中心的屏幕位置（而非鼠标点——点高屋顶会离地基很远导致飘）。
               const def = getBuildingDef(inst.defId);
               const ccx = inst.position.x + ((def?.size.width ?? 1) - 1) / 2;
               const ccy = inst.position.y + ((def?.size.height ?? 1) - 1) / 2;
               const anchor = renderer.gridToScreenPixel(ccx, ccy);
-              this.buildingPopover?.show(inst, anchor.x, anchor.y);
+              this.buildingPopover?.show(inst, anchor.x, anchor.y, renderer.getViewportBounds());
+              this.selectedLogisticsHub = inst.defId === 'bld_granary' || inst.defId === 'bld_market';
+              this.refreshRoadCoverage();
             } else {
               this.buildingPopover?.hide();
+              this.selectedLogisticsHub = false;
+              this.refreshRoadCoverage();
             }
           }
         }
@@ -375,23 +588,27 @@ export class GameScene extends Phaser.Scene {
     }
   };
 
+  private handlePointerUpOutside = (pointer: Phaser.Input.Pointer): void => {
+    this.roadStart = null;
+    this.selectedLogisticsHub = false;
+    this.clearPreview();
+    this.handlePointerUp(pointer);
+  };
+
   private handlePointerMove(pointer: Phaser.Input.Pointer): void {
     const renderer = this.mapRenderer;
     const store = this.store;
     const bm = this.buildMode;
     if (!renderer || !store || !bm) return;
-    // 2026-06-19：全屏国策树打开时，所有地图交互（平移/hover/放置预览）让位给它。
-    if (registryGet(this.registry, REGISTRY_KEYS.treePanelOpen)) return;
+    if (this.mapInputBlocked()) {
+      this.cancelMapGesture();
+      return;
+    }
     // v1.0 #5：中键拖动平移。需要在 build hover 之前，因为 pan 时不该再画 hover preview。
     const middleDown = typeof pointer.middleButtonDown === 'function' && pointer.middleButtonDown();
     if (middleDown) {
-      if (!this.isPanning) {
-        if (this.isPointerOverPanel(pointer)) return;
-        this.isPanning = true;
-        this.lastPanX = pointer.x;
-        this.lastPanY = pointer.y;
-        return;
-      }
+      // 仅在地图上按下才开始平移，避免从面板滑入时接管指针。
+      if (!this.isPanning) return;
       const dx = pointer.x - this.lastPanX;
       const dy = pointer.y - this.lastPanY;
       this.lastPanX = pointer.x;
@@ -421,36 +638,78 @@ export class GameScene extends Phaser.Scene {
         return;
       }
     }
-    const def = bm.getSelected();
-    if (!def) return;
-    const grid = renderer.screenToGrid(pointer.worldX, pointer.worldY);
-    if (!grid) {
-      if (this.lastHoverValid !== null) {
-        renderer.setHoverPreview(null);
-        this.invalidateHoverCache();
+    if (this.isPointerOverPanel(pointer)) {
+      if (this.previewVisible) this.clearPreview();
+      return;
+    }
+    this.refreshPreview(pointer);
+  }
+
+  private clearPreview(): void {
+    this.mapRenderer?.setRoadPreview?.(null);
+    if (this.previewVisible) registryGet(this.registry, REGISTRY_KEYS.buildPanel)?.setRoadPreview(null);
+    if (this.previewVisible) this.mapRenderer?.setHoverPreview(null);
+    this.previewVisible = false;
+    this.invalidateHoverCache();
+  }
+
+  private refreshPreview(pointer: Phaser.Input.Pointer): void {
+    const renderer = this.mapRenderer;
+    const store = this.store;
+    const bm = this.buildMode;
+    if (!renderer || !store || !bm) return;
+    const roadType = bm.getRoadType();
+    if (roadType !== null) {
+      const grid = renderer.screenToGrid(pointer.worldX, pointer.worldY);
+      if (!grid) { this.clearPreview(); return; }
+      if (grid.x === this.lastHoverGridX && grid.y === this.lastHoverGridY && this.previewVisible) return;
+      const cells = computeOrthogonalRoadPath(this.roadStart ?? grid, grid);
+      const result = store.previewRoadBatch(cells, roadType);
+      renderer.setRoadPreview({ cells, valid: result.ok });
+      registryGet(this.registry, REGISTRY_KEYS.buildPanel)?.setRoadPreview(result);
+      this.previewVisible = true;
+      this.lastHoverGridX = grid.x;
+      this.lastHoverGridY = grid.y;
+      return;
+    }
+    if (bm.isDemolish()) {
+      const grid = renderer.screenToGrid(pointer.worldX, pointer.worldY);
+      if (grid && grid.x === this.lastHoverGridX && grid.y === this.lastHoverGridY) return;
+      const target = grid ? this.findBuildingAt(grid.x, grid.y) : null;
+      if (target) {
+        renderer.setDemolitionPreview(target);
+        this.previewVisible = true;
+      } else if (this.previewVisible) {
+        this.clearPreview();
+      }
+      if (grid) {
+        this.lastHoverGridX = grid.x;
+        this.lastHoverGridY = grid.y;
       }
       return;
     }
-    // 同格 + 可行性未变 → 跳过 graphics 重画（Slice E Medium：减少 clear/fill）
-    if (grid.x === this.lastHoverGridX && grid.y === this.lastHoverGridY && this.lastHoverValid !== null) {
-      const result = checkBuildAt(store, def, grid.x, grid.y);
-      if (result.ok === this.lastHoverValid) return;
-      this.lastHoverValid = result.ok;
-      renderer.setHoverPreview({
-        gridX: grid.x, gridY: grid.y, w: def.size.width, h: def.size.height, valid: result.ok,
-      });
+    const index = bm.getRelocateIndex();
+    if (!bm.getSelected() && index === null) return;
+    const grid = renderer.screenToGrid(pointer.worldX, pointer.worldY);
+    if (!grid) {
+      this.clearPreview();
       return;
     }
-    const result = checkBuildAt(store, def, grid.x, grid.y);
+    if (grid.x === this.lastHoverGridX && grid.y === this.lastHoverGridY && this.previewVisible) return;
+    const buildings = store.getBuildings();
+    const source = index === null ? null : buildings[index];
+    const def = source ? getBuildingDef(source.defId) : bm.getSelected();
+    if (!def) { bm.cancel(); return; }
+    const result = index === null
+      ? checkBuildAt(store, def, grid.x, grid.y, bm.isBlueprint())
+      : store.canRelocateBuilding(index, grid.x, grid.y);
     this.lastHoverGridX = grid.x;
     this.lastHoverGridY = grid.y;
-    this.lastHoverValid = result.ok;
+    this.previewVisible = true;
     renderer.setHoverPreview({
-      gridX: grid.x,
-      gridY: grid.y,
-      w: def.size.width,
-      h: def.size.height,
-      valid: result.ok,
+      gridX: grid.x, gridY: grid.y, w: def.size.width, h: def.size.height, valid: result.ok,
+      defId: def.id, buildings, ignoreIndex: index ?? undefined,
+      farmYield: result.ok && def.id === 'bld_farm' ? store.previewFarmYield(grid.x, grid.y) : undefined,
     });
   }
 
@@ -459,53 +718,84 @@ export class GameScene extends Phaser.Scene {
     const store = this.store;
     const bm = this.buildMode;
     if (!renderer || !store || !bm) return;
-    // 2026-06-19：全屏国策树打开时，点击归它处理，不在底层地图放置建筑/平移。
-    if (registryGet(this.registry, REGISTRY_KEYS.treePanelOpen)) return;
+    if (this.mapInputBlocked()) return;
     const def = bm.getSelected();
     // 右键统一释义：建造模式下取消选中；空闲态下若 popover 开着也关掉
     if (pointer.rightButtonDown()) {
-      if (def || bm.isDemolish()) bm.cancel();
+      if (bm.isActive() || bm.isBlueprint()) bm.cancel();
       else this.buildingPopover?.hide();
+      return;
+    }
+    if (pointer.middleButtonDown?.()) {
+      if (this.isPointerOverPanel(pointer)) return;
+      this.roadStart = null;
+      this.isLeftPanning = this.leftPanDragging = false;
+      this.clearPreview();
+      this.isPanning = true;
+      this.lastPanX = pointer.x;
+      this.lastPanY = pointer.y;
+      return;
+    }
+    if (!pointer.leftButtonDown() || this.isPointerOverPanel(pointer)) return;
+    if (bm.isRoad()) {
+      this.roadStart = renderer.screenToGrid(pointer.worldX, pointer.worldY);
+      this.invalidateHoverCache();
+      this.refreshPreview(pointer);
+      return;
+    }
+    if (bm.isRelocating()) {
+      const grid = renderer.screenToGrid(pointer.worldX, pointer.worldY);
+      if (!grid) return;
+      const index = bm.getRelocateIndex();
+      if (index === null) {
+        const instance = this.findBuildingAt(grid.x, grid.y);
+        if (instance?.status === 'working' || instance?.status === 'blueprint') {
+          bm.enterRelocate(store.getBuildings().indexOf(instance));
+        } else {
+          registryGet(this.registry, REGISTRY_KEYS.toast)?.show('请先点选已建建筑或蓝图', 'info');
+        }
+      } else {
+        const result = store.relocateBuilding(index, grid.x, grid.y);
+        if (result.ok) bm.cancel();
+        else this.toastFailure(result.reason);
+      }
       return;
     }
     // 2026-06-19：拆除模式左键"按下即拆"——不再依赖 pointerup + 4px 拖动判定（之前"点了拆不掉"的真因）。
     // 点中建筑即拆并 return；点空地则不拦截，落到下面的左键拖动平移（拆除模式仍可拖地图找目标）。
     // 保持拆除模式以便连拆（右键/ESC/再点工具退出）。
-    if (bm.isDemolish() && pointer.leftButtonDown() && !this.isPointerOverPanel(pointer)) {
+    if (bm.isDemolish()) {
       const grid = renderer.screenToGrid(pointer.worldX, pointer.worldY);
       const inst = grid ? this.findBuildingAt(grid.x, grid.y) : null;
       if (inst) {
-        const name = getBuildingDef(inst.defId)?.name ?? '建筑';
         store.removeBuilding(inst);
-        registryGet(this.registry, REGISTRY_KEYS.toast)?.show(`已拆除${name}，返还半数材料`, 'info');
         return; // 拆掉了才结束；点空地继续往下走平移
       }
     }
     if (!def) {
       // v2：空闲态左键按下——开始左键拖动追踪。popover 显隐延到 pointerup（按拖动阈值判定），
       // 这样一次"拖动平移"不会误弹 popover；一次"点击"才在松开时弹/关 popover。
-      if (pointer.leftButtonDown() && !this.isPointerOverPanel(pointer)) {
-        this.isLeftPanning = true;
-        this.leftPanStartX = pointer.x;
-        this.leftPanStartY = pointer.y;
-        this.lastLeftPanX = pointer.x;
-        this.lastLeftPanY = pointer.y;
-        this.leftPanDragging = false;
-      }
+      this.isLeftPanning = true;
+      this.leftPanStartX = pointer.x;
+      this.leftPanStartY = pointer.y;
+      this.lastLeftPanX = pointer.x;
+      this.lastLeftPanY = pointer.y;
+      this.leftPanDragging = false;
       return;
     }
     const grid = renderer.screenToGrid(pointer.worldX, pointer.worldY);
     if (!grid) return;
     const dim = renderer.getDimensions();
-    const result = store.placeBuilding(def, grid.x, grid.y, { width: dim.width, height: dim.height });
+    const result = bm.isBlueprint()
+      ? store.placeBlueprint(def, grid.x, grid.y, dim)
+      : store.placeBuilding(def, grid.x, grid.y, dim);
     if (result.ok) {
-      // 放置成功后建筑列表已变化，强制下一次 hover 重算
-      this.invalidateHoverCache();
-      const newCheck = checkBuildAt(store, def, grid.x, grid.y);
-      this.lastHoverGridX = grid.x;
-      this.lastHoverGridY = grid.y;
-      this.lastHoverValid = newCheck.ok;
-      renderer.setHoverPreview({ gridX: grid.x, gridY: grid.y, w: def.size.width, h: def.size.height, valid: newCheck.ok });
+      if ((pointer.event as MouseEvent | undefined)?.shiftKey || bm.isContinuous()) {
+        this.invalidateHoverCache();
+        this.refreshPreview(pointer);
+      } else {
+        bm.cancel();
+      }
     } else {
       this.toastFailure(result.reason);
     }
@@ -533,7 +823,7 @@ export class GameScene extends Phaser.Scene {
       insufficient_resources: '资源不足，无法建造',
       insufficient_labor: '劳力不足——需要对应阶层的闲置民力',
       out_of_bounds: '超出地图范围',
-      overlap: '此处已有建筑',
+      overlap: '此处已有建筑或道路',
       unbuildable_terrain: '此地形不可建造',
     };
     toast.show(msg[reason] ?? '无法建造此处', 'error');
@@ -544,9 +834,45 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
+  /** 用户直接操作即时重画。同一帧内多栋完工和换季则合并重画，再为仍在本邑的建筑播放反馈。 */
+  private buildingsChanged(building?: BuildingInstance, feedback?: BuildingFeedback): void {
+    if (this.advancing || this.store?.committingBlueprints) {
+      this.buildingsDirty = true;
+      if (building?.position && feedback) this.buildingFeedback.set(building, feedback);
+      return;
+    }
+    this.rerenderBuildings();
+    if (building?.position && feedback) this.showBuildingFeedback(building, feedback);
+  }
+
+  private showBuildingFeedback(building: BuildingInstance, feedback: BuildingFeedback): void {
+    if (feedback === 'placed') {
+      this.mapRenderer?.pulseBuildingPlacement(building);
+      return;
+    }
+    this.mapRenderer?.pulseBuildingCompleted(building);
+    const label = feedback === 'upgraded' ? '营建　升' : `${getBuildingDef(building.defId)?.name ?? '营建'}　成`;
+    this.mapRenderer?.floatTextAtTile(building.position.x, building.position.y, label, 0xe0b94a);
+  }
+
+  private flushBuildingChanges(): void {
+    if (!this.buildingsDirty) return;
+    this.buildingsDirty = false;
+    this.rerenderBuildings();
+    if (!this.buildingFeedback.size) return;
+    const visible = new Set(this.store?.getBuildings());
+    for (const [building, feedback] of this.buildingFeedback) {
+      if (visible.has(building)) this.showBuildingFeedback(building, feedback);
+    }
+    this.buildingFeedback.clear();
+  }
+
   private rerenderBuildings(): void {
     if (!this.mapRenderer || !this.store) return;
+    this.markForecastDirty();
+    if (this.buildMode?.isDemolish()) this.invalidateHoverCache();
     this.mapRenderer.rerenderBuildings(this.store.getBuildings());
+    this.refreshRoadCoverage();
   }
 
   private handleResize(gameSize: Phaser.Structs.Size): void {
@@ -580,6 +906,12 @@ export class GameScene extends Phaser.Scene {
   }
 
   shutdown(): void {
+    this.settlementViews.clear();
+    this.buildingFeedback.clear();
+    this.buildingsDirty = false;
+    if (typeof this.registry?.get === 'function') {
+      registryGet(this.registry, REGISTRY_KEYS.audioManager)?.setAmbientMix?.({ ...SILENT_AMBIENT_MIX });
+    }
     this.scale.off('resize', this.handleResize, this);
     if (this.resizeDebounce !== null) {
       window.clearTimeout(this.resizeDebounce);
@@ -593,22 +925,32 @@ export class GameScene extends Phaser.Scene {
     this.input.off('pointerdown', this.handlePointerDown, this);
     // v1.0 #5：解绑 zoom/pan 输入
     this.input.off('pointerup', this.handlePointerUp, this);
-    this.input.off('pointerupoutside', this.handlePointerUp, this);
+    this.input.off('pointerupoutside', this.handlePointerUpOutside, this);
     this.input.off('wheel', this.handleWheel, this);
     this.isPanning = false;
     this.isLeftPanning = false;
     this.leftPanDragging = false;
     // Slice E High #2：解绑 ESC keyboard 监听
     this.input.keyboard?.off('keydown-ESC', this.escHandler);
+    this.input.keyboard?.off('keydown-Q', this.pickBuilding);
+    this.input.keyboard?.off('keydown-Z', this.undoRoadKey);
     this.input.keyboard?.off('keydown-SPACE', this.spaceHandler);
     this.input.keyboard?.off('keydown-ONE', this.speedKeyHandler1);
     this.input.keyboard?.off('keydown-TWO', this.speedKeyHandler2);
     this.input.keyboard?.off('keydown-THREE', this.speedKeyHandler3);
     if (this.store) {
+      this.store.off(STATE_EVENTS.ROAD_CHANGED, this.roadChangedListener);
       this.store.off(STATE_EVENTS.BUILDING_PLACED, this.placedListener);
+      this.store.off(STATE_EVENTS.BLUEPRINT_PLACED, this.placedListener);
+      this.store.off(STATE_EVENTS.BLUEPRINT_BATCH_FINISHED, this.blueprintBatchListener);
+      this.store.off(STATE_EVENTS.BUILDING_RELOCATED, this.relocatedListener);
+      this.store.off(STATE_EVENTS.RESOURCES_CHANGED, this.markForecastDirty);
+      this.store.off(STATE_EVENTS.DAY_TICK, this.markForecastDirty);
       this.store.off(STATE_EVENTS.BUILDING_COMPLETED, this.completedListener);
       this.store.off(STATE_EVENTS.BUILDING_REMOVED, this.removedListener);
       this.store.off(STATE_EVENTS.STATE_REPLACED, this.replacedListener);
+      this.store.off(STATE_EVENTS.SETTLEMENT_SWITCHED, this.settlementSwitchedListener);
+      this.store.off(STATE_EVENTS.SETTLEMENT_UNLOCKED, this.settlementUnlockedListener);
       this.store.off(STATE_EVENTS.PANEL_COLLAPSED_CHANGED, this.panelCollapsedListener);
       this.store.off(STATE_EVENTS.BUILDING_UPGRADED, this.upgradedListener);
       this.store.off(STATE_EVENTS.DECREE_STALLED, this.decreeStalledListener);
@@ -627,7 +969,10 @@ export class GameScene extends Phaser.Scene {
     this.mapRenderer = null;
     this.store = null;
     this.buildMode = null;
+    this.selectedLogisticsHub = false;
     this.timeSystem = null;
+    this.previewVisible = false;
+    this.roadStart = null;
     this.invalidateHoverCache();
   }
 }

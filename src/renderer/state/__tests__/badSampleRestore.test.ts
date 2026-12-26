@@ -67,6 +67,7 @@ function goodSave(day = 42, grain = 137): string {
     schemaVersion: SAVE_SCHEMA_VERSION,
     savedAt: 1790018417706,
     state: {
+      tradeRoutes: [],
       resources: { grain, wood: 61, gold: 25, people: 30 },
       buildings: [], policies: [], activeModifiers: [], activeDecrees: [],
       eventHistory: [], pendingEventId: null, pendingEventDayStart: null,
@@ -132,14 +133,14 @@ const SAMPLES: ReadonlyArray<{ key: string; name: string; klass: string; raw: st
     locator: /activeExpeditions\[0\]\.config/,
   },
   {
-    key: 'future_v12', name: '未来版本 v12', klass: '未知版本',
-    raw: JSON.stringify({ schemaVersion: 12, state: {} }),
-    locator: /future schema version 12 \(current: 9\)/,
+    key: 'future_v13', name: '未来版本 v13', klass: '未知版本',
+    raw: JSON.stringify({ schemaVersion: 14, state: {} }),
+    locator: /future schema version 14 \(current: 13\)/,
   },
   {
     key: 'gap_v0', name: '无迁移项的 v0', klass: '未知版本',
     raw: JSON.stringify({ schemaVersion: 0, state: { currentDay: 1 } }),
-    locator: /No migration path from schema version 0 to 9 \(missing: migrations\[0\], current: 9\)/,
+    locator: /No migration path from schema version 0 to 13 \(missing: migrations\[0\], current: 13\)/,
   },
   {
     key: 'float_v55', name: '浮点版本号 5.5', klass: '未知版本',

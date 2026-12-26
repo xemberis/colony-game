@@ -9,6 +9,7 @@
 
 import type { BreathingEntry, BreathingCondition } from '../data/breathingContent';
 import { BREATHING_TOASTS, BREATHING_BULLETINS } from '../data/breathingContent';
+import type { ResourceId } from '../data/resourceRegistry';
 
 export interface BreathingState {
   lastToastDay: number;
@@ -22,6 +23,7 @@ export interface BreathingContext {
   resources: Record<string, number>;
   populationRatio: number; // idle/total, 0-1
   buildingDefIds: Set<string>;
+  buildingProduced?: (defId: string, resource: ResourceId) => boolean;
   hasHostileNpc: boolean;
   hasFriendlyNpc: boolean;
   crisisActive: boolean;
@@ -62,6 +64,7 @@ function matchesCondition(cond: BreathingCondition, ctx: BreathingContext): bool
       if (cond.max !== undefined && ctx.populationRatio > cond.max) return false;
       return true;
     case 'has_building': return ctx.buildingDefIds.has(cond.defId);
+    case 'building_produced': return ctx.buildingProduced?.(cond.defId, cond.resource) === true;
     case 'npc_hostile': return ctx.hasHostileNpc;
     case 'npc_friendly': return ctx.hasFriendlyNpc;
     case 'crisis_active': return ctx.crisisActive;

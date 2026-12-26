@@ -4,15 +4,19 @@
  * 拆分约束（done/c1011-13 存档兼容面）：「拆逻辑不拆 GameState 容器；字段全集零增删改」——
  * 本模块只收**纯计算**（资源上限 / 钳制换算 / 每日速率快照 / 日增量应用循环），
  * 副作用（RESOURCES_CHANGED 事件发射、NaN 丢弃告警去重）仍归 GameStore 薄委托层。
- * 纯结构重构授权：下列常量与公式逐字搬运自 gameStore.ts，零数值行为变更。
+ * 库存写入沿用原有规则。每日预览按仓库实际扣减单位合并居民供养需求。
  */
+import { BUILDINGS } from '../../data/buildings';
+import type { BuildingLogistics } from '../roadNetwork';
+import type { WorldMap } from '../../data/mapSchema';
 import { RESOURCE_IDS } from '../../data/resourceRegistry';
-import type { ResourceId } from '../../data/resourceRegistry';
+import type { ResourceBag, ResourceId } from '../../data/resourceRegistry';
+import type { SettlementState } from '../../data/settlements';
 import type { BuildingInstance, ModifierInstance } from '../../data/schema';
 import type { PopulationClasses } from '../../data/populationClass';
 import { computeDailyRates, type DailyRateRow } from '../productionSystem';
-import { buildingFulfillmentFactor } from '../classNeeds';
-import { computeClassConsumption } from '../populationClassSystem';
+import { classNeedsSnapshot } from '../classNeeds';
+import { residentStockCharges } from '../populationClassSystem';
 import { getBuildingDef } from '../../data/buildingRegistry';
 
 /** 资源存储上限基数（无仓廪时）。原 GameStore.RESOURCE_CAP_BASE 私有静态，随逻辑外迁（值不变）。 */
@@ -47,6 +51,30 @@ export function clampResourceValue(value: number, cap: number): number | null {
   return Math.min(cap, Math.max(0, Math.floor(value)));
 }
 
+export interface StockReceipt {
+  id: SettlementState['id'];
+  received: ResourceBag;
+  overflow: ResourceBag;
+}
+
+/** 入仓只能增加库存。拆仓后已有的超储量也要保留。 */
+export function planStockDeposit(
+  town: SettlementState, projected: ResourceBag, resources: readonly ResourceId[] = RESOURCE_IDS,
+): StockReceipt {
+  const received: ResourceBag = {};
+  const overflow: ResourceBag = {};
+  for (const id of resources) {
+    const amount = projected[id] ?? 0;
+    if (!Number.isFinite(amount) || amount <= 0) continue;
+    const stock = town.localStockpile[id] ?? 0;
+    const target = clampResourceValue(stock + amount, resourceCapFor(id, town.buildings)) ?? stock;
+    const added = Math.max(0, target - stock);
+    if (added > 0) received[id] = added;
+    if (amount > added) overflow[id] = amount - added;
+  }
+  return { id: town.id, received, overflow };
+}
+
 /**
  * 日增量应用循环（原 GameStore.applyDayDeltas 主体，逐字搬运）：
  * 按 RESOURCE_IDS 稳定序遍历，undefined 增量跳过，其余交调用方注入的钳制写入器。
@@ -66,6 +94,10 @@ export function applyResourceDeltas(
 }
 
 export interface DailyRatesInput {
+  settlementBiomeMul?: Readonly<Partial<Record<ResourceId, number>>>;
+  worldMap?: WorldMap;
+  logistics?: readonly BuildingLogistics[];
+  fractionalCarry?: Readonly<Partial<Record<ResourceId, number>>>;
   buildings: readonly BuildingInstance[];
   populationClasses: PopulationClasses;
   resources: Readonly<Partial<Record<ResourceId, number>>>;
@@ -73,23 +105,21 @@ export interface DailyRatesInput {
 }
 
 /**
- * P1 信息可视化：每日出入快照（纯读、无副作用）（原 GameStore.getDailyRates 主体，逐字搬运）。
+ * P1 信息可视化：每日出入快照（纯读、无副作用）。
  * 复用 computeDailyRates（与每日生产 tick 同源口径）+ 当前人口阶层口粮/衣甲/俸钱消耗。
  * 给 HUD 供需面板（ProductionPanel）用——生产面板即主战场（戴森球/纪元 1800 供需表启示）。
  */
 export function dailyRatesSnapshot(input: DailyRatesInput): Partial<Record<ResourceId, DailyRateRow>> {
   const { buildings, populationClasses, resources, activeModifiers } = input;
-  const factorFor = (defId: string): number => buildingFulfillmentFactor(
-    getBuildingDef(defId)?.classType,
-    buildings,
-    resources,
-  );
-  const cls = computeClassConsumption(populationClasses);
+  const needs = classNeedsSnapshot(buildings, resources);
+  const factorFor = (defId: string): number => needs[getBuildingDef(defId)?.classType ?? 'farmer'].factor;
+  const cls = residentStockCharges(populationClasses);
   return computeDailyRates(
     buildings,
     getBuildingDef,
     activeModifiers,
     { grain: cls.totalGrain, cloth: cls.totalCloth, bronze: cls.totalBronze, gold: cls.totalGold },
     factorFor,
+    { resources, settlementBiomeMul: input.settlementBiomeMul, logistics: input.logistics, worldMap: input.worldMap, definitions: BUILDINGS, fractionalCarry: input.fractionalCarry },
   );
 }

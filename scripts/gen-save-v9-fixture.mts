@@ -1,22 +1,9 @@
 /**
- * gen-save-v9-fixture.mts — c922-122：生成 `src/renderer/state/__tests__/__fixtures__/save-v9.json`
- *
- * 用途：把「当前 SAVE_SCHEMA_VERSION 版存档」的真实 serialize 输出固化成夹具，
- *      为**下次 bump**（v9→v10）备料（colony-v10-guard-spec-20260915.md §二.1 点名的前置件）。
- *      本脚本**不改版本号**——SAVE_SCHEMA_VERSION 仍为 9。
- *
- * 一键复跑（仓根 D:/code/colony-game 下）：
- *      npx tsx scripts/gen-save-v9-fixture.mts
- *
- * 确定性契约（改动前请先复跑两次比 sha256）：
- *   - rngSeed 与地图 seed 固定 20260813（同 sandboxSimulation.test.ts:41 makeStore 的种子）
- *   - 起始资源取 BALANCE.startingResources
- *   - 只跑 store.tickDay()，**不调 setLastSeenNow()**（gameStore.ts:2817 写 Date.now()，
- *     会破坏字节确定性）；lastSeenTimestamp 保持构造初值 0（gameStore.ts:328）
- *   - 不引入 Date.now / Math.random 的新调用点
- *
- * 若将来 serialize 面新增字段，本脚本重跑即自动带上；夹具腐烂由
- * saveV9Fixture.test.ts 的「字段面一致」用例兜住。
+ * Historical v9 fixture generator. The checked-in save-v9.json must remain v9.
+ * Regenerate only from a checkout whose SAVE_SCHEMA_VERSION is 9:
+ *   npx tsx scripts/gen-save-v9-fixture.mts
+ * New schemas need a separately named generator and fixture; never relabel v10 as v9.
+ * Deterministic seed/map/day count and fixed savedAt keep historical bytes stable.
  */
 import { EventEmitter } from 'node:events';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -25,13 +12,17 @@ import { fileURLToPath } from 'node:url';
 
 import { GameStore } from '../src/renderer/state/gameStore';
 import type { IEventEmitter } from '../src/renderer/state/gameStore';
-import { serialize } from '../src/renderer/state/saveLoad';
+import { serialize, SAVE_SCHEMA_VERSION } from '../src/renderer/state/saveLoad';
 import { generateMap } from '../src/renderer/state/mapGen';
 import { POLICIES } from '../src/renderer/data/policies';
 import { EVENTS } from '../src/renderer/data/events';
 import { DECREES } from '../src/renderer/data/decrees';
 import { BUILDINGS } from '../src/renderer/data';
 import { BALANCE } from '../src/renderer/data/balanceConfig';
+
+if (SAVE_SCHEMA_VERSION !== 9) {
+  throw new Error('Historical save-v9.json is frozen: regenerate only from a schema v9 checkout. Use a new fixture filename for newer schemas.');
+}
 
 const DAYS = 30;
 const SEED = 20260813;
@@ -41,7 +32,7 @@ const SEED = 20260813;
  * 直接固化会把一个 schema 夹具撑成 ~700 KB。16² = 256 格保留**完全相同的字段面**
  * （tiles 元素结构、resourceNodes、width/height/seed 一字不差），只缩行数。
  * 16 ≥ mapGen MIN_DIM=8（mapGen.ts:23），且够 30 日模拟落建筑。
- * 下次 bump 若字段面变了，重跑本脚本即自动带上。
+ * 历史夹具须保留旧字段面，新版本应另建夹具。
  */
 const MAP_SIDE = 16;
 

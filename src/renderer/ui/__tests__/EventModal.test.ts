@@ -10,6 +10,8 @@ import type { IEventEmitter } from '../../state/gameStore';
 import type { CourtEvent } from '../../data/schema';
 import type { WorldMap } from '../../data/mapSchema';
 import { EventModal } from '../EventModal';
+import { STORY_EVENTS } from '../../data/storyEvents';
+import { CourtChoiceJournal } from '../courtChoiceJournal';
 import { makeFakeContainer, makeFakeGraphics, makeFakeTextSized, makeFakeZone } from './fakeScene';
 
 type FakeZone = ReturnType<typeof makeFakeZone>;
@@ -80,6 +82,27 @@ const EVT_CHOICE: CourtEvent = {
   defaultTimeoutDays: 7,
 };
 
+it('keeps keyboard-selected labels readable and restores the previous label', () => {
+  const store = makeStore([EVT_CHOICE]);
+  const modal = new EventModal(makeFakeScene(), store);
+  triggerEvent(store, modal, EVT_CHOICE.id);
+  const choices = buttonsOf(modal) as unknown as Array<{
+    bg: { lineStyle: ReturnType<typeof vi.fn> };
+    text: { setColor: ReturnType<typeof vi.fn> };
+  }>;
+  const select = (index: number) =>
+    (modal as unknown as { selectChoiceByKeyboard(i: number): void }).selectChoiceByKeyboard(index);
+  select(1);
+  expect(choices[0]!.text.setColor).toHaveBeenLastCalledWith('#F5ECD7');
+  expect(choices[1]!.text.setColor).toHaveBeenLastCalledWith('#2B2118');
+  expect(choices[1]!.bg.lineStyle).toHaveBeenLastCalledWith(2, 0x2b2118, 1);
+  select(0);
+  expect(choices[0]!.text.setColor).toHaveBeenLastCalledWith('#2B2118');
+  expect(choices[1]!.text.setColor).toHaveBeenLastCalledWith('#F5ECD7');
+  expect(store.getPendingEventId()).toBe(EVT_CHOICE.id);
+  modal.destroy();
+});
+
 const EVT_NOTIFY: CourtEvent = {
   id: 'evt_locust',
   tags: ['负'],
@@ -138,6 +161,32 @@ describe('EventModal', () => {
     modal = new EventModal(scene, store);
   });
 
+  it('journals only an applied, matching choice using the displayed language and clears on replacement', () => {
+    modal.destroy();
+    const journal = new CourtChoiceJournal();
+    modal = new EventModal(scene, store, journal);
+    triggerEvent(store, modal, EVT_CHOICE.id);
+    store['emitter'].emit(STATE_EVENTS.EVENT_RESOLVED, { eventId: 'other', choiceIdx: 0, applied: true });
+    expect(journal.format()).toContain('尚无');
+    triggerEvent(store, modal, EVT_CHOICE.id);
+    store['emitter'].emit(STATE_EVENTS.EVENT_RESOLVED, { eventId: EVT_CHOICE.id, choiceIdx: 9, applied: true });
+    expect(journal.format()).toContain('尚无');
+    triggerEvent(store, modal, EVT_CHOICE.id);
+    store['emitter'].emit(STATE_EVENTS.EVENT_RESOLVED, { eventId: EVT_CHOICE.id, choiceIdx: 0, applied: false });
+    expect(journal.format()).toContain('尚无');
+    triggerEvent(store, modal, EVT_NOTIFY.id);
+    buttonsOf(modal)[0]!.zone.handlers.pointerdown!();
+    expect(journal.format()).toContain('尚无');
+
+    triggerEvent(store, modal, EVT_CHOICE.id);
+    toggleZoneOf(modal).handlers.pointerdown!();
+    buttonsOf(modal)[1]!.zone.handlers.pointerdown!();
+    expect(journal.format()).toContain('第 0 日 · 邻邦遣使\n结算选项：却之');
+    expect(journal.format()).not.toContain('婉拒');
+    store['emitter'].emit(STATE_EVENTS.STATE_REPLACED, undefined);
+    expect(journal.format()).toContain('尚无');
+  });
+
   it('initially hidden when no pending event', () => {
     expect(modal.isVisible()).toBe(false);
     expect(modal.getCurrentEventId()).toBeNull();
@@ -177,6 +226,24 @@ describe('EventModal', () => {
     (store as unknown as { state: { pendingEventDayStart: number | null } }).state.pendingEventDayStart = 0;
     store['emitter'].emit(STATE_EVENTS.EVENT_TRIGGERED, { eventId: EVT_NOTIFY.id });
     expect(modal.getButtonCount()).toBe(1);
+  });
+
+  it('keeps timed notices uncluttered and explains pause on a real choice', () => {
+    const timedNotice = { ...EVT_NOTIFY, defaultTimeoutDays: 1 };
+    const testStore = makeStore([EVT_CHOICE, timedNotice]);
+    const testModal = new EventModal(scene, testStore);
+    const countdown = (testModal as unknown as { countdownText: { text: string } }).countdownText;
+
+    triggerEvent(testStore, testModal, timedNotice.id);
+    expect(countdown.text).toBe('');
+    expect(testModal.getButtonCount()).toBe(1);
+    buttonsOf(testModal)[0]!.zone.handlers.pointerdown!();
+    expect(testModal.isVisible()).toBe(false);
+
+    triggerEvent(testStore, testModal, EVT_CHOICE.id);
+    expect(testStore.isPaused()).toBe(true);
+    expect(countdown.text).toBe('（时间已暂停，请选择）');
+    testModal.destroy();
   });
 
   it('opening pauses the store; closing restores prev paused state', () => {
@@ -265,6 +332,22 @@ describe('EventModal', () => {
     // 反向自证：按钮已随 clearButtons 销毁，重放同一枚旧 handler 不得再结一次（判据非恒绿）
     btns[1]!.zone.handlers.pointerdown!();
     expect(eventHistoryOf(store)).toEqual([EVT_CHOICE.id]);
+  });
+
+  it('resets the displayed language and toggle destination for a different event', () => {
+    triggerEvent(store, modal, EVT_CHOICE.id);
+    toggleZoneOf(modal).handlers.pointerdown!();
+    expect(toggleLabelOf(modal).text).toBe('\u767d\u8bdd');
+    buttonsOf(modal)[0]!.zone.handlers.pointerdown!();
+    expect(modal.isVisible()).toBe(false);
+
+    triggerEvent(store, modal, EVT_NOTIFY.id);
+    expect(bodyTextOf(modal).text).toBe('\u590f\u5b63\u8757\u707e\u3002');
+    expect(toggleLabelOf(modal).text).toBe('\u53e4\u6587');
+    toggleZoneOf(modal).handlers.pointerdown!();
+    expect(bodyTextOf(modal).text).toBe('\u8757\u866b\u8fc7\u5883\u3002');
+    expect(toggleLabelOf(modal).text).toBe('\u767d\u8bdd');
+    expect(store.getPendingEventId()).toBe(EVT_NOTIFY.id);
   });
 
   it('真实路径：点「古文/白话」toggle zone 的 pointerdown → 正文与两枚选项标签整套翻面且不误结算', () => {
@@ -404,6 +487,126 @@ describe('EventModal', () => {
     expect(c.t.countdownText.setPosition).toHaveBeenLastCalledWith(463, 516); // 376 + bodyHEff(136) + 4
     expect(d.t.bodyText.setPosition).toHaveBeenLastCalledWith(463, 476); // 160 + 300 + 16
     expect(d.t.countdownText.setPosition).toHaveBeenLastCalledWith(463, 516); // 476 + bodyHEff(36) + 4
+  });
+
+  it('shows the right language switch action when the next council event opens', () => {
+    triggerEvent(store, modal, EVT_CHOICE.id);
+    toggleZoneOf(modal).handlers.pointerdown!();
+    expect(toggleLabelOf(modal).text).toBe('白话');
+    buttonsOf(modal)[0]!.zone.handlers.pointerdown!();
+    expect(modal.isVisible()).toBe(false);
+
+    triggerEvent(store, modal, EVT_NOTIFY.id);
+    expect(bodyTextOf(modal).text).toBe('夏季蝗灾。');
+    expect(toggleLabelOf(modal).text).toBe('古文');
+    toggleZoneOf(modal).handlers.pointerdown!();
+    expect(bodyTextOf(modal).text).toBe('蝗虫过境。');
+    expect(toggleLabelOf(modal).text).toBe('白话');
+  });
+
+  it('remeasures the council panel if the other language wraps onto more lines', () => {
+    triggerEvent(store, modal, EVT_CHOICE.id);
+    const body = bodyTextOf(modal) as ReturnType<typeof makeFakeTextSized>;
+    Object.defineProperty(body, 'displayHeight', {
+      get: () => body.text === '齐使持璧来朝。' ? 160 : 24,
+    });
+    const bg = panelBgOf(modal);
+    expect(bg.fillRect).toHaveBeenLastCalledWith(443, 260, 480, 280);
+
+    toggleZoneOf(modal).handlers.pointerdown!();
+    expect(body.text).toBe('齐使持璧来朝。');
+    expect(bg.fillRect).toHaveBeenLastCalledWith(443, 216, 480, 368);
+
+    toggleZoneOf(modal).handlers.pointerdown!();
+    expect(body.text).toBe('齐使来访。');
+    expect(bg.fillRect).toHaveBeenLastCalledWith(443, 260, 480, 280);
+  });
+
+  it('wraps long CJK copy and measures hit areas in the compact story layout', () => {
+    const story = STORY_EVENTS.find(event => event.id === 'evt_s_ch7_charter')!;
+    const scene = makeFakeScene({ width: 896, height: 610 });
+    const fake = scene as unknown as {
+      textures: { exists: ReturnType<typeof vi.fn> };
+      add: { text: ReturnType<typeof vi.fn> };
+    };
+    fake.textures = { exists: vi.fn().mockReturnValue(false) };
+    fake.add.text = vi.fn(() => Object.assign(makeFakeTextSized(52), {
+      setWordWrapWidth: vi.fn().mockReturnThis(),
+    }));
+    const store = makeStore([story]);
+    const modal = new EventModal(scene, store);
+    triggerEvent(store, modal, story.id);
+
+    const body = bodyTextOf(modal) as unknown as { setWordWrapWidth: ReturnType<typeof vi.fn> };
+    expect(body.setWordWrapWidth).toHaveBeenLastCalledWith(632, true);
+    for (const choice of buttonsOf(modal)) {
+      expect(choice.zone.setSize).toHaveBeenLastCalledWith(640, 66);
+    }
+    expect(modal.isVisible()).toBe(true);
+  });
+
+  it('keeps the actual panorama ratio in a short event window', () => {
+    const art: CourtEvent = {
+      ...EVT_CHOICE, illustrationKey: 'fixture_panorama', illustrationLayout: 'wide',
+    };
+    const scene = makeFakeScene({ width: 896, height: 610 }) as unknown as {
+      textures: object;
+      add: { image: ReturnType<typeof vi.fn> };
+    };
+    const image = {
+      setTexture: vi.fn().mockReturnThis(), setDisplaySize: vi.fn().mockReturnThis(),
+      setCrop: vi.fn().mockReturnThis(), setPosition: vi.fn().mockReturnThis(),
+      setVisible: vi.fn().mockReturnThis(), setOrigin: vi.fn().mockReturnThis(),
+    };
+    scene.textures = { exists: () => true, getFrame: () => ({ cutWidth: 1440, cutHeight: 480 }) };
+    scene.add.image = vi.fn(() => image);
+    const store = makeStore([art]);
+    const modal = new EventModal(scene as never, store);
+    triggerEvent(store, modal, art.id);
+    expect(image.setDisplaySize).toHaveBeenLastCalledWith(450, 150);
+    expect(modal.getButtonCount()).toBe(2);
+  });
+
+  it('lays out the illustrated story dike with real text and two interactive choices', () => {
+    const dike = STORY_EVENTS.find(event => event.id === 'evt_s_ch1_dike')!;
+    const scene = makeFakeScene({ width: 1280, height: 720 });
+    const fake = scene as unknown as {
+      textures: { exists: ReturnType<typeof vi.fn> };
+      add: { text: ReturnType<typeof vi.fn>; image: ReturnType<typeof vi.fn>; container: ReturnType<typeof vi.fn> };
+    };
+    fake.textures = { exists: vi.fn().mockReturnValue(true) };
+    fake.add.text = vi.fn(() => Object.assign(makeFakeTextSized(24), {
+      setWordWrapWidth: vi.fn().mockReturnThis(),
+    }));
+    const image = {
+      frame: { cutWidth: 1280, cutHeight: 720 },
+      setTexture: vi.fn().mockReturnThis(), setDisplaySize: vi.fn().mockReturnThis(),
+      setCrop: vi.fn().mockReturnThis(), setPosition: vi.fn().mockReturnThis(),
+      setVisible: vi.fn().mockReturnThis(), setOrigin: vi.fn().mockReturnThis(),
+    };
+    const paper = { ...image, setAlpha: vi.fn().mockReturnThis() };
+    const container = Object.assign(makeFakeContainer(), {
+      addAt: vi.fn(), getIndex: vi.fn().mockReturnValue(2),
+    });
+    fake.add.container = vi.fn(() => container);
+    fake.add.image = vi.fn((_x: number, _y: number, key: string) => key === 'ui_decision_paper' ? paper : image);
+    const store = makeStore([dike]);
+    const modal = new EventModal(scene, store);
+    triggerEvent(store, modal, dike.id);
+
+    expect(image.setTexture).toHaveBeenCalledWith('evt_art_story_dike_breach');
+    expect(paper.setAlpha).toHaveBeenCalledWith(0.42);
+    expect(container.addAt).toHaveBeenCalledWith(paper, 3);
+    expect(paper.setVisible).toHaveBeenLastCalledWith(true);
+    expect(image.setCrop).toHaveBeenCalledWith(0, expect.any(Number), 1280, expect.any(Number));
+    expect(bodyTextOf(modal).text).toContain('大堤垮了');
+    const choices = buttonsOf(modal);
+    expect(choices.map(choice => choice.text.text)).toEqual(dike.choices!.map(choice => choice.textPlain));
+    expect(choices[0]!.zone.setPosition).toHaveBeenLastCalledWith(638, expect.any(Number));
+    const resolve = vi.spyOn(store, 'resolveEvent');
+    choices[1]!.zone.handlers.pointerdown!();
+    expect(resolve).toHaveBeenCalledWith(1);
+    expect(modal.isVisible()).toBe(false);
   });
 
   it('c930-15：有插画时上限抬到 520+imgBlock（texture 在场 ⇒ 686；子件跟夹同 c930-14）', () => {

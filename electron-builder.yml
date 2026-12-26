@@ -40,7 +40,7 @@ nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
   perMachine: false
-  deleteAppDataOnUninstall: true
+  deleteAppDataOnUninstall: false
 
 asar: true
 

@@ -74,7 +74,7 @@ export function makeFakeGraphics() {
     handlers,
     on: vi.fn((ev: string, fn: (...args: unknown[]) => void) => { handlers[ev] = fn; return g; }),
   };
-  const methods = ['clear', 'fillStyle', 'lineStyle', 'fillRect', 'strokeRect', 'fillCircle', 'strokeCircle',
+  const methods = ['clear', 'fillStyle', 'lineStyle', 'fillRect', 'strokeRect', 'fillPoints', 'fillCircle', 'strokeCircle',
     'beginPath', 'moveTo', 'lineTo', 'strokePath', 'closePath', 'fillPath', 'fillRoundedRect',
     'strokeRoundedRect', 'generateTexture', 'lineBetween', 'setPosition', 'setVisible', 'setScrollFactor', 'setDepth', 'setInteractive', 'destroy'];
   for (const name of methods) g[name] = vi.fn().mockReturnThis();
@@ -90,6 +90,7 @@ export function makeFakeZone() {
     handlers: {} as Record<string, (...args: unknown[]) => void>,
     setOrigin: vi.fn().mockReturnThis(),
     setInteractive: vi.fn().mockReturnThis(),
+    disableInteractive: vi.fn().mockReturnThis(),
     setPosition: vi.fn(),
     setSize: vi.fn(),
     setVisible: vi.fn().mockReturnThis(),
@@ -195,7 +196,7 @@ export function makeFakeScene(opts: FakeSceneOpts = {}): FakeSceneLike {
 
 function makeChainable() {
   const o: Record<string, unknown> = {};
-  for (const m of ['add', 'on', 'once', 'clear', 'fillStyle', 'lineStyle', 'fillRect', 'strokeRect', 'beginPath', 'moveTo', 'lineTo', 'strokePath', 'fillCircle', 'strokeCircle', 'fillRoundedRect', 'strokeRoundedRect', 'lineBetween', 'generateTexture', 'setOrigin', 'setDepth', 'setVisible', 'setScrollFactor', 'setInteractive', 'setPosition', 'setScale', 'setSize', 'setText', 'setColor', 'setStyle', 'setAlpha', 'setFontSize', 'setMask', 'clearMask', 'setBlendMode', 'setAlign', 'setWordWrapWidth', 'setPadding', 'setShadow', 'setLineSpacing', 'setDisplaySize', 'setTexture', 'setName', 'disableInteractive', 'removeAll', 'off']) {
+  for (const m of ['add', 'on', 'once', 'clear', 'fillStyle', 'lineStyle', 'fillRect', 'strokeRect', 'fillPoints', 'beginPath', 'moveTo', 'lineTo', 'strokePath', 'fillCircle', 'strokeCircle', 'fillRoundedRect', 'strokeRoundedRect', 'lineBetween', 'generateTexture', 'setOrigin', 'setDepth', 'setVisible', 'setScrollFactor', 'setInteractive', 'setPosition', 'setScale', 'setSize', 'setText', 'setColor', 'setStyle', 'setAlpha', 'setFontSize', 'setMask', 'clearMask', 'setBlendMode', 'setAlign', 'setWordWrapWidth', 'setPadding', 'setShadow', 'setLineSpacing', 'setDisplaySize', 'setTexture', 'setName', 'disableInteractive', 'removeAll', 'off']) {
     o[m] = vi.fn().mockReturnThis();
   }
   o.destroy = vi.fn();

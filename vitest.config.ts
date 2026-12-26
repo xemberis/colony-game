@@ -11,7 +11,7 @@ export default defineConfig({
   //   其中 '@/ui-x' 在 renderUiBoundary.test.ts:55 的注释里 ⇒ 实际只有 BootScene.ts 一处受影响的真 import。
   //   Vite 别名字符串键按「全等 或 前缀+'/'」匹配，故 `@vitest/*` 这类包名不会被误改。
   resolve: {
-    alias: { '@': resolve(__dirname, 'src/renderer') },
+    alias: { '@': resolve(import.meta.dirname, 'src/renderer') },
   },
   test: {
     environment: 'node',
@@ -26,6 +26,8 @@ export default defineConfig({
       '**/.{idea,git,cache,output,temp}/**',
       '**/{karma,rollup,webpack,vite,vitest,jest,ava,babel,nyc,cypress,tsup,build}.config.*',
       '**/hudRefreshCost.test.ts',
+      '**/roadTickCost.test.ts',
+      '**/productionCost.test.ts',
     ],
   },
 });

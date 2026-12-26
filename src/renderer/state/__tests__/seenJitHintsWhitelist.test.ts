@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { deserialize, serialize } from '../saveLoad';
 import { JIT_HINTS } from '../../data/jitHints';
 import type { GameState } from '../gameStore';
+import { generateMap } from '../mapGen';
 
 function makeState(seen: unknown[]): GameState {
   return {
@@ -22,6 +23,7 @@ function makeState(seen: unknown[]): GameState {
     lastEventDay: 0,
     lastSeenTimestamp: 12345678,
     rngSeed: 42,
+    worldMap: generateMap({ width: 8, height: 8, seed: 42 }),
     paused: false,
     speed: 1,
   } as unknown as GameState;

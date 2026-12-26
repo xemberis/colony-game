@@ -10,6 +10,7 @@ import type { IEventEmitter } from '../../state/gameStore';
 import type { WorldMap } from '../../data/mapSchema';
 import { makeFakeGraphics, makeFakeScene, makeFakeText } from './fakeScene';
 import { HUD } from '../HUD';
+import { BuildMode } from '../../state/buildMode';
 import { BuildPanel } from '../BuildPanel';
 import { DiplomacyPanel } from '../DiplomacyPanel';
 import { GradePanel } from '../GradePanel';
@@ -81,18 +82,6 @@ function makeScene() {
   return scene;
 }
 
-/** BuildMode 最小替身（BuildPanel.test.ts:34 显式表原样：构造 1 个 onChange＋交互 4 个＋isDemolish） */
-function makeBuildModeStub() {
-  return {
-    onChange: vi.fn(() => () => {}),
-    isDemolish: vi.fn(() => false),
-    enterDemolish: vi.fn(),
-    cancel: vi.fn(),
-    select: vi.fn(),
-    getSelected: vi.fn(() => null),
-  };
-}
-
 function timeCalls(fn: () => void, n = N): number {
   const t0 = performance.now();
   for (let i = 0; i < n; i++) fn();
@@ -131,7 +120,7 @@ const SUBJECTS: Subject[] = [
     } },
   { name: 'BuildPanel', entry: 'refreshAffordance', make: () => {
       const s = makeScene(); const st = makeStore();
-      const p = new BuildPanel(s as never, st, makeBuildModeStub() as never);
+      const p = new BuildPanel(s as never, st, new BuildMode());
       return () => (p as unknown as { refreshAffordance(): void }).refreshAffordance();
     } },
   { name: 'DiplomacyPanel', entry: 'open+refresh', make: () => {

@@ -28,7 +28,7 @@ import type { StoryFlags } from '../gameStore';
 import type { CourtEvent } from '../../data/schema';
 import type { CountryMetrics } from '../dslEval';
 import { sampleEventTrigger, applyEventChoice, checkEventTimeout } from '../eventEngine';
-import { assessNationState, shouldSampleEvent, filterEventsByState, DEFAULT_TEMPO_CONFIG, type NationStateInput } from '../eventTempo';
+import { assessNationState, daysUntilEventWindow, shouldSampleEvent, filterEventsByState, DEFAULT_TEMPO_CONFIG, type NationStateInput } from '../eventTempo';
 
 export interface NpcDynamicsInput {
   npcCountries: NpcCountryState[];
@@ -53,6 +53,7 @@ export interface NpcDynamicsIo {
 }
 
 export interface NpcDynamicsOutcome {
+  tribalHarassment: boolean;
   /** store 写回私有瞬态 this.lastActId。 */
   lastActId: string;
   /** 行动结算后的玩家军力（含 [0,500] clamp，直写同址）。 */
@@ -82,7 +83,7 @@ export function npcDynamicsTickStep(input: NpcDynamicsInput, io: NpcDynamicsIo):
   }
 
   if (npcs.length === 0) {
-    return { lastActId, playerMilitaryPower, worldWariness };
+    return { lastActId, playerMilitaryPower, worldWariness, tribalHarassment: false };
   }
 
   let changed = false;
@@ -183,7 +184,9 @@ export function npcDynamicsTickStep(input: NpcDynamicsInput, io: NpcDynamicsIo):
 
   if (changed) io.emitNpcDynamicsTick();
 
-  return { lastActId, playerMilitaryPower, worldWariness };
+  const tribalHarassment = actions.some(action => action.kind === 'harass_player'
+    && getNpcDef(action.actorId)?.archetype === 'tribal');
+  return { lastActId, playerMilitaryPower, worldWariness, tribalHarassment };
 }
 
 // ============== c1025-02：story 导演件族（runStoryTick / advanceStoryChapter / pushStoryAxis 主体外迁） ==============
@@ -390,7 +393,7 @@ export function eventTickStep(input: EventTickInput, io: EventTickIo): void {
   // A-7：状态驱动事件节奏（替代固定 minDaysBetween）
   const daysSinceLast = input.currentDay - input.lastEventDay;
   // Fast path: skip state assessment during anti-combo window (unless force-trigger)
-  if (daysSinceLast < DEFAULT_TEMPO_CONFIG.antiComboDays && daysSinceLast < DEFAULT_TEMPO_CONFIG.forceMaxDays) return;
+  if (daysUntilEventWindow(daysSinceLast) > 0) return;
 
   // P2 修正：故事模式剧情事件「无挂起即触发」（设计 §storyEvents 注释原意）——
   // 只守 8 日防连击底线，不受沙盒 25-50 日状态节奏拖累；否则每章 5 事件要 200+ 天才凑齐，

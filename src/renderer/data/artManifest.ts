@@ -9,9 +9,9 @@
  *   - 事件：art/events/{name}.webp (800×450 场景)
  *   - 地形：art/terrain/{type}.webp (tileable 128×128)
  *   - 散布：art/scatter/{id}.webp (c1023-10 权威化入表，PLAN#2 末条收口)
- *   - 例外：无自有素材的两型建筑（bld_tin_mine / bld_hemp_field）保持 Phase D 占位口径，
+ *   - 例外：NO_OWN_ART 中的建筑保留独立素材占位，
  *     path 仍是 assets/buildings/{id}.webp（方案 B：待补素材，required=false，见 NO_OWN_ART）。
- * 口径：path 一律相对 public/；除上述两型外，每条 path 都由 tmp/art-exists-check.mts 逐键断言实存。
+ * path 相对 public/，scripts/art-exists-check.mts 逐项检查必需素材。
  */
 
 export interface ArtAssetDef {
@@ -21,26 +21,29 @@ export interface ArtAssetDef {
   required: boolean;
 }
 
-// ====================== Buildings (35) =====================================
+// ====================== Buildings =====================================
 
 // c921-01：无自有立绘的缺图建筑（经 BUILDING_ART_REUSE 复用同族贴图）——
 // 同 id 的 png 在 public/art/buildings/ 下不存在 ⇒ 走方案 B：不改 path（保留占位口径，
 // 不谎报一个同样不存在的 png），required 保持 false，并登记进报告的「待补素材清单」。
 // c1002-26（c922-117 遗留）：单源化 export——第三种「待补素材」建筑进表时只改本集合一处
 // （此前 5 处硬编码：本行＋:125 复用映射＋bootLoadList.test 两处＋artManifest.test 一处）。
-export const NO_OWN_ART = new Set(['bld_tin_mine', 'bld_hemp_field']);
+export const BUILDING_ART_REUSE: Record<string, string> = {};
+export const NO_OWN_ART = new Set(Object.keys(BUILDING_ART_REUSE));
 
 export const BUILDING_ART: ArtAssetDef[] = [
   // h912-11：条目顺序与 data/buildings.ts 权威序对齐（原 hemp_field/tin_mine 排在末尾，
   // 与数据表顺序不一致会导致派生加载序漂移；仅调序，条目内容零改动）
   'bld_farm', 'bld_well', 'bld_house', 'bld_market', 'bld_woodcutter',
-  'bld_quarry', 'bld_tin_mine', 'bld_pottery_kiln', 'bld_loom_house', 'bld_smithy',
+  'bld_quarry', 'bld_tin_mine', 'bld_charcoal_kiln', 'bld_pottery_kiln', 'bld_loom_house', 'bld_smithy',
   'bld_ancestor_shrine', 'bld_barracks', 'bld_academy', 'bld_palace', 'bld_beacon_tower',
   'bld_post_road', 'bld_water_mill', 'bld_iron_forge', 'bld_mulberry_grove', 'bld_hemp_field',
   'bld_stele_yard', 'bld_village_school', 'bld_envoy_lodge',
   'bld_training_ground', 'bld_stable', 'bld_chariot_works', 'bld_city_wall',
   'bld_imperial_guard', 'bld_granary', 'bld_watchtower', 'bld_censor',
   'bld_grand_temple', 'bld_observatory', 'bld_relay_station', 'bld_nine_cauldrons',
+  'bld_stone_plaza', 'bld_willow_pavilion', 'bld_ward_arch', 'bld_bamboo_garden',
+  'bld_brewery', 'bld_tile_house', 'bld_manor',
 ].map(id => ({
   key: id,
   // c921-01 方案 A：同 id 的 png 实存 ⇒ 改指 public/art/buildings/<id>.png（说真话）；
@@ -65,7 +68,7 @@ export const GENERAL_ART: ArtAssetDef[] = [
   required: true, // c921-01：实存且被 getBootLoadList('general') 消费
 }));
 
-// ====================== Event illustrations (10 core scenes) ===============
+// ====================== Event illustrations ===============
 
 // c921-01 方案 A：10 型事件插画改指实存文件（原为不存在的 assets/events/*.webp）；
 // c921-02 整批转码后同提交统一为 public/ 下落盘的 .webp，required 保持 true（实存且被
@@ -85,9 +88,50 @@ export const EVENT_ART: ArtAssetDef[] = [
   { key: 'evt_art_coronation', path: 'art/events/coronation.webp', category: 'event', required: true },
   { key: 'evt_art_battle', path: 'art/events/battle.webp', category: 'event', required: true },
   { key: 'evt_art_flood', path: 'art/events/flood.webp', category: 'event', required: true },
+  { key: 'evt_art_story_dike_breach', path: eventArtUrl('story_dike_breach'), category: 'event', required: true },
   { key: 'evt_art_feast', path: 'art/events/feast.webp', category: 'event', required: true },
   { key: 'evt_art_diplomacy', path: 'art/events/diplomacy.webp', category: 'event', required: true },
   { key: 'evt_art_rebellion', path: 'art/events/rebellion.webp', category: 'event', required: true },
+  { key: 'evt_art_story_public_stele', path: eventArtUrl('story_public_stele'), category: 'event', required: true },
+  { key: 'evt_art_story_grievance', path: eventArtUrl('story_grievance'), category: 'event', required: true },
+  { key: 'evt_art_story_shen_earth', path: eventArtUrl('story_shen_earth'), category: 'event', required: true },
+  { key: 'evt_art_story_zhou_school', path: eventArtUrl('story_zhou_school'), category: 'event', required: true },
+  { key: 'evt_art_story_night_watch', path: eventArtUrl('story_night_watch'), category: 'event', required: true },
+  { key: 'evt_art_story_mirror', path: eventArtUrl('story_mirror'), category: 'event', required: true },
+  { key: 'evt_art_story_grain_account', path: eventArtUrl('story_grain_account'), category: 'event', required: true },
+  { key: 'evt_art_story_cart_letter', path: eventArtUrl('story_cart_letter'), category: 'event', required: true },
+  { key: 'evt_art_story_accountability', path: eventArtUrl('story_accountability'), category: 'event', required: true },
+  { key: 'evt_art_story_last_toast', path: eventArtUrl('story_last_toast'), category: 'event', required: true },
+  { key: 'evt_art_story_steam_furnace', path: eventArtUrl('story_steam_furnace'), category: 'event', required: true },
+  { key: 'evt_art_story_open_knowledge', path: eventArtUrl('story_open_knowledge'), category: 'event', required: true },
+  { key: 'evt_art_story_steam_freight', path: eventArtUrl('story_steam_freight'), category: 'event', required: true },
+  { key: 'evt_art_story_frontier_mine', path: eventArtUrl('story_frontier_mine'), category: 'event', required: true },
+  { key: 'evt_art_story_shared_water', path: eventArtUrl('story_shared_water'), category: 'event', required: true },
+  { key: 'evt_art_story_rice_memorial', path: eventArtUrl('story_rice_memorial'), category: 'event', required: true },
+  { key: 'evt_art_story_sidehall_meal', path: eventArtUrl('story_sidehall_meal'), category: 'event', required: true },
+  { key: 'evt_art_story_keeper_brush', path: eventArtUrl('story_keeper_brush'), category: 'event', required: true },
+  { key: 'evt_art_story_first_rotation', path: eventArtUrl('story_first_rotation'), category: 'event', required: true },
+  { key: 'evt_art_story_hoe_at_council', path: eventArtUrl('story_hoe_at_council'), category: 'event', required: true },
+  { key: 'evt_art_story_bedside_question', path: eventArtUrl('story_bedside_question'), category: 'event', required: true },
+  { key: 'evt_art_story_public_clerk', path: eventArtUrl('story_public_clerk'), category: 'event', required: true },
+  { key: 'evt_art_story_seven_day_debate', path: eventArtUrl('story_seven_day_debate'), category: 'event', required: true },
+  { key: 'evt_art_story_council_vote', path: eventArtUrl('story_council_vote'), category: 'event', required: true },
+  { key: 'evt_art_story_communal_field_marker', path: eventArtUrl('story_communal_field_marker'), category: 'event', required: true },
+  { key: 'evt_art_story_empty_chair', path: eventArtUrl('story_empty_chair'), category: 'event', required: true },
+  { key: 'evt_art_ordinary_artisan_offer', path: eventArtUrl('ordinary_artisan_offer'), category: 'event', required: true },
+  { key: 'evt_art_ordinary_merchant_caravan', path: eventArtUrl('ordinary_merchant_caravan'), category: 'event', required: true },
+  { key: 'evt_art_ordinary_granary_fire', path: eventArtUrl('ordinary_granary_fire'), category: 'event', required: true },
+  { key: 'evt_art_ordinary_harvest_bumper', path: eventArtUrl('ordinary_harvest_bumper'), category: 'event', required: true },
+  { key: 'evt_art_ordinary_silk_demand', path: eventArtUrl('ordinary_silk_demand'), category: 'event', required: true },
+  { key: 'evt_art_ordinary_trade_route', path: eventArtUrl('ordinary_trade_route'), category: 'event', required: true },
+  { key: 'evt_art_story_workshop', path: eventArtUrl('story_workshop'), category: 'event', required: true },
+  { key: 'evt_art_story_coast', path: eventArtUrl('story_coast'), category: 'event', required: true },
+  { key: 'evt_art_story_council', path: eventArtUrl('story_council'), category: 'event', required: true },
+  { key: 'evt_art_story_charter', path: eventArtUrl('story_charter'), category: 'event', required: true },
+  { key: 'evt_art_story_crew', path: eventArtUrl('story_crew'), category: 'event', required: true },
+  { key: 'evt_art_story_live_arrest', path: eventArtUrl('story_live_arrest'), category: 'event', required: true },
+  { key: 'evt_art_story_bread_oath', path: eventArtUrl('story_bread_oath'), category: 'event', required: true },
+  { key: 'evt_art_story_help_to_stand', path: eventArtUrl('story_help_to_stand'), category: 'event', required: true },
   { key: 'evt_art_ending_gong', path: 'art/events/ending_gong.webp', category: 'event', required: true },
   { key: 'evt_art_ending_jia', path: 'art/events/ending_jia.webp', category: 'event', required: true },
   { key: 'evt_art_ending_huo', path: 'art/events/ending_huo.webp', category: 'event', required: true },
@@ -124,10 +168,19 @@ export const SCATTER_ART: ArtAssetDef[] = [
 
 // ====================== Full manifest ======================================
 
+export const FRONTIER_TITLE_ART = {
+  key: 'ui_frontier_title', path: 'art/ui/frontier_title.webp', category: 'ui', required: true,
+} as const;
+export const DECISION_PAPER_ART = {
+  key: 'ui_decision_paper', path: 'art/ui/decision_paper.webp', category: 'ui', required: true,
+} as const;
+export const UI_ART: ArtAssetDef[] = [FRONTIER_TITLE_ART, DECISION_PAPER_ART];
+
 export const ART_MANIFEST: ArtAssetDef[] = [
   ...BUILDING_ART,
   ...GENERAL_ART,
   ...EVENT_ART,
+  ...UI_ART,
   ...TERRAIN_ART,
   ...SCATTER_ART,
 ];
@@ -149,13 +202,6 @@ export interface BootLoadItem {
   key: string;
   url: string;
 }
-
-// n916d-23：缺图建筑复用同族既有美术（key 不变，存档/命名语义不受扰）——
-// 锡矿→采石场（挖掘族）、麻田→桑园（种植族）；正式立绘制作后删除本表即可。
-export const BUILDING_ART_REUSE: Record<string, string> = {
-  bld_tin_mine: 'bld_quarry',
-  bld_hemp_field: 'bld_mulberry_grove',
-};
 
 export function getBootLoadList(category: 'building' | 'general'): BootLoadItem[] {
   if (category === 'building') {

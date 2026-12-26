@@ -1,18 +1,7 @@
-// saveV9Fixture——v9 现档夹具守护（c922-122）。
-//
-// 与 saveMatrix.test.ts 的分工（不重复计账）：
-//   · saveMatrix 组 A/B/C 用 blobAt() 手搓的**最小合成档**（6 个 state 键）跑 v1..8 迁移链；
-//   · 本件用 **serialize 真实导出的当版全字段档**（51 个 state 键）钉 v9 本身。
-//   v10-guard-spec §一.1 说「组 A 用各档位老 fixture 驱动」——盘上实测该句不准（组 A 是合成档，
-//   仓内此前**零** fixture，本件是第一个），已在 c922-122 result 留痕。
-//
-// 本单**不 bump 版本号**：SAVE_SCHEMA_VERSION 仍 9（saveLoad.ts:19）。
-// 组 C 已钉「恒为 9」，本件不重复钉数值，改钉「夹具与当版恒等 ⇒ 零迁移触发」这条组 C 管不到的面。
-//
-// 夹具再生产（字节确定，实测两次跑 sha256 逐位相同）：
-//   npx tsx scripts/gen-save-v9-fixture.mts
-// 注意 serialize 在 saveLoad.ts:310 无条件写 savedAt: Date.now()（生产码，本单未改），
-// 故生成脚本把 savedAt 钉成常量；本件的往返比对同样先归一 savedAt。
+// Historical v9 serialized fixture: v10 migration preserves player state and only bumps the envelope.
+// Keep this fixture at v9 so migrations[9] remains covered by a real saved game.
+// Regenerate only from a schema v9 checkout with npx tsx scripts/gen-save-v9-fixture.mts.
+// The generator rejects newer schemas before writing; newer fixtures need their own filename.
 import { describe, expect, it } from 'vitest';
 import { SAVE_SCHEMA_VERSION, deserialize, serialize } from '../saveLoad';
 import fixture from './__fixtures__/save-v9.json';
@@ -33,13 +22,10 @@ function withoutSavedAt<T extends { savedAt: number }>(blob: T): Omit<T, 'savedA
   return rest;
 }
 
-describe('saveV9Fixture v9 现档可原样载入且零迁移触发', () => {
-  it('夹具落盘版本 == 当版常量 ⇒ deserialize 走「不迁移」分支（saveLoad.ts:395 的 < 判据不成立）', () => {
+describe('saveV9Fixture v9 旧档经迁移可原样载入', () => {
+  it('v9 夹具保持历史版本并可迁移到当版', () => {
     expect(FIXTURE_SCHEMA_VERSION).toBe(9);
     expect(fixture.schemaVersion).toBe(FIXTURE_SCHEMA_VERSION);
-    // 这条等式就是「零迁移触发」的机理：schemaVersion < SAVE_SCHEMA_VERSION 为假 ⇒ runMigrations 不被调用。
-    // bump 到 10 而漏写 migrations[9] 时，本用例本身仍绿（它只证夹具是 v9 档），
-    // 但下一条「不抛」会当场红成 'No migration path from schema version 9'——即 v10-guard-spec §二.1 的期望红形态。
     expect(SAVE_SCHEMA_VERSION).toBeGreaterThanOrEqual(fixture.schemaVersion);
   });
 
@@ -56,17 +42,23 @@ describe('saveV9Fixture v9 现档可原样载入且零迁移触发', () => {
   });
 });
 
-describe('saveV9Fixture 往返字节稳定（夹具是当版 schema 的不动点）', () => {
-  it('serialize(deserialize(夹具)) 除 savedAt 外与夹具逐字节相等', () => {
+describe('saveV9Fixture 往返字节稳定（夹具状态迁移后保持不变）', () => {
+  it('serialize(deserialize(夹具)) 除 savedAt 和 schemaVersion 外与夹具逐字节相等', () => {
     const roundTrip = serialize(deserialize(v9Blob()));
-    expect(withoutSavedAt(roundTrip)).toEqual(withoutSavedAt(v9Blob()));
+    // v11 adds the canonical empty-road RLE to historical maps.
+    const expectedRoadless = structuredClone(roundTrip);
+    delete expectedRoadless.state.worldMap!.roadsRle;
+    delete expectedRoadless.state.settlements;
+    delete expectedRoadless.state.activeSettlementId;
+    delete expectedRoadless.state.tradeRoutes;
+    expect(withoutSavedAt(expectedRoadless)).toEqual(withoutSavedAt({ ...v9Blob(), schemaVersion: SAVE_SCHEMA_VERSION }));
   });
 });
 
 describe('saveV9Fixture 字段面一致（防夹具自身腐烂）', () => {
   it('夹具 state 顶层键集 == serialize() 当版产出的键集，且无 undefined 值键', () => {
     const roundTrip = serialize(deserialize(v9Blob()));
-    expect(Object.keys(fixture.state).sort()).toEqual(Object.keys(roundTrip.state).sort());
+    expect(Object.keys(fixture.state).sort()).toEqual(Object.keys(roundTrip.state).filter(k => k !== 'settlements' && k !== 'activeSettlementId' && k !== 'tradeRoutes').sort());
     // 序列化面出现 undefined 是"夹具腐烂"的典型形态（JSON 会静默丢键），显式钉住
     for (const [k, v] of Object.entries(fixture.state)) {
       expect(v, `state.${String(k)}`).not.toBeUndefined();

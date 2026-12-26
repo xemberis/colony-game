@@ -53,10 +53,12 @@ describe('键盘入口①择途屏 ModeSelectScene', () => {
     scene.create();
   });
 
-  it('create 恰挂 UP/DOWN/ENTER 三键（键盘面与指针面并存）', () => {
+  it('create 挂上选模式与继续游戏的键盘入口', () => {
     expect(kbCalls(scene, 'keydown-UP').on).toHaveLength(1);
     expect(kbCalls(scene, 'keydown-DOWN').on).toHaveLength(1);
     expect(kbCalls(scene, 'keydown-ENTER').on).toHaveLength(1);
+    expect(kbCalls(scene, 'keydown-L').on).toHaveLength(1);
+    expect(kbCalls(scene, 'keydown-ESC').on).toHaveLength(1);
   });
 
   it('光标初值 null（进屏未动不默认高亮任何卡）', () => {
@@ -93,9 +95,35 @@ describe('键盘入口①择途屏 ModeSelectScene', () => {
     expect(sceneStart).toHaveBeenCalledWith('IntroScene');
   });
 
-  it('shutdown 三键 1:1 解绑（同函数同事件名）', () => {
+  it('读档浮层独占方向键与回车，Esc 返回，长按回车不能自动确认', () => {
+    registryStore.set(REGISTRY_KEYS.store, makeStore());
+    const resume = { isVisible: vi.fn().mockReturnValue(false), show: vi.fn(), hide: vi.fn(),
+      moveSelection: vi.fn(), selectGeneration: vi.fn(), confirmSelection: vi.fn(), destroy: vi.fn() };
+    Object.assign(scene, { resumePanel: resume });
+    fireKb(scene, 'keydown-L');
+    expect(resume.show).toHaveBeenCalledOnce();
+    resume.isVisible.mockReturnValue(true);
+    fireKb(scene, 'keydown-LEFT');
+    fireKb(scene, 'keydown-RIGHT');
+    expect(resume.selectGeneration.mock.calls).toEqual([['backup'], ['primary']]);
+    fireKb(scene, 'keydown-UP');
+    fireKb(scene, 'keydown-DOWN');
+    const enter = kbCalls(scene, 'keydown-ENTER').on[0] as (event: Partial<KeyboardEvent>) => void;
+    enter({ repeat: true });
+    enter({ isComposing: true });
+    enter({});
+    expect(resume.confirmSelection).toHaveBeenCalledOnce();
+    expect(resume.moveSelection.mock.calls).toEqual([[-1], [1]]);
+    expect(sceneStart).not.toHaveBeenCalled();
+    fireKb(scene, 'keydown-ESC');
+    expect(resume.hide).toHaveBeenCalledOnce();
     scene.shutdown();
-    for (const ev of ['keydown-UP', 'keydown-DOWN', 'keydown-ENTER']) {
+    expect(resume.destroy).toHaveBeenCalledOnce();
+  });
+
+  it('shutdown 七键 1:1 解绑（同函数同事件名）', () => {
+    scene.shutdown();
+    for (const ev of ['keydown-UP', 'keydown-DOWN', 'keydown-LEFT', 'keydown-RIGHT', 'keydown-ENTER', 'keydown-L', 'keydown-ESC']) {
       const { on, off } = kbCalls(scene, ev);
       expect(off, ev).toHaveLength(1);
       expect(off[0]).toBe(on[0]);
@@ -181,13 +209,81 @@ describe('键盘入口②立国屏 IntroScene', () => {
     expect(sceneClassMock.sceneStart).not.toHaveBeenCalled();
   });
 
-  it('shutdown ENTER 1:1 解绑（同函数同事件名）', () => {
+  it('leaves active IME composition untouched and filters finalized country-name input', () => {
+    const scene = new IntroScene();
+    scene.create();
+    const { node } = (scene as unknown as {
+      countryInputDom: { node: { value: string; addEventListener: KbMock; removeEventListener: KbMock } };
+    }).countryInputDom;
+    const onInput = node.addEventListener.mock.calls.find(([name]) => name === 'input')?.[1];
+    expect(onInput).toBeTypeOf('function');
+    const onEnd = node.addEventListener.mock.calls.find(([name]) => name === 'compositionend')?.[1];
+    expect(onEnd).toBeTypeOf('function');
+    const refresh = vi.spyOn(scene as unknown as { refreshAllVisuals(): void }, 'refreshAllVisuals');
+
+    node.value = '秦chu';
+    onInput({ isComposing: true });
+    expect(node.value).toBe('秦chu');
+    expect(refresh).not.toHaveBeenCalled();
+
+    node.value = '秦楚x';
+    onEnd({ type: 'compositionend' });
+    expect(node.value).toBe('秦楚');
+    expect(refresh).toHaveBeenCalledOnce();
+
+    node.value = '秦楚x';
+    onInput({ isComposing: false });
+    expect(node.value).toBe('秦楚');
+    scene.shutdown();
+    expect(node.removeEventListener).toHaveBeenCalledWith('input', onInput);
+    expect(node.removeEventListener).toHaveBeenCalledWith('compositionend', onEnd);
+  });
+
+  it('composition Enter does not start a game; ordinary Enter still confirms the finished name', () => {
+    const scene = new IntroScene();
+    scene.create();
+    const inner = scene as unknown as {
+      countryInputDom: { node: { value: string } };
+      selectIdentity: (id: string) => void;
+    };
+    inner.countryInputDom.node.value = '大夏';
+    inner.selectIdentity('lord_minor');
+
+    const enter = kbCalls(scene, 'keydown-ENTER').on[0] as (event: Partial<KeyboardEvent>) => void;
+    enter({ isComposing: true, keyCode: 13 });
+    expect(sceneStart).not.toHaveBeenCalled();
+    expect(registryStore.get(REGISTRY_KEYS.introDone)).toBeUndefined();
+    enter({ isComposing: false, keyCode: 13 });
+    expect(sceneStart).toHaveBeenCalledOnce();
+    expect(sceneStart).toHaveBeenCalledWith('GameScene');
+  });
+
+  it('输入法选词期间不切身份，普通上下键循环选择', () => {
+    const scene = new IntroScene();
+    scene.create();
+    const down = kbCalls(scene, 'keydown-DOWN').on[0] as (event: Partial<KeyboardEvent>) => void;
+    down({ keyCode: 229 });
+    down({ isComposing: true });
+    down({ ctrlKey: true });
+    down({ repeat: true });
+    expect(scene['selectedIdentityId']).toBeNull();
+    fireKb(scene, 'keydown-DOWN');
+    expect(scene['selectedIdentityId']).toBe('lord_minor');
+    fireKb(scene, 'keydown-UP');
+    expect(scene['selectedIdentityId']).toBe('elected_leader');
+    fireKb(scene, 'keydown-DOWN');
+    expect(scene['selectedIdentityId']).toBe('lord_minor');
+  });
+
+  it('shutdown 方向与回车键 1:1 解绑（同函数同事件名）', () => {
     const scene = new IntroScene();
     scene.create();
     scene.shutdown();
-    const { on, off } = kbCalls(scene, 'keydown-ENTER');
-    expect(off).toHaveLength(1);
-    expect(off[0]).toBe(on[0]);
+    for (const key of ['keydown-ENTER', 'keydown-UP', 'keydown-DOWN']) {
+      const { on, off } = kbCalls(scene, key);
+      expect(off).toHaveLength(1);
+      expect(off[0]).toBe(on[0]);
+    }
   });
 });
 
@@ -277,6 +373,19 @@ describe('键盘入口③朝议模态 EventModal', () => {
     trigger('evt_kb_two');
     const kb = scene.input.keyboard as unknown as { on: KbMock };
     (kb.on.mock.calls.find((c: unknown[]) => c[0] === 'keydown-ENTER')![1] as () => void)();
+    expect(store.getPendingEventId()).toBe('evt_kb_two');
+    expect(modal.isVisible()).toBe(true);
+  });
+
+  it('入门说明覆盖时不能误选或误结算下方事件', () => {
+    trigger('evt_kb_two');
+    store.requestPause('tutorial');
+    fireKb(scene, 'keydown-ONE');
+    expect(modal['keyboardChoiceIdx']).toBeNull();
+    store.releasePause('tutorial');
+    fireKb(scene, 'keydown-ONE');
+    store.requestPause('tutorial');
+    fireKb(scene, 'keydown-ENTER');
     expect(store.getPendingEventId()).toBe('evt_kb_two');
     expect(modal.isVisible()).toBe(true);
   });

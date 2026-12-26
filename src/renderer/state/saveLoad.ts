@@ -1,11 +1,12 @@
 import type { GameState, GameStore } from './gameStore';
-import { DEFAULT_MAP_SIZE } from './gameStore';
+import { SETTLEMENT_DEFS } from '../data/settlements';
+import type { SettlementState, SettlementId } from '../data/settlements';
 import type { ResourceId } from '../data/resourceRegistry';
 import type { BuildingInstance, BuildingStatus, BuildingTier, ModifierInstance, NpcCountryState, WarStatus } from '../data/schema';
 import { makeInitialNpcStates } from '../data/npcCountries';
 import type { WorldMap, MapTile, ResourceNode } from '../data/mapSchema';
 import { isValidTerrain, isValidResourceNodeKind } from '../data/mapSchema';
-import { generateMap } from './mapGen';
+import { DEFAULT_MAP_SIZE, generateMap } from './mapGen';
 import type { PopulationClasses, ConversionOrder, PopulationClass } from '../data/populationClass';
 import { createDefaultPopulation, POPULATION_CLASSES } from '../data/populationClass';
 import { type FactionState, createFactionState } from './factionSystem';
@@ -16,11 +17,19 @@ import { clampSentiment } from './publicSentiment';
 import { WARINESS_BASELINE, clampWariness } from './wariness';
 import type { RelicSite } from './relicSystem';
 import { JIT_HINTS } from '../data/jitHints';
+import { readFounding, type SaveMeta, type SaveSlotPreview, type SaveSource, type SaveWriteResult } from '../../shared/saveMeta';
+import type { SaveExportResult } from '../../shared/saveExportResult';
+import type { SaveImportResult } from '../../shared/saveImportResult';
+import { isValidTradeRoute } from './tradeRouteSystem';
+import { validateModifierInstance } from '../data/modifierValidator';
+import { MAX_CALENDAR_DAY } from './calendar';
 
-export const SAVE_SCHEMA_VERSION = 9;
+export type { SaveMeta } from '../../shared/saveMeta';
+
+export const SAVE_SCHEMA_VERSION = 13;
 
 /** c919-04 TODO①：currentDay 存档上界——沙盒长期基准 HORIZON_DAYS=720 的 5 倍护栏；损坏档拒载。 */
-export const MAX_SAVE_CURRENT_DAY = 3600;
+export const MAX_SAVE_CURRENT_DAY = MAX_CALENDAR_DAY;
 
 export class SaveLoadError extends Error {
   constructor(message: string) {
@@ -33,6 +42,9 @@ export interface SerializedSave {
   schemaVersion: number;
   savedAt: number;
   state: {
+    settlements?: (Omit<SettlementState, 'worldMap'> & { worldMap: WorldMap & { roadsRle?: number[][] } })[];
+    activeSettlementId?: SettlementId;
+    tradeRoutes?: GameState['tradeRoutes'];
     resources: Partial<Record<ResourceId, number>>;
     buildings: BuildingInstance[];
     policies: { id: string; adopted: boolean }[];
@@ -50,7 +62,7 @@ export interface SerializedSave {
     currentDay: number;
     rngSeed: number;
     speed: 0 | 1 | 2 | 3;
-    worldMap?: WorldMap;
+    worldMap?: WorldMap & { roadsRle?: number[][] };
     /** v0.9：面板折叠态。旧存档没此字段时 deserialize 会兜底为 {left:false, right:false} */
     panelCollapsed?: { left: boolean; right: boolean };
     /** v1.0 #2：已完成的 decree id 列表。旧存档没此字段时 deserialize 兜底为 []（链路 decree 视为未解锁） */
@@ -85,8 +97,10 @@ export interface SerializedSave {
     crisisRecoverDays?: number;
     /** Phase1 模式（旧存档缺则兜底 'sandbox'） */
     mode?: 'sandbox' | 'story';
+    founding?: GameState['founding'];
     /** Phase1 人口增长小数残差（旧存档缺则兜底 0） */
     populationCarry?: number;
+    populationTrend?: GameState['populationTrend'];
     /** §7 危机次数（防刷递增） */
     crisisCount?: number;
     /** §7 附庸于哪个 NPC（null=独立） */
@@ -195,6 +209,36 @@ const migrations: Partial<Record<number, MigrationFn>> = {
     data.schemaVersion = 9;
     return data;
   },
+  9: (blob) => {
+    // M1-B: blueprint is a new status; existing buildings retain their exact state.
+    const data = blob as { schemaVersion: number };
+    data.schemaVersion = 10;
+    return data;
+  },
+  10: (blob) => {
+    const data = blob as { schemaVersion: number };
+    // Absent roads are the empty layer, preserving every legacy map tile.
+    data.schemaVersion = 11;
+    return data;
+  },
+  11: (blob) => {
+    const data = blob as { schemaVersion: number; state: Record<string, unknown> };
+    if (data.state && typeof data.state === 'object') {
+      const s = data.state;
+      s['settlements'] = [{ id: 'capital', name: SETTLEMENT_DEFS.capital.name, biome: 'heartland', unlocked: true,
+        worldMap: s['worldMap'], buildings: s['buildings'] ?? [], localStockpile: {},
+        productionCarry: s['productionCarry'] ?? {}, populationCarry: s['populationCarry'] ?? 0 }];
+      s['activeSettlementId'] = 'capital';
+    }
+    data.schemaVersion = 12;
+    return data;
+  },
+  12: (blob) => {
+    const data = blob as { schemaVersion: number; state: Record<string, unknown> };
+    if (data.state && typeof data.state === 'object') data.state['tradeRoutes'] = [];
+    data.schemaVersion = 13;
+    return data;
+  },
 };
 
 function runMigrations(blob: unknown, fromVersion: number): unknown {
@@ -300,10 +344,50 @@ function validateWorldMap(raw: unknown): WorldMap {
       remaining: rec['remaining'] as number,
     });
   }
-  return { width, height, tiles, resourceNodes, seed: wm['seed'] as number };
+  const roads: number[] = [];
+  if (wm['roadsRle'] !== undefined) {
+    if (!Array.isArray(wm['roadsRle'])) throw new SaveLoadError('[saveLoad] worldMap.roadsRle must be an array');
+    for (const run of wm['roadsRle']) {
+      if (!Array.isArray(run) || run.length !== 2 || ![0, 1, 2].includes(run[0])
+        || !Number.isSafeInteger(run[1]) || run[1] <= 0 || run[1] > width * height - roads.length) {
+        throw new SaveLoadError('[saveLoad] worldMap.roadsRle has an invalid run');
+      }
+      for (let i = 0; i < run[1]; i++) roads.push(run[0]);
+    }
+    if (roads.length !== width * height) throw new SaveLoadError('[saveLoad] worldMap.roadsRle length mismatch');
+  } else if (wm['roads'] !== undefined) {
+    if (!Array.isArray(wm['roads']) || wm['roads'].length !== width * height) {
+      throw new SaveLoadError('[saveLoad] worldMap.roads is malformed');
+    }
+    for (let i = 0; i < width * height; i++) {
+      const value = wm['roads'][i];
+      if (value !== 0 && value !== 1 && value !== 2) throw new SaveLoadError('[saveLoad] worldMap.roads is malformed');
+      roads.push(value);
+    }
+  } else {
+    roads.length = width * height;
+    roads.fill(0);
+  }
+  return { width, height, tiles, resourceNodes, roads, seed: wm['seed'] as number };
 }
 
-export function serialize(state: Readonly<GameState>): SerializedSave {
+function serializeMap(map: WorldMap): WorldMap & { roadsRle: number[][] } {
+  const { roads, ...base } = map;
+  const cells = roads ?? new Array<number>(map.width * map.height).fill(0);
+  if (cells.length !== map.width * map.height) {
+    throw new SaveLoadError('[saveLoad] worldMap.roads is malformed');
+  }
+  const roadsRle: number[][] = [];
+  for (const value of cells) {
+    if (value !== 0 && value !== 1 && value !== 2) throw new SaveLoadError('[saveLoad] worldMap.roads is malformed');
+    const last = roadsRle[roadsRle.length - 1];
+    if (last && last[0] === value) last[1] = (last[1] ?? 0) + 1;
+    else roadsRle.push([value, 1]);
+  }
+  return { ...base, roadsRle };
+}
+
+export function serialize(state: Readonly<GameState>, savedAt: number = Date.now()): SerializedSave {
   // c1006-02（c1004-20 三选·推荐组合②）：存档前全资源 isFinite 终检——
   // 非 finite 记 warn（最终防线：保证落盘档干净；定位弱于 catch 处，属双保险位）。
   for (const [k, v] of Object.entries(state.resources)) {
@@ -311,8 +395,22 @@ export function serialize(state: Readonly<GameState>): SerializedSave {
   }
   return {
     schemaVersion: SAVE_SCHEMA_VERSION,
-    savedAt: Date.now(),
+    savedAt,
     state: {
+      settlements: (state.settlements?.length ? state.settlements : [{
+        id: 'capital' as const, name: SETTLEMENT_DEFS.capital.name, biome: 'heartland' as const, unlocked: true,
+        worldMap: state.worldMap, buildings: state.buildings, localStockpile: {},
+        productionCarry: state.productionCarry ?? {}, populationCarry: state.populationCarry,
+      }]).map(settlement => ({ ...settlement,
+        ...(settlement.id === 'capital' ? { localStockpile: state.resources, populationCarry: state.populationCarry ?? 0 } : {}),
+        ...(settlement.id === (state.activeSettlementId ?? 'capital') ? {
+          buildings: state.buildings, productionCarry: state.productionCarry ?? {},
+        } : {}),
+        worldMap: serializeMap(settlement.id === (state.activeSettlementId ?? 'capital')
+          ? state.worldMap : settlement.worldMap),
+      })),
+      activeSettlementId: state.activeSettlementId ?? 'capital',
+      tradeRoutes: structuredClone(state.tradeRoutes ?? []),
       resources: state.resources,
       buildings: state.buildings,
       policies: state.policies,
@@ -321,7 +419,7 @@ export function serialize(state: Readonly<GameState>): SerializedSave {
       eventHistory: state.eventHistory,
       pendingEventId: state.pendingEventId,
       pendingEventDayStart: state.pendingEventDayStart,
-      productionCarry: state.productionCarry,
+      productionCarry: state.productionCarry ?? {},
       tutorialStepId: state.tutorialStepId,
       seenJitHints: state.seenJitHints,
       lastEventDay: state.lastEventDay,
@@ -330,7 +428,7 @@ export function serialize(state: Readonly<GameState>): SerializedSave {
       currentDay: state.currentDay,
       rngSeed: state.rngSeed,
       speed: state.speed,
-      worldMap: state.worldMap,
+      worldMap: serializeMap(state.worldMap),
       panelCollapsed: state.panelCollapsed,
       completedDecreeIds: state.completedDecreeIds,
       npcCountries: state.npcCountries,
@@ -352,7 +450,9 @@ export function serialize(state: Readonly<GameState>): SerializedSave {
       crisisActive: state.crisisActive,
       crisisRecoverDays: state.crisisRecoverDays,
       mode: state.mode,
+      ...(state.founding && { founding: { ...state.founding } }),
       populationCarry: state.populationCarry,
+      ...(state.populationTrend?.day === state.currentDay ? { populationTrend: { ...state.populationTrend } } : {}),
       crisisCount: state.crisisCount,
       vassalOf: state.vassalOf,
       storyFlags: state.storyFlags ? {
@@ -378,7 +478,36 @@ export function serialize(state: Readonly<GameState>): SerializedSave {
   };
 }
 
-export function deserialize(blob: unknown): GameState {
+// Loading, backup rotation, export and import must agree on what the next game
+// tick can consume. Missing legacy fields get defaults, malformed ledgers do not.
+function validateSimulationLists(s: SerializedSave['state']): void {
+  if (s.eventHistory !== undefined && (!Array.isArray(s.eventHistory)
+    || s.eventHistory.some(event => typeof event !== 'string'))) {
+    throw new SaveLoadError('[saveLoad] eventHistory must be an array of strings');
+  }
+  if (s.policies !== undefined && (!Array.isArray(s.policies)
+    || s.policies.some(p => !p || typeof p.id !== 'string' || typeof p.adopted !== 'boolean'))) {
+    throw new SaveLoadError('[saveLoad] policies must contain valid policy records');
+  }
+  if (s.activeDecrees !== undefined && (!Array.isArray(s.activeDecrees)
+    || s.activeDecrees.some(d => !d || typeof d.id !== 'string'
+      || !Number.isInteger(d.currentStage) || d.currentStage < 0
+      || !Number.isInteger(d.daysElapsed) || d.daysElapsed < 0))) {
+    throw new SaveLoadError('[saveLoad] activeDecrees must contain valid progress records');
+  }
+  if (s.activeModifiers !== undefined) {
+    if (!Array.isArray(s.activeModifiers)) throw new SaveLoadError('[saveLoad] activeModifiers must be an array');
+    for (const [i, modifier] of s.activeModifiers.entries()) {
+      try {
+        validateModifierInstance(modifier);
+      } catch {
+        throw new SaveLoadError(`[saveLoad] activeModifiers[${i}] has invalid effects`);
+      }
+    }
+  }
+}
+
+export function deserialize(blob: unknown, report?: { usedTownCopy: boolean }): GameState {
   if (typeof blob !== 'object' || blob === null) {
     throw new SaveLoadError('[saveLoad] Save data must be a non-null object');
   }
@@ -387,7 +516,7 @@ export function deserialize(blob: unknown): GameState {
     throw new SaveLoadError('[saveLoad] Save data missing schemaVersion field');
   }
   const schemaVersion = raw['schemaVersion'] as number;
-  if (typeof schemaVersion !== 'number') {
+  if (typeof schemaVersion !== 'number' || !Number.isFinite(schemaVersion)) {
     throw new SaveLoadError('[saveLoad] schemaVersion must be a number');
   }
   if (schemaVersion > SAVE_SCHEMA_VERSION) {
@@ -402,7 +531,7 @@ export function deserialize(blob: unknown): GameState {
   }
 
   const data = migrated as { schemaVersion: number; state: SerializedSave['state'] };
-  if (typeof data.state !== 'object' || data.state === null) {
+  if (typeof data.state !== 'object' || data.state === null || Array.isArray(data.state)) {
     // 020c：缺 state 不再裸抛 TypeError，统一 SaveLoadError 通道
     throw new SaveLoadError('[saveLoad] Save data missing state field');
   }
@@ -422,6 +551,8 @@ export function deserialize(blob: unknown): GameState {
     }
   }
 
+  validateSimulationLists(s);
+
   // clamp speed to the literal union 0|1|2|3; a corrupted save shouldn't be able to
   // smuggle in 99 or -1 and crash downstream code that assumes the union.
   const rawSpeed = s.speed;
@@ -431,26 +562,42 @@ export function deserialize(blob: unknown): GameState {
 
   const rngSeed = typeof s.rngSeed === 'number' && Number.isFinite(s.rngSeed) ? s.rngSeed : 12345;
 
-  // worldMap: validate shape if present; regenerate from rngSeed for legacy saves missing the field
+  // v12+ keeps the active map/buildings and national treasury twice. If a
+  // top-level copy is absent, use its validated town record. Never substitute
+  // a newly seeded map or empty stock when a complete copy survives.
+  const towns = schemaVersion >= 12 && Array.isArray(s.settlements) ? s.settlements : undefined;
+  if (schemaVersion >= 12 && s.activeSettlementId != null && !towns) {
+    throw new SaveLoadError('[saveLoad] activeSettlementId requires settlement records');
+  }
+  if (towns && towns.length > 1 && s.activeSettlementId == null) {
+    throw new SaveLoadError('[saveLoad] activeSettlementId is missing for multiple settlements');
+  }
+  const currentTown = towns?.find(town => town?.id === (s.activeSettlementId ?? 'capital'));
+  const treasury = towns?.find(town => town?.id === 'capital')?.localStockpile;
+  const mapSource = s.worldMap ?? currentTown?.worldMap;
   let worldMap: WorldMap;
-  if (s.worldMap === undefined || s.worldMap === null) {
+  if (mapSource == null) {
+    if (currentTown) throw new SaveLoadError('[saveLoad] missing active settlement worldMap');
     worldMap = generateMap({ width: DEFAULT_MAP_SIZE, height: DEFAULT_MAP_SIZE, seed: rngSeed });
+    worldMap.roads = new Array<number>(worldMap.width * worldMap.height).fill(0);
   } else {
-    worldMap = validateWorldMap(s.worldMap);
+    worldMap = validateWorldMap(mapSource);
   }
 
   // Slice G hardening：buildings 必走 shape 校验（损坏 status/tier 会让 productionTick 静默不产出）
-  const buildings = s.buildings === undefined ? [] : validateBuildingsArray(s.buildings);
+  const buildingSource = s.buildings === undefined ? currentTown?.buildings : s.buildings;
+  const buildings = buildingSource === undefined && !currentTown ? [] : validateBuildingsArray(buildingSource);
 
   // p911r-40：resources shape 校验——必须是「有限数值」记录，异常统一 SaveLoadError
-  const rawResources = (s.resources ?? {}) as Record<string, unknown>;
+  const stored = (s.resources ?? treasury ?? {}) as Record<string, unknown>;
   if (
-    typeof rawResources !== 'object' ||
-    Array.isArray(rawResources) ||
-    !Object.values(rawResources).every(v => typeof v === 'number' && Number.isFinite(v))
+    typeof stored !== 'object' ||
+    Array.isArray(stored) ||
+    !Object.values(stored).every(v => typeof v === 'number' && Number.isFinite(v))
   ) {
     throw new SaveLoadError('[saveLoad] resources must be a record of finite numbers');
   }
+  const rawResources = { ...stored } as GameState['resources'];
   // c1006-02（案②，主班 2026-10-06 拍板）：负库存历史档钳 0——照 constructionProgress
   // p911r-40 双段式先例（先 finite throw 后负值钳）。现行写路径不产负库存 ⇒ 钳制只服务
   // 历史遗物档（非法态归零即合法态）；一次性 console.warn 留观测（c1004-02 同味）。
@@ -479,7 +626,11 @@ export function deserialize(blob: unknown): GameState {
       `[saveLoad] currentDay out of range: ${String(s.currentDay)} (allowed 0..${MAX_SAVE_CURRENT_DAY})`,
     );
   }
+  const founding = readFounding(s.founding);
   const gameState: GameState = {
+    settlements: [],
+    activeSettlementId: s.activeSettlementId ?? 'capital',
+    tradeRoutes: [],
     resources: rawResources as GameState['resources'],
     buildings,
     policies: s.policies ?? [],
@@ -506,7 +657,7 @@ export function deserialize(blob: unknown): GameState {
     lastPlayerActionDay: typeof s.lastPlayerActionDay === 'number'
       ? Math.max(0, Math.min(s.lastPlayerActionDay, rawCurrentDay))
       : rawCurrentDay,
-    lastSeenTimestamp: s.lastSeenTimestamp ?? 0,
+    lastSeenTimestamp: Math.max(0, finiteNum(s.lastSeenTimestamp, 0)),
     currentDay: rawCurrentDay,
     rngSeed,
     speed,
@@ -576,6 +727,7 @@ export function deserialize(blob: unknown): GameState {
     crisisRecoverDays: Math.max(0, Math.floor(finiteNum(s.crisisRecoverDays, 0))),
     // Phase1 模式（旧存档无 → sandbox）
     mode: s.mode === 'story' ? 'story' : 'sandbox',
+    ...(founding && { founding }),
     // Phase1 人口增长残差（旧存档无 → 0）
     populationCarry: finiteNum(s.populationCarry, 0),
     // §7 危机次数 / 附庸
@@ -584,7 +736,7 @@ export function deserialize(blob: unknown): GameState {
     // Phase2 故事 storyFlags（仅 story 存档有；sandbox → null）
     storyFlags: deserializeStoryFlags(s.storyFlags, s.mode === 'story', finiteNum(s.currentDay, 0)),
     // B-0 人口阶层（旧存档无 → 全归 farmer）
-    populationClasses: deserializePopulationClasses(s.populationClasses, s.resources?.['people'] ?? 0),
+    populationClasses: deserializePopulationClasses(s.populationClasses, rawResources['people'] ?? 0),
     conversionQueue: deserializeConversionQueue(s.conversionQueue),
     grainNegativeDays: Math.max(0, Math.floor(finiteNum(s.grainNegativeDays, 0))),
     factionState: deserializeFactionState(s.factionState),
@@ -599,7 +751,83 @@ export function deserialize(blob: unknown): GameState {
     activeExpeditions: deserializeActiveExpeditions(s.activeExpeditions),
     defenseAlerts: Array.isArray(s.defenseAlerts) ? s.defenseAlerts.map(a => ({ ...a })) : [],
   };
+  // 旧档、过期或损坏的当日提示不影响实际人口和增长余数。
+  const trend = s.populationTrend;
+  if (trend && trend.day === gameState.currentDay && trend.day > 0 &&
+      Number.isFinite(trend.rawNet) && Math.abs(trend.rawNet) <= 9999 &&
+      ((trend.reason === 'grow' && trend.rawNet >= 0) ||
+       (trend.reason === 'overflow' && trend.rawNet < 0) ||
+       ((trend.reason === 'cap' || trend.reason === 'idle') && trend.rawNet === 0))) {
+    gameState.populationTrend = { day: trend.day, reason: trend.reason, rawNet: trend.rawNet };
+  }
+  const rawSettlements = s.settlements ?? [{ id: 'capital', name: SETTLEMENT_DEFS.capital.name, biome: 'heartland' as const, unlocked: true, worldMap, buildings, localStockpile: {}, productionCarry: gameState.productionCarry, populationCarry: gameState.populationCarry }];
+  if (!Array.isArray(rawSettlements) || rawSettlements.length === 0) {
+    throw new SaveLoadError('[saveLoad] settlements must be a non-empty array');
+  }
+  const ids = new Set<string>();
+  gameState.settlements = rawSettlements.map(rawSettlement => {
+    if (!rawSettlement || typeof rawSettlement !== 'object') {
+      throw new SaveLoadError('[saveLoad] settlement must be an object');
+    }
+    const settlement = rawSettlement;
+    if (typeof settlement.id !== 'string' || !Object.prototype.hasOwnProperty.call(SETTLEMENT_DEFS, settlement.id) || ids.has(settlement.id)
+      || typeof settlement.name !== 'string' || typeof settlement.unlocked !== 'boolean'
+      || settlement.biome !== SETTLEMENT_DEFS[settlement.id].biome) {
+      throw new SaveLoadError('[saveLoad] settlement identity is malformed');
+    }
+    ids.add(settlement.id);
+    for (const [record, nonNegative] of [[settlement.localStockpile, true], [settlement.productionCarry, false]] as const) {
+      if (!record || typeof record !== 'object' || Array.isArray(record)
+        || !Object.values(record).every(v => typeof v === 'number' && Number.isFinite(v) && (!nonNegative || v >= 0))) {
+        throw new SaveLoadError('[saveLoad] settlement stockpile/carry must contain finite numbers (stockpile must be non-negative)');
+      }
+    }
+    if (settlement.populationCarry !== undefined &&
+      (typeof settlement.populationCarry !== 'number' || !Number.isFinite(settlement.populationCarry)
+        || settlement.populationCarry < 0)) {
+      throw new SaveLoadError('[saveLoad] settlement populationCarry is malformed');
+    }
+    const active = settlement.id === gameState.activeSettlementId;
+    const settlementMap = active && (schemaVersion < 12 || mapSource === settlement.worldMap)
+      ? worldMap : validateWorldMap(settlement.worldMap);
+    const settlementBuildings = active && buildingSource === settlement.buildings
+      ? buildings : validateBuildingsArray(settlement.buildings);
+    // Preserve the existing top-level editing API while validating both serialized copies.
+    return { ...settlement,
+      worldMap: active ? worldMap : settlementMap,
+      buildings: active ? buildings : settlementBuildings,
+      localStockpile: settlement.id === 'capital' ? gameState.resources : { ...settlement.localStockpile }, productionCarry: { ...settlement.productionCarry },
+    };
+  });
+  const capital = gameState.settlements.find(settlement => settlement.id === 'capital');
+  if (!capital?.unlocked) throw new SaveLoadError('[saveLoad] capital must exist and be unlocked');
+  const active = gameState.settlements.find(settlement => settlement.id === gameState.activeSettlementId);
+  if (!active || !active.unlocked) throw new SaveLoadError('[saveLoad] activeSettlementId must select an unlocked settlement');
+  gameState.worldMap = active.worldMap;
+  gameState.buildings = active.buildings;
+  gameState.productionCarry = active.productionCarry;
+  gameState.populationCarry = capital.populationCarry ?? gameState.populationCarry;
+  gameState.tradeRoutes = deserializeTradeRoutes(s.tradeRoutes, gameState.settlements);
+  if (report) report.usedTownCopy = !!currentTown &&
+    (s.resources == null || s.worldMap == null || s.buildings === undefined);
   return gameState;
+}
+
+/** Cargo is escrowed at departure: preserve it exactly and never silently drop a broken route. */
+function deserializeTradeRoutes(raw: unknown, settlements: SettlementState[]): GameState['tradeRoutes'] {
+  if (!Array.isArray(raw)) throw new SaveLoadError('[saveLoad] tradeRoutes must be an array');
+  const ids = new Set<string>();
+  return raw.map((route: unknown, index) => {
+    if (!isValidTradeRoute(route)) {
+      throw new SaveLoadError(`[saveLoad] tradeRoutes[${index}] is malformed`);
+    }
+    if (ids.has(route.id)) throw new SaveLoadError(`[saveLoad] tradeRoutes[${index}] has a duplicate id`);
+    ids.add(route.id);
+    if (![route.fromId, route.toId].every(id => settlements.some(s => s.id === id && s.unlocked))) {
+      throw new SaveLoadError(`[saveLoad] tradeRoutes[${index}] must reference unlocked settlements`);
+    }
+    return structuredClone(route);
+  });
 }
 
 /** 反序列化 storyFlags：sandbox 存档或缺省 → null；story 存档逐字段兜底 clamp。
@@ -784,7 +1012,7 @@ function validateNpcCountriesArray(arr: unknown): NpcCountryState[] {
   return out.length > 0 ? out : makeInitialNpcStates();
 }
 
-const VALID_BUILDING_STATUS = new Set<BuildingStatus>(['idle', 'constructing', 'working', 'paused', 'derelict']);
+const VALID_BUILDING_STATUS = new Set<BuildingStatus>(['blueprint', 'idle', 'constructing', 'working', 'paused', 'derelict']);
 const VALID_BUILDING_TIER = new Set<BuildingTier>([1, 2, 3, 4]);
 
 /**
@@ -838,6 +1066,9 @@ function validateBuildingsArray(raw: unknown): BuildingInstance[] {
       }
       upgradingTo = rec['upgradingTo'];
     }
+    if (rec['status'] === 'blueprint' && (rawProgress !== 0 || upgradingTo !== undefined)) {
+      throw new SaveLoadError(`[saveLoad] buildings[${i}] blueprint must have zero progress and no upgrade target`);
+    }
     out.push({
       defId: rec['defId'],
       position: { x: px as number, y: py as number },
@@ -862,32 +1093,53 @@ export function validateSlot(slot: string): void {
 }
 
 type ColonyApiShape = {
-  saveGame(slot: string, json: string): Promise<boolean>;
+  saveGame(slot: string, json: string, revision?: string): Promise<SaveWriteResult>;
+  previewSaveSlot?(slot: string): Promise<SaveSlotPreview>;
+  readSaveGeneration?(slot: string, source: SaveSource, hash: string): Promise<string | null>;
   loadGame(slot: string): Promise<string | null>;
   /** c1006-08：坏档只读回退通道（preload 未更新形态下可选） */
   loadGameBak?(slot: string): Promise<string | null>;
   getSaveMeta(slot: string): Promise<SaveMeta | null>;
+  exportSave(slot: string): Promise<SaveExportResult>;
+  importSave(slot: string): Promise<SaveImportResult>;
 };
 
-export interface SaveMeta {
-  slot: string;
-  savedAt: number;
-  currentDay: number | null;
-}
-
 function getColonyApi(): ColonyApiShape {
-  return (window as unknown as { colonyApi: ColonyApiShape }).colonyApi;
+  return (globalThis as unknown as { window: { colonyApi: ColonyApiShape } }).window.colonyApi;
 }
 
-export async function saveToSlot(slot: string, store: GameStore): Promise<void> {
+export class SavePreviewChanged extends SaveLoadError {
+  constructor() { super('槽位内容已变化，未执行操作。请核对刷新后的进度。'); }
+}
+
+/** 旧 preload 仍走基本列表和原有读档回退，不用未经校验的版本号。 */
+export function previewSlot(slot: string): Promise<SaveSlotPreview> | undefined {
   validateSlot(slot);
-  store.setLastSeenNow();
+  const api = getColonyApi();
+  return api.previewSaveSlot?.(slot);
+}
+
+export async function loadPreviewedGeneration(slot: string, source: SaveSource, hash: string): Promise<GameState> {
+  validateSlot(slot);
+  const api = getColonyApi();
+  if (!api.readSaveGeneration) throw new SaveLoadError('当前环境不支持版本读取，请重新启动游戏');
+  const raw = await api.readSaveGeneration(slot, source, hash);
+  if (raw === null) throw new SavePreviewChanged();
+  return deserialize(JSON.parse(raw));
+}
+
+export async function saveToSlot(slot: string, store: GameStore, revision?: string): Promise<void> {
+  validateSlot(slot);
+  const json = store.captureSaveJson(Date.now());
   // c922-103：写档链路与读档链路语义对齐——主进程 saveGame 返回 false 即写盘未成功，
   // 原先整行丢弃返回值会让保存失败静默；统一走 SaveLoadError 通道（消息含槽位名）。
-  const written = await getColonyApi().saveGame(slot, JSON.stringify(serialize(store.getState())));
+  const api = getColonyApi();
+  const written = revision === undefined ? await api.saveGame(slot, json) : await api.saveGame(slot, json, revision);
+  if (written === 'changed') throw new SavePreviewChanged();
   if (written === false) {
     throw new SaveLoadError(`[saveLoad] Save to slot "${slot}" failed: storage layer wrote nothing`);
   }
+  store.setLastSeenNow();
 }
 
 // c1006-08（坏档只读回退·保守形态）：读前一代 .bak 并走同一 deserialize 解析链。
@@ -926,4 +1178,16 @@ export async function loadFromSlot(slot: string): Promise<GameState | null> {
 export async function getSaveMeta(slot: string): Promise<SaveMeta | null> {
   validateSlot(slot);
   return getColonyApi().getSaveMeta(slot);
+}
+
+/** Export an on-disk snapshot without changing the active game or slot. */
+export async function exportSaveFromSlot(slot: string): Promise<SaveExportResult> {
+  validateSlot(slot);
+  return getColonyApi().exportSave(slot);
+}
+
+/** Import into an empty on-disk slot without loading or changing the active game. */
+export async function importSaveToSlot(slot: string): Promise<SaveImportResult> {
+  validateSlot(slot);
+  return getColonyApi().importSave(slot);
 }

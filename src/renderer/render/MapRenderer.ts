@@ -1,20 +1,43 @@
 import Phaser from 'phaser';
+import { AmbientTrafficLayer } from './AmbientTrafficLayer';
+import { CopperForgeLayer } from './CopperForgeLayer';
+import { ensureRoadAtlas, ROAD_ATLAS, ROAD_DIRS } from './roadAtlas';
+import { bakeGroundTexture } from './groundTexture';
+import type { RoadCell } from '../state/roadPath';
 import { MASK_FILL_WHITE } from '../../shared/visualConstants';
 import type { WorldMapAccessor } from '../state/worldMap';
 import type { BuildingInstance } from '../data/schema';
-import { getBuildingDef } from '../data/buildingRegistry';
+import { BUILDING_REGISTRY, getBuildingDef } from '../data/buildingRegistry';
+import { computeAdjacencyMul, type BuildingProductionDetail } from '../state/productionSystem';
+import { computeTerrainOutputMul, meetsTerrainPlacement } from '../state/terrainOutput';
+import { formatRate } from '../state/productionSystem';
+import { ROAD_STATUS_LABELS, type BuildingLogistics } from '../state/roadNetwork';
+import { RESOURCE_LABEL } from '../data/resourceRegistry';
+import { getEleganceSource, footprintDistance } from '../state/eleganceSystem';
+import { isHousing } from '../state/housingEvolution';
+
 import { COLORS, COLORS_HEX, UI } from '../../shared/palette';
-import { terrainColor, resourceNodeColor, TILE_SIZE, NODE_MARKER_INSET } from './mapColors';
+import { terrainColor, resourceNodeColor, resourceNodePoints, TILE_SIZE, NODE_MARKER_INSET } from './mapColors';
 import { getBuildingSigil } from './buildingSigils';
 import { getBuildingAnchor } from './buildingAnchorOverrides';
+import { wallDepthCrop, type HouseXY } from './wallDepthCrop';
 import { ISO_TILE_W, ISO_TILE_H, gridToIso, gridCenterToIso, isoToGridF } from './iso';
 import { readScroll, readZoom } from './viewportMath';
-import { MAP_ZOOM_MAX } from './cameraMath';
+import { MAP_ZOOM_MAX, type Rect } from './cameraMath';
 import { fitZoomFor, coverZoomFor, closeZoomFor, clampScrollFor, scrollForZoomAtAnchor, clampZoom } from './cameraMath';
-import { worldRectForMask, worldToGridCell } from './viewportMath';
-import { SCATTER_BY_TERRAIN, RIVER_EDGE, SCATTER_KEY_PREFIX, type ScatterSlot } from '../data/scatterConfig';
+import { fitMapCaption, worldRectForMask, worldToGridCell } from './viewportMath';
+import { ALL_SCATTER_IDS, SCATTER_BY_TERRAIN, RIVER_EDGE, SCATTER_KEY_PREFIX, type ScatterSlot } from '../data/scatterConfig';
 import { createRng, type RngHandle } from '../state/rng';
+import { bankProfile, terrainRelief, surfaceStyle, TERRAIN_NEIGHBORS, visualNoise, waterStreak, FIELD_IDS, FIELD_COLORS, fieldRows, wallContact, wallNeighborPairs, type GroundPoint } from './terrainDetail';
+import { findRiverBends, bendShoulder, highlandFacets } from './mapMasses';
 import { SMOKE_BUILDING_IDS, MARKET_BUILDING_IDS, FARM_BUILDING_IDS, FARM_SEASON_TINTS, SMOKE_TEX_KEY, SPARKLE_TEX_KEY } from './buildingAnims';
+
+// Current WebPs: transparent pixels below the painted contact, out of 1024.
+const LAND_PLANT_BOTTOM_PAD: Readonly<Partial<Record<string, number>>> = {
+  tree_locust: 56, tree_mulberry: 101, tree_pine: 41, tree_willow: 43, bush_shrub: 87,
+};
+
+const TERRAIN_PREFERENCE_IDS = new Set(['bld_farm', 'bld_hemp_field', 'bld_mulberry_grove', 'bld_woodcutter', 'bld_quarry', 'bld_water_mill', 'bld_tin_mine']);
 
 /** v0.9：左右面板折叠时只露 28px 竖条；recompute 视口要靠它 */
 export const PANEL_COLLAPSED_WIDTH = 28;
@@ -23,6 +46,7 @@ export const PANEL_COLLAPSED_WIDTH = 28;
  *  随地图/视口大小动态变化），不是 MAP_ZOOM_MIN——后者只作为 ZoomControl 的名义参考，UI 实际锁止取
  *  getMinZoom()。中间档由 ZOOM_STEP 控制。 */
 export { MAP_ZOOM_MIN, MAP_ZOOM_MAX } from './cameraMath';
+export interface MapCameraView { x: number; y: number; zoom: number; fitAll: boolean }
 /** v2：缩放每档乘法因子（放大 ×、缩小 ÷）。适配 fit≈0.1 的小 zoom 量级——加法步进会一步越界。 */
 export const MAP_ZOOM_STEP_FACTOR = 1.2;
 /** v4：近景放大上限的参数——最大放大时屏幕大约容纳 BUILDINGS_ON_SCREEN_TARGET 栋平均建筑。
@@ -34,10 +58,18 @@ export const BUILDINGS_ON_SCREEN_TARGET = 8;
  *  正常建筑 scale≈0.2~0.6，1.5 留足余量又能拦住异常值。 */
 export const MAP_BUILDING_MAX_SCALE = 1.5;
 
+const FINISHED_PAINTED_CONTACT_IDS = new Set([
+  'bld_market', 'bld_water_mill',
+  'bld_bamboo_garden', 'bld_willow_pavilion', 'bld_brewery',
+  'bld_tile_house', 'bld_manor', 'bld_stone_plaza', 'bld_ward_arch',
+  'bld_well', 'bld_academy', 'bld_ancestor_shrine', 'bld_stele_yard',
+]);
+
 /** 折叠态查询接口；MapRenderer 不直接耦合 GameStore，由 GameScene 注入 */
 export interface PanelLayoutSource {
   isLeftCollapsed(): boolean;
   isRightCollapsed(): boolean;
+  extraTopInset?(): number;
 }
 
 /**
@@ -58,8 +90,40 @@ function jitterColor(c: number, f: number): number {
   return (r << 16) | (g << 8) | b;
 }
 
+interface TerrainDetailChunk {
+  gfx: Phaser.GameObjects.Graphics;
+  bounds: Rect;
+  key?: string;
+  image?: Phaser.GameObjects.Image;
+  used: number;
+}
+
+let nextTerrainDetailKey = 0;
+
+export interface BuildHoverPreview {
+  gridX: number; gridY: number; w: number; h: number; valid: boolean;
+  defId?: string;
+  buildings?: readonly BuildingInstance[];
+  ignoreIndex?: number;
+  farmYield?: { output: number; access: BuildingLogistics };
+}
+
 export class MapRenderer {
+  private roadGfx: Phaser.GameObjects.Graphics | null = null;
+  private roadImages: Phaser.GameObjects.Image[] = [];
+  private scatterCell = new WeakMap<Phaser.GameObjects.Image, {x:number; y:number}>();
+  private roadPreviewGfx: Phaser.GameObjects.Graphics | null = null;
+  private coverageGfx: Phaser.GameObjects.Graphics | null = null;
+  private feedbackTexts: Phaser.GameObjects.Text[] = [];
+  private shortageTexts: Phaser.GameObjects.Text[] = [];
+  private buildPreview: BuildHoverPreview | null = null;
+  private terrainHintGfx: Phaser.GameObjects.Graphics | null = null;
+  private terrainHintKey = '';
   private terrainGfx: Phaser.GameObjects.Graphics | null;
+  private groundSurface: ReturnType<typeof bakeGroundTexture>;
+  private terrainDetailGfx: Phaser.GameObjects.Graphics | null;
+  private terrainDetailChunks: TerrainDetailChunk[] = [];
+  private terrainDetailAccess = 0;
   /** 等距投影：让最左 tile 的 local x = 0（最左点出现在 gy=height-1 行）。constructor 算定。 */
   private isoOffsetX = 0;
   /** 等距地图在屏幕上的菱形包围盒像素尺寸（相机居中/clamp 用）。constructor 算定。 */
@@ -70,6 +134,7 @@ export class MapRenderer {
   private hoverGfx: Phaser.GameObjects.Graphics | null;
   /** Slice H：建筑沙印 Text 对象池 — rerender 时按需复用/扩展，避免每次 destroy+new */
   private sigilTexts: Phaser.GameObjects.Text[] = [];
+  private phaseSigils: Phaser.GameObjects.Text[] = [];
   /** 平行数组：上次每个 sigil text 的 fontPx，用于跳过未变 setFontSize（DeepSeek 二审 perf） */
   private sigilLastFontPx: number[] = [];
   /** 平行数组：上次每个 sigil text 的颜色 hex，用于跳过未变 setColor */
@@ -77,11 +142,15 @@ export class MapRenderer {
   /** v0.9 Pillar 3.2：建筑 sprite 池 — 与 sigilTexts 同 idx 平行，
    *  texture 已加载用 image，否则用 sigil；二者择一显示。 */
   private buildingImages: Phaser.GameObjects.Image[] = [];
+  private wallDepthImages: Phaser.GameObjects.Image[] = [];
   /** W4 散布层：树/石等绝对坐标精灵，一次性烘焙，随 recenter 平移（与建筑精灵同机制）。 */
+  private scatterOccupied = new Set<string>();
+  private scatterTextures: readonly unknown[] = [];
+  private scatterTint: number | undefined;
   private scatterImages: Phaser.GameObjects.Image[] = [];
   /** 地形贴图层（TileSprite + 类型遮罩）：把 plain.webp 等无缝纹理贴到对应地形 tile。
    *  不用当年出畸变的 RenderTexture，改 TileSprite+GeometryMask。每种地形一层。 */
-  private terrainTexLayers: { sprite: Phaser.GameObjects.TileSprite; maskGfx: Phaser.GameObjects.Graphics }[] = [];
+  private terrainTexLayers: { sprite: Phaser.GameObjects.TileSprite; maskGfx: Phaser.GameObjects.Graphics; mask: Phaser.Display.Masks.GeometryMask }[] = [];
   /** 平行数组：上次每个 image 的 textureKey，用于跳过未变 setTexture（避免重测纹理） */
   private buildingImageLastKey: string[] = [];
   /** Slice H：建造完成 800ms 金边脉冲 — 一次一个临时 Graphics，淡出后销毁
@@ -109,9 +178,13 @@ export class MapRenderer {
   private buildingEmitters: Phaser.GameObjects.Particles.ParticleEmitter[] = [];
   /** A-4：当前季节（农田色调用） */
   private currentSeason: 0 | 1 | 2 | 3 = 0;
+  private groundBuildings: readonly BuildingInstance[] = [];
   /** v0.9：可见视口 mask graphic（不渲染，仅作为 GeometryMask 形状源）。所有地图层 + sigil + pulse 走它。 */
   private viewportMaskGfx: Phaser.GameObjects.Graphics | null = null;
   private viewportMask: Phaser.Display.Masks.GeometryMask | null = null;
+  private traffic: AmbientTrafficLayer | null = null;
+  private copperForges: CopperForgeLayer | null = null;
+  private trafficView: Rect = { x: 0, y: 0, w: 0, h: 0 };
   /** 折叠态来源（GameScene 注入；不传时所有面板视为展开） */
   private panelSource: PanelLayoutSource | null = null;
 
@@ -119,6 +192,11 @@ export class MapRenderer {
    * 计算可用视口（考虑 HUD + 左右面板的折叠态）。
    * v0.9 升级：折叠态下 left/right inset 缩到 PANEL_COLLAPSED_WIDTH+16；展开态保持原 256/280+16。
    */
+  getViewportBounds(): Rect {
+    const cam = this.scene.cameras.main;
+    return this.computeViewportRect(cam.width, cam.height);
+  }
+
   private computeViewportRect(camWidth: number, camHeight: number): { x: number; y: number; w: number; h: number } {
     const leftCollapsed = this.panelSource?.isLeftCollapsed() ?? false;
     const rightCollapsed = this.panelSource?.isRightCollapsed() ?? false;
@@ -126,7 +204,7 @@ export class MapRenderer {
     const rightPanelW = rightCollapsed ? PANEL_COLLAPSED_WIDTH : UI.rightPanelWidth;
     const leftInset = 8 + leftPanelW + 8;
     const rightInset = rightPanelW + 8 + 8;
-    const topInset = UI.topbarHeight + UI.toolbarHeight + 8; // 2026-06-19：顶栏 + 主功能工具栏
+    const topInset = UI.topbarHeight + UI.toolbarHeight + UI.settlementbarHeight + (this.panelSource?.extraTopInset?.() ?? 0) + 8; // 2026-06-19：顶栏 + 主功能工具栏
     const bottomInset = 8;
     return {
       x: leftInset,
@@ -189,7 +267,10 @@ export class MapRenderer {
     if (this.destroyed) return;
     const cam = this.scene.cameras.main;
     const vp = this.computeViewportRect(cam.width, cam.height);
-    if (vp.w <= 0 || vp.h <= 0) return;
+    if (vp.w <= 0 || vp.h <= 0) {
+      this.trafficView = { x: 0, y: 0, w: 0, h: 0 };
+      return;
+    }
     const mg = this.viewportMaskGfx;
     if (!mg) return;
     const r = worldRectForMask(
@@ -198,9 +279,14 @@ export class MapRenderer {
       (cam.scrollX as number | undefined),
       (cam.scrollY as number | undefined),
     );
+    this.trafficView = r;
+    this.updateScatterVisibility(r);
     mg.clear();
     mg.fillStyle(MASK_FILL_WHITE, 1);
     mg.fillRect(r.x, r.y, r.w, r.h);
+    this.updateTerrainDetailVisibility(r, readZoom(cam));
+    this.refreshTerrainHints(r);
+    this.refreshFeedbackTextScale();
   }
 
   /**
@@ -212,8 +298,8 @@ export class MapRenderer {
     if (this.destroyed) return 1;
     const cam = this.scene.cameras.main;
     const oldZoom = readZoom(cam);
-    // v2：上限 = 整图 fit（最大化锁止，不能再放大）；下限 = fit×0.4（可往外缩，居中由 clampScroll 保证）。
-    const newZoom = clampZoom(targetZoom, this.getMinZoom(), this.getMaxZoom());
+    const minZoom = this.getMinZoom();
+    const newZoom = clampZoom(targetZoom, minZoom, this.getMaxZoom());
     if (Math.abs(newZoom - oldZoom) < 1e-4) return oldZoom;
     const vp = this.computeViewportRect(cam.width, cam.height);
     // DeepSeek 复审[安全]：锚点可能是异常 pointer 传来的 NaN——非有限值回退到视口中心，避免写 NaN scroll 崩渲染。
@@ -225,13 +311,13 @@ export class MapRenderer {
     cam.scrollX = next.x;
     cam.scrollY = next.y;
     this.clampScroll();
+    this.rememberView(vp, newZoom === minZoom);
     this.refreshViewportMask();
     return newZoom;
   }
 
   /**
-   * v4：开局/重置的默认缩放 = 铺满整图并居中（getDefaultZoom = coverZoom）。
-   * 这也是放大上限（最大化锁止，不能再往里放大）。往外缩可缩到整图全可见（getMinZoom = fit）。
+   * 开局/主动重置默认铺满整图并居中。缩小到 getMinZoom 时可看全图。
    */
   private initialZoom(): number {
     return this.getDefaultZoom();
@@ -240,7 +326,7 @@ export class MapRenderer {
   /**
    * v4：近景放大上限——玩家能放大到的最近档（约 BUILDINGS_ON_SCREEN_TARGET 栋建筑填满屏幕）。
    * 按真实 ISO tile 尺寸 + 建筑 footprint + 当前视口面积算出；不低于 coverZoom，不超过 MAP_ZOOM_MAX。
-   * ★注意：开局/重置/resize 用的是 getDefaultZoom()(=coverZoom)，**不是**这里——本方法只作 setMapZoom 放大方向的 clamp 上限。
+   * 开局/主动重置用 getDefaultZoom()。放大和窗口变化均受此上限约束。
    */
   getMaxZoom(): number {
     const cam = this.scene.cameras.main;
@@ -272,8 +358,7 @@ export class MapRenderer {
     return coverZoomFor(vp.w, vp.h, this.mapPxW, this.mapPxH);
   }
 
-  /** v4：开局/重置/resize 的目标缩放 = 铺满整图并居中（= coverZoom）。
-   *  从 getMaxZoom 解耦出来：抬高近景放大上限后，refit 仍回到这一档，不会跳到近景。 */
+  /** 开局和主动重置的目标缩放 = 铺满整图并居中（= coverZoom）。 */
   getDefaultZoom(): number {
     return this.coverZoom();
   }
@@ -296,15 +381,66 @@ export class MapRenderer {
     cam.scrollX = cur.x - dxScreen / z;
     cam.scrollY = cur.y - dyScreen / z;
     this.clampScroll();
+    if (cam.scrollX !== cur.x || cam.scrollY !== cur.y) {
+      this.rememberView(this.computeViewportRect(cam.width, cam.height), false);
+    }
     this.refreshViewportMask();
   }
 
   /** v1.0 #5：重置——居中到地图中心 tile（等距大地图下比 scroll=0 更"对准聚落区"）。 */
   resetView(): void {
     if (this.destroyed) return;
+    this.manualView = null;
     const cam = this.scene.cameras.main;
     if (typeof cam.setZoom === 'function') cam.setZoom(this.initialZoom());
     this.centerOnTile(Math.floor(this.width / 2), Math.floor(this.height / 2));
+  }
+
+  // 存地图局部坐标，不存屏幕位置或整数格号。折叠面板、改变窗口大小均会平移地图原点。
+  // 仅玩家平移/缩放时更新，避免连续 resize 的中间帧把焦点夹到边界后永久漂移。
+  private manualView: MapCameraView | null = null;
+
+  private rememberView(vp: Rect, fitAll: boolean): void {
+    this.manualView = this.readCameraView(vp, fitAll) ?? this.manualView;
+  }
+
+  private readCameraView(vp: Rect, fitAll: boolean): MapCameraView | undefined {
+    const cam = this.scene.cameras.main;
+    const zoom = readZoom(cam);
+    const { x, y } = readScroll(cam);
+    if (vp.w <= 0 || vp.h <= 0 || !Number.isFinite(zoom) || zoom <= 0) return;
+    const cx = x + (vp.x + vp.w / 2) / zoom - this.originX;
+    const cy = y + (vp.y + vp.h / 2) / zoom - this.originY;
+    if (Number.isFinite(cx) && Number.isFinite(cy)) return { x: cx, y: cy, zoom, fitAll };
+  }
+
+  captureCameraView(): MapCameraView | undefined {
+    const cam = this.scene.cameras.main;
+    const vp = this.computeViewportRect(cam.width, cam.height);
+    return this.readCameraView(vp, Math.abs(readZoom(cam) - this.getMinZoom()) < 1e-4);
+  }
+
+  restoreCameraView(view: MapCameraView): void {
+    if (this.destroyed) return;
+    this.manualView = { ...view };
+    const cam = this.scene.cameras.main;
+    this.refitViewport(this.computeViewportRect(cam.width, cam.height));
+  }
+
+  private refitViewport(vp: Rect): void {
+    this.recenter();
+    const view = this.manualView;
+    if (!view) {
+      this.resetView();
+      return;
+    }
+    const cam = this.scene.cameras.main;
+    const min = this.getMinZoom();
+    cam.setZoom?.(view.fitAll ? min : clampZoom(view.zoom, min, this.getMaxZoom()));
+    const zoom = readZoom(cam);
+    cam.scrollX = this.originX + view.x - (vp.x + vp.w / 2) / zoom;
+    cam.scrollY = this.originY + view.y - (vp.y + vp.h / 2) / zoom;
+    this.clampScroll();
     this.refreshViewportMask();
   }
 
@@ -318,6 +454,7 @@ export class MapRenderer {
     cam.scrollX = (this.originX + c.x) - (vp.x + vp.w / 2) / z;
     cam.scrollY = (this.originY + c.y) - (vp.y + vp.h / 2) / z;
     this.clampScroll();
+    this.refreshViewportMask();
   }
 
   /**
@@ -362,23 +499,20 @@ export class MapRenderer {
     // 真正的居中由 ensureFittedToViewport() 在尺寸稳定后兜底完成（见 update 心跳）。
     const cam = this.scene.cameras.main;
     const vp = this.computeViewportRect(cam.width, cam.height);
-    if (vp.w <= 0 || vp.h <= 0) return;
-    this.recenter();
-    // 视口变了 → fit 也变。统一回到"整图刚好装下"（最大化档）并居中到地图中心格。
-    if (typeof cam.setZoom === 'function') cam.setZoom(this.getDefaultZoom());
-    this.centerOnTile(Math.floor(this.width / 2), Math.floor(this.height / 2));
+    if (!Number.isFinite(vp.w) || !Number.isFinite(vp.h) || vp.w <= 0 || vp.h <= 0) return;
+    this.refitViewport(vp);
     this.lastFitW = cam.width;
     this.lastFitH = cam.height;
     this.bakeTerrain(this.accessor);
     this.bakeResourceNodes(this.accessor);
   }
 
-  /** v2：上次完成"整图 fit + 居中"时的相机尺寸；用于 ensureFittedToViewport 的尺寸变化检测。 */
+  /** 上次完成视口适配时的相机尺寸。 */
   private lastFitW = -1;
   private lastFitH = -1;
 
   /**
-   * v2：请求下一帧强制重新 fit+居中（即使相机尺寸没变）。
+   * 请求下一帧重新适配可用视口，即使相机尺寸没变。
    * 用于"视口可用区变了但画布尺寸没变"的场景——面板折叠/展开、读档后布局变化。
    * 重置 lastFit 让 ensureFittedToViewport 下一帧必然重算（避免在事件回调里直接动相机的时序坑）。
    */
@@ -392,7 +526,7 @@ export class MapRenderer {
    * 真因：构造时相机可能还停在配置尺寸（1366）而非真实最大化尺寸，或 maximize 过程中夹了退化帧，
    * 导致"居中只在错误尺寸上发生过一次、之后再没人纠正"。这里在 update 里轮询——
    *   - 视口退化（vp≤0）：跳过，等下一帧（自愈）。
-   *   - 相机尺寸相对上次 fit 变化 >1px：重新 fit 整图 + 居中（这才是权威的居中时机，与时序无关）。
+   *   - 相机尺寸相对上次 fit 变化 >1px：恢复手动焦点，未操作时按开局默认视野居中。
    *   - 尺寸没变：直接 no-op，**不动用户的缩放/拖动**。
    */
   ensureFittedToViewport(): void {
@@ -406,9 +540,7 @@ export class MapRenderer {
     if (Math.abs(w - this.lastFitW) <= 1 && Math.abs(h - this.lastFitH) <= 1) return; // 尺寸未变
     this.lastFitW = w;
     this.lastFitH = h;
-    this.recenter();
-    if (typeof cam.setZoom === 'function') cam.setZoom(this.getDefaultZoom());
-    this.centerOnTile(Math.floor(this.width / 2), Math.floor(this.height / 2));
+    this.refitViewport(vp);
   }
 
   constructor(scene: Phaser.Scene, accessor: WorldMapAccessor) {
@@ -442,22 +574,36 @@ export class MapRenderer {
     this.buildingsGfx = scene.add.graphics({ x: this.originX, y: this.originY });
     // hover 在最上层（drawn last → 顶层），用于 Slice E 放置预览
     this.hoverGfx = scene.add.graphics({ x: this.originX, y: this.originY });
+    this.hoverGfx.setDepth(19000);
 
     // v0.9：viewport mask —— 一个不渲染的 graphic，作为 GeometryMask 的形状源。
     // 用 setVisible(false) 让它不参与绘制；只用做 mask alpha 测试。
     this.viewportMaskGfx = scene.add.graphics();
     this.viewportMaskGfx.setVisible(false);
     this.viewportMask = this.viewportMaskGfx.createGeometryMask();
+    this.traffic = new AmbientTrafficLayer(scene, accessor, (x, y) => this.gridToScreen(x, y), this.viewportMask);
+    this.copperForges = new CopperForgeLayer(scene, this.viewportMask);
     this.terrainGfx.setMask(this.viewportMask);
     this.nodesGfx.setMask(this.viewportMask);
     this.buildingsGfx.setMask(this.viewportMask);
     this.hoverGfx.setMask(this.viewportMask);
     this.refreshViewportMask();
+    this.terrainDetailGfx = scene.add.graphics({ x: this.originX, y: this.originY });
+    this.terrainDetailGfx.setDepth(-8);
+    this.terrainDetailGfx.setMask(this.viewportMask);
 
     this.bakeTerrain(accessor);
+    this.rerenderRoads();
+    this.bakeTerrainDetail(accessor);
     this.bakeResourceNodes(accessor);
-    this.bakeScatter(accessor); // W4 散布层（树/石）
-    this.bakeTerrainTexture(accessor); // 地形贴图层（测试：先贴平原）
+    this.syncScatter(new Set()); // W4 散布层（树/石）
+    this.groundSurface = bakeGroundTexture(scene, accessor, this.terrainGfx);
+    if (this.groundSurface) {
+      this.groundSurface.image.setMask(this.viewportMask);
+      this.terrainGfx.clear().setVisible(false);
+    } else {
+      this.bakeTerrainTexture(accessor);
+    }
 
     // 等距大地图：开局先缩到"概览"缩放（看到大片可用空地，破除"地图太小"错觉），再居中到地图中心。
     if (typeof cam.setZoom === 'function') cam.setZoom(this.initialZoom());
@@ -498,6 +644,8 @@ export class MapRenderer {
     const g = this.terrainGfx;
     if (!g) return;
     g.clear();
+    const read = (x: number, y: number) => accessor.getTile(x, y)?.terrain;
+    const relief = highlandFacets(this.width, this.height, read);
     // 从后往前（x+y 递增）画，保证视觉叠压顺序自然
     for (let y = 0; y < this.height; y++) {
       for (let x = 0; x < this.width; x++) {
@@ -507,21 +655,35 @@ export class MapRenderer {
         const right = this.isoVert(x + 1, y);
         const bottom = this.isoVert(x + 1, y + 1);
         const left = this.isoVert(x, y + 1);
-        // 每格轻微色彩抖动：把死板纯色块变成有深浅的杂斑（尤其救平原/山岳大片纯色）。确定性 per-tile。
-        const h = (Math.imul(x + 1, 374761393) ^ Math.imul(y + 1, 668265263)) >>> 0;
-        const f = 0.91 + ((h % 1000) / 1000) * 0.17; // 0.91..1.08 亮度
-        g.fillStyle(jitterColor(terrainColor(tile.terrain), f), 1);
-        // 轻微外扩 0.5px 消相邻菱形抗锯齿缝
-        g.fillPoints([top, right, bottom, left], true);
-        if (tile.terrain === 'river') {
-          // 河水双色：外缘保持图例蓝，内芯加深 → 读出"水深"层次而非死板蓝块。
-          // 配合河岸芦苇(bakeScatter RIVER_EDGE) 一起软化硬边观感。
-          const cx2 = (top.x + bottom.x) / 2;
-          const cy2 = (top.y + bottom.y) / 2;
-          const k = 0.58;
-          const ins = (p: { x: number; y: number }) => ({ x: cx2 + (p.x - cx2) * k, y: cy2 + (p.y - cy2) * k });
-          g.fillStyle(0x2d536e, 1); // 深水
-          g.fillPoints([ins(top), ins(right), ins(bottom), ins(left)], true);
+        // Large-scale relief, rather than isolated noisy tiles.
+        const color = surfaceStyle[tile.terrain]?.base ?? terrainColor(tile.terrain);
+        const face = relief.get(y * this.width + x);
+        if (face) {
+          const center = this.isoCenter(x, y);
+          const edges = [top, right, bottom, left, top];
+          for (let side = 0; side < face.length; side++) {
+            g.fillStyle(jitterColor(color, face[side]!), 1);
+            const a = edges[side]!, b = edges[side + 1]!;
+            g.fillTriangle(a.x, a.y, b.x, b.y, center.x, center.y);
+          }
+        } else {
+          g.fillStyle(jitterColor(color, terrainRelief(x, y, tile.terrain)), 1);
+          g.fillPoints([top, right, bottom, left], true);
+        }
+      }
+    }
+    // At a diagonal turn, wet tiles share a vertex only. Paint a small moisture
+    // transition here; the darker navigable/blocked tile itself is unchanged.
+    for (const { x, y, dx } of findRiverBends(this.width, this.height, read)) {
+      const corner = this.isoVert(x, y);
+      const vertical = dx === 1;
+      for (const side of [-1, 1] as const) {
+        for (const [weight, tint, alpha] of [
+          [1, 0x777e64, 0.94], [0.86, 0x56776a, 0.96], [0.72, surfaceStyle.river.base, 1],
+        ] as const) {
+          const points = bendShoulder(vertical, side, weight).map(p => ({ x: corner.x + p.x, y: corner.y + p.y }));
+          g.fillStyle(tint, alpha);
+          g.fillPoints(points, true);
         }
       }
     }
@@ -535,11 +697,11 @@ export class MapRenderer {
    * 测试期先只贴 'plain'（最大片米黄）；验证不畸变后再扩到其余地形。
    */
   private bakeTerrainTexture(accessor: WorldMapAccessor): void {
-    for (const l of this.terrainTexLayers) { l.sprite.destroy(); l.maskGfx.destroy(); }
+    for (const l of this.terrainTexLayers) { l.sprite.destroy(); l.mask.destroy(); l.maskGfx.destroy(); }
     this.terrainTexLayers = [];
     const textures = this.scene.textures;
     if (!textures || typeof textures.exists !== 'function') return;
-    const TYPES = ['plain', 'hills', 'forest', 'mountain', 'river']; // 全地形真实地貌
+    const TYPES = ['plain', 'hills', 'forest', 'mountain', 'river'] as const; // 全地形真实地貌
     const margin = ISO_TILE_W;
     for (const terr of TYPES) {
       const key = `terrain_${terr}`;
@@ -560,36 +722,254 @@ export class MapRenderer {
       const sprite = this.scene.add
         .tileSprite(this.originX - margin, this.originY, this.mapPxW + margin * 2, this.mapPxH, key)
         .setOrigin(0, 0);
-      sprite.setMask(maskGfx.createGeometryMask());
+      const mask = maskGfx.createGeometryMask();
+      const viewport = this.viewportMask;
+      if (viewport && typeof mask.preRenderWebGL === 'function') {
+        // Game objects accept one mask. Nest the viewport stencil around the biome mask.
+        const preGL = mask.preRenderWebGL.bind(mask);
+        const postGL = mask.postRenderWebGL.bind(mask);
+        const preCanvas = mask.preRenderCanvas.bind(mask);
+        const postCanvas = mask.postRenderCanvas.bind(mask);
+        mask.preRenderWebGL = (renderer, child, camera) => {
+          viewport.preRenderWebGL(renderer, child, camera);
+          preGL(renderer, child, camera);
+        };
+        mask.postRenderWebGL = (renderer) => {
+          postGL(renderer);
+          viewport.postRenderWebGL(renderer);
+        };
+        mask.preRenderCanvas = (renderer, child, camera) => {
+          viewport.preRenderCanvas(renderer, child, camera);
+          preCanvas(renderer, child, camera);
+        };
+        mask.postRenderCanvas = (renderer) => {
+          postCanvas(renderer);
+          viewport.postRenderCanvas(renderer);
+        };
+      }
+      sprite.setMask(mask);
       sprite.setDepth(-9);
-      this.terrainTexLayers.push({ sprite, maskGfx });
+      const style = surfaceStyle[terr];
+      sprite.tileScaleX = style.scale;
+      sprite.tileScaleY = style.scaleY ?? style.scale;
+      sprite.setAlpha(style.opacity);
+      this.terrainTexLayers.push({ sprite, maskGfx, mask });
     }
+  }
+
+  /** Bake boundary and water detail; independent of simulation RNG and per-frame work. */
+  private bakeTerrainDetail(accessor: WorldMapAccessor): void {
+    const firstChunk = this.terrainDetailGfx;
+    if (!firstChunk) return;
+    let g = firstChunk;
+    let activeBounds: Rect = { x: 0, y: 0, w: 0, h: 0 };
+    const chunkSize = 16;
+    const chunks = new Map<number, TerrainDetailChunk>();
+    const chunksAcross = Math.ceil(this.width / chunkSize);
+    const riverCorners = new Set(findRiverBends(this.width, this.height,
+      (x, y) => accessor.getTile(x, y)?.terrain).map(({ x, y }) => y * (this.width + 1) + x));
+    const chunkFor = (x: number, y: number): Phaser.GameObjects.Graphics => {
+      const cx = Math.floor(x / chunkSize), cy = Math.floor(y / chunkSize);
+      const key = cy * chunksAcross + cx;
+      const cached = chunks.get(key);
+      if (cached) { activeBounds = cached.bounds; return cached.gfx; }
+      const gfx = chunks.size === 0 ? firstChunk : this.scene.add.graphics({ x: this.originX, y: this.originY });
+      if (gfx !== firstChunk) {
+        gfx.setDepth(-8);
+        if (this.viewportMask) gfx.setMask(this.viewportMask);
+      }
+      const x0 = cx * chunkSize, y0 = cy * chunkSize;
+      const x1 = Math.min(x0 + chunkSize, this.width), y1 = Math.min(y0 + chunkSize, this.height);
+      const left = this.isoVert(x0, y1), right = this.isoVert(x1, y0);
+      const top = this.isoVert(x0, y0), bottom = this.isoVert(x1, y1);
+      // One half-tile border covers details blending across a chunk boundary.
+      const bounds = { x: left.x - ISO_TILE_W / 2, y: top.y - ISO_TILE_H / 2,
+        w: right.x - left.x + ISO_TILE_W, h: bottom.y - top.y + ISO_TILE_H };
+      const chunk: TerrainDetailChunk = { gfx, bounds, used: 0 };
+      this.terrainDetailChunks.push(chunk);
+      chunks.set(key, chunk);
+      activeBounds = bounds;
+      gfx.setPosition(this.originX + bounds.x, this.originY + bounds.y);
+      return gfx;
+    };
+    const band = (first: GroundPoint[], second: GroundPoint[], color: number, opacity: number) => {
+      g.fillStyle(color, opacity);
+      for (let i = 1; i < first.length; i++) {
+        g.fillPoints([first[i - 1], first[i], second[i], second[i - 1]], true);
+      }
+    };
+    const project = (x: number, y: number) => {
+      const p = this.isoVert(x, y);
+      return { x: p.x - activeBounds.x, y: p.y - activeBounds.y };
+    };
+    const profile = (x: number, y: number, dir: number, inset: number) =>
+      bankProfile(x, y, dir, inset).map(p => project(p.x, p.y));
+    for (let y = 0; y < this.height; y++) {
+      for (let x = 0; x < this.width; x++) {
+        const tile = accessor.getTile(x, y);
+        if (!tile) continue;
+        const waterNeighbors = tile.terrain === 'river'
+          ? TERRAIN_NEIGHBORS.map(([dx, dy]) => accessor.getTile(x + dx, y + dy))
+          : undefined;
+        if (waterNeighbors) {
+          g = chunkFor(x, y);
+          const mask = waterNeighbors.reduce((bits, next, dir) =>
+            next?.terrain === 'river' ? bits | (1 << dir) : bits, 0);
+          for (let n = 0; n < 3; n++) {
+            if (visualNoise(x, y, 31 + n) < 0.24) continue;
+            const [a, b] = waterStreak(x, y, n, mask);
+            const p = project(x + a.x, y + a.y);
+            const q = project(x + b.x, y + b.y);
+            g.lineStyle(n === 0 ? 1.25 : 0.7, 0xb2c7ae, n === 0 ? 0.20 : 0.12);
+            g.lineBetween(p.x, p.y, q.x, q.y);
+          }
+        }
+        for (let dir = 0; dir < TERRAIN_NEIGHBORS.length; dir++) {
+          const [dx, dy] = TERRAIN_NEIGHBORS[dir]!;
+          const neighbor = waterNeighbors ? waterNeighbors[dir] : accessor.getTile(x + dx, y + dy);
+          if (!neighbor || neighbor.terrain === tile.terrain) continue;
+          if (waterNeighbors) {
+            g = chunkFor(x, y);
+            const points = bankProfile(x, y, dir, 0);
+            const joined = (p: GroundPoint) => riverCorners.has(p.y * (this.width + 1) + p.x);
+            // Stop the bank short so it does not paint an X across an actual bend.
+            const from = joined(points[0]!) ? 1 : 0;
+            const to = joined(points[4]!) ? 4 : 5;
+            const bank = (inset: number) => profile(x, y, dir, inset).slice(from, to);
+            const edge = bank(0);
+            const wet = bank(0.12);
+            band(edge, bank(-0.15), 0xbca280, 0.55);
+            band(edge, wet, 0x655e42, 0.8);
+            band(wet, bank(0.32), 0x88a58e, 0.28);
+            g.lineStyle(0.95, 0xb0bba0, 0.44);
+            g.strokePoints(wet, false);
+          } else if (neighbor.terrain !== 'river' && dir < 2) {
+            g = chunkFor(x, y);
+            const edge = profile(x, y, dir, 0);
+            const forestPlain = (tile.terrain === 'forest' && neighbor.terrain === 'plain') ||
+              (tile.terrain === 'plain' && neighbor.terrain === 'forest');
+            // Let the cached forest fringe provide the soft part of this transition.
+            const blendAlpha = forestPlain ? 0.10 : 0.23;
+            const blend = 0.15 + visualNoise(x, y, dir + 121) * 0.14;
+            band(edge, profile(x, y, dir, blend), surfaceStyle[neighbor.terrain]?.base ?? terrainColor(neighbor.terrain), blendAlpha);
+            band(edge, profile(x, y, dir, -blend), surfaceStyle[tile.terrain]?.base ?? terrainColor(tile.terrain), blendAlpha);
+            // Woodland casts a short shadow to the lower right; its upper left
+            // rim catches the same light as the mountain facets.
+            if (tile.terrain === 'forest' || neighbor.terrain === 'forest') {
+              const forestHere = tile.terrain === 'forest';
+              const lit = (forestHere ? dir : (dir + 2) % 4) >= 2;
+              band(edge, profile(x, y, dir, forestHere ? -0.24 : 0.24), 0x303c2c, forestPlain ? (lit ? 0.04 : 0.09) : (lit ? 0.10 : 0.29));
+              g.lineStyle(0.8, 0xb3bb83, forestPlain ? (lit ? 0.12 : 0.05) : (lit ? 0.36 : 0.12));
+              g.strokePoints(profile(x, y, dir, forestHere ? 0.06 : -0.06), false);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private updateTerrainDetailVisibility(vp: Rect, zoom: number): void {
+    const alpha = Math.min(1, Math.max(0, (zoom - 0.40) / 0.23));
+    const visible: TerrainDetailChunk[] = [];
+    const cachedOutside: TerrainDetailChunk[] = [];
+    for (const chunk of this.terrainDetailChunks) {
+      const { gfx, bounds, image } = chunk;
+      const x = this.originX + bounds.x, y = this.originY + bounds.y;
+      const inView = alpha > 0 && x < vp.x + vp.w && x + bounds.w > vp.x
+        && y < vp.y + vp.h && y + bounds.h > vp.y;
+      if (inView) visible.push(chunk);
+      else {
+        gfx.setVisible(false);
+        image?.setVisible(false);
+        if (image) cachedOutside.push(chunk);
+      }
+    }
+    const limit = 8;
+    const cacheable = visible.length <= limit
+      && typeof this.scene.textures?.createCanvas === 'function';
+    const retain = Math.max(0, limit - (cacheable ? visible.length : 0));
+    cachedOutside.sort((a, b) => b.used - a.used);
+    for (const chunk of cachedOutside.slice(retain)) this.disposeTerrainDetailImage(chunk);
+    for (const chunk of visible) {
+      // Rasterize only needed chunks, then reuse the image instead of submitting
+      // all bank polygons each frame. The vector command buffer remains a fallback.
+      if (!chunk.image && cacheable && typeof chunk.gfx.generateTexture === 'function') {
+        const key = '__terrain_detail_' + nextTerrainDetailKey++;
+        chunk.gfx.setAlpha(1);
+        chunk.gfx.generateTexture(key, chunk.bounds.w, chunk.bounds.h);
+        if (this.scene.textures.exists(key)) {
+          const image = this.scene.add.image(this.originX + chunk.bounds.x, this.originY + chunk.bounds.y, key);
+          image.setOrigin(0, 0);
+          image.setDepth(-8);
+          if (this.viewportMask) image.setMask(this.viewportMask);
+          chunk.image = image;
+          chunk.key = key;
+        }
+      }
+      chunk.used = ++this.terrainDetailAccess;
+      chunk.gfx.setVisible(!chunk.image);
+      if (chunk.image) {
+        chunk.image.setVisible(true);
+        chunk.image.setAlpha(alpha);
+      } else chunk.gfx.setAlpha(alpha);
+    }
+  }
+
+  private disposeTerrainDetailImage(chunk: TerrainDetailChunk): void {
+    chunk.image?.destroy();
+    if (chunk.key) this.scene.textures.remove(chunk.key);
+    delete chunk.image;
+    delete chunk.key;
   }
 
   /**
    * W4 散布层：按 scatterConfig 在地形上撒树/石/草（确定性 PRNG，per-tile 不变）。
    * 绝对坐标精灵，一次性烘焙；resize 由 recenter() 平移（同建筑精灵），故不在热路径。
-   * 缺素材的 pool 项自动跳过（texture 不存在）。深度 = 基底世界 y，与建筑精灵正确穿插。
+   * 缺素材的 pool 项自动跳过（texture 不存在）。深度 = 地图局部基底 y，与建筑精灵正确穿插。
    */
-  private bakeScatter(accessor: WorldMapAccessor, occupied?: Set<string>): void {
+  private syncScatter(occupied: Set<string>): void {
+    // 每次只比较实际占格与少量贴图；单纯完工/换季不销毁全图精灵。
+    const manager = this.scene.textures;
+    if (!manager || typeof manager.exists !== 'function') return;
+    const textures = ALL_SCATTER_IDS.map(id => {
+      const key = SCATTER_KEY_PREFIX + id;
+      if (!manager.exists(key)) return null;
+      return typeof manager.get === 'function' ? manager.get(key) : key;
+    });
+    if (occupied.size === this.scatterOccupied.size &&
+        textures.length === this.scatterTextures.length &&
+        textures.every((t, i) => t === this.scatterTextures[i]) &&
+        [...occupied].every(key => this.scatterOccupied.has(key))) return;
+    this.bakeScatter(this.accessor, occupied);
+    this.scatterOccupied = occupied;
+    this.scatterTextures = textures;
+  }
+
+  private bakeScatter(accessor: WorldMapAccessor, occupied: Set<string>): void {
     for (const im of this.scatterImages) im.destroy();
     this.scatterImages = [];
     const textures = this.scene.textures;
     if (!textures || typeof textures.exists !== 'function') return;
     for (let y = 0; y < this.height; y++) {
       for (let x = 0; x < this.width; x++) {
-        if (occupied && occupied.has(`${x},${y}`)) continue; // 跳过建筑占用格，避免树/石叠在建筑上
+        if (occupied.has(`${x},${y}`)) continue; // 跳过建筑占用格，避免树/石叠在建筑上
         const tile = accessor.getTile(x, y);
         if (!tile) continue;
         const rng = createRng((Math.imul(x, 92837111) ^ Math.imul(y, 689287499)) >>> 0);
         const c = this.isoCenter(x, y);
         if (tile.terrain === 'river') {
-          // 河岸：river tile 的 4-邻里有非 river → 按 RIVER_EDGE 放芦苇/水草。
-          const isEdge = ([[1, 0], [-1, 0], [0, 1], [0, -1]] as const).some(([ddx, ddy]) => {
-            const nt = accessor.getTile(x + ddx, y + ddy);
-            return !!nt && nt.terrain !== 'river';
-          });
-          if (isEdge && rng.next() <= RIVER_EDGE.prob) this.emitScatter(RIVER_EDGE, rng, c.x, c.y, textures);
+          const shores = TERRAIN_NEIGHBORS
+            .map(([dx, dy], dir) => ({ dir, neighbor: accessor.getTile(x + dx, y + dy) }))
+            .filter(({ neighbor }) => neighbor && neighbor.terrain !== 'river');
+          if (shores.length && rng.next() <= RIVER_EDGE.prob) {
+            const index = Math.floor(visualNoise(x, y, 201) * shores.length);
+            const shore = shores[index];
+            const contact = shore && bankProfile(x, y, shore.dir, 0.11)[2];
+            if (contact) {
+              const p = this.isoVert(contact.x, contact.y);
+              this.emitScatter(RIVER_EDGE, rng, p.x, p.y, textures, 0.18);
+            }
+          }
           continue;
         }
         const cfg = SCATTER_BY_TERRAIN[tile.terrain];
@@ -602,17 +982,55 @@ export class MapRenderer {
     }
   }
 
+  /** Only sprites intersecting the viewport edge need a stencil pass. */
+  private updateScatterVisibility(view: Rect): void {
+    this.updateStreetVisibility(view);
+    const right = view.x + view.w, bottom = view.y + view.h;
+    for (const image of this.scatterImages) {
+      const left = image.x - image.displayWidth / 2, top = image.y - image.displayHeight;
+      const end = left + image.displayWidth;
+      const cell = this.scatterCell.get(image);
+      const visible = end >= view.x && left <= right && image.y >= view.y && top <= bottom
+        && (!cell || !this.accessor.getRoad(cell.x,cell.y));
+      image.setVisible(visible);
+      if (!visible) continue;
+      const inside = left >= view.x && end <= right && top >= view.y && image.y <= bottom;
+      if (inside && image.mask) image.clearMask();
+      else if (!inside && this.viewportMask && !image.mask) image.setMask(this.viewportMask);
+    }
+  }
+
+  /** Preserve stencil clipping only for images intersecting a viewport edge.
+   * Keep rotated buildings conservatively masked. The camera has no rotation. */
+  private updateStreetVisibility(view: Rect): void {
+    if (view.w <= 0 || view.h <= 0) return;
+    const right = view.x + view.w, bottom = view.y + view.h;
+    for (const group of [this.buildingImages, this.wallDepthImages, this.roadImages]) {
+      for (const im of group) {
+        const width = im.displayWidth, height = im.displayHeight;
+        if (!(width > 0 && height > 0)) continue;
+        const left = im.x - im.originX * width, top = im.y - im.originY * height;
+        const visible = !!im.rotation || (left <= right && top <= bottom && left + width >= view.x && top + height >= view.y);
+        if (im.visible !== visible) im.setVisible(visible);
+        if (!visible) continue;
+        const inside = !im.rotation && left > view.x && top > view.y && left + width < right && top + height < bottom;
+        if (inside && im.mask) im.clearMask();
+        else if (!inside && this.viewportMask && !im.mask) im.setMask(this.viewportMask);
+      }
+    }
+  }
+
   /** 按一个 slot 放一个散布精灵：从有素材的 pool 项中 prng 选，jitter+缩放抖动+50%翻转。 */
   private emitScatter(
-    slot: ScatterSlot, rng: RngHandle, cx: number, cy: number, textures: Phaser.Textures.TextureManager,
+    slot: ScatterSlot, rng: RngHandle, cx: number, cy: number, textures: Phaser.Textures.TextureManager, jitter = 1,
   ): void {
     const avail = slot.pool.filter((id) => textures.exists(SCATTER_KEY_PREFIX + id));
     if (avail.length === 0) return;
     const pick = avail[Math.floor(rng.next() * avail.length)] ?? avail[0];
     const key = SCATTER_KEY_PREFIX + pick;
     const scaleTiles = slot.minScale + rng.next() * (slot.maxScale - slot.minScale);
-    const jx = (rng.next() - 0.5) * MapRenderer.ISO_HW * 0.7;
-    const jy = (rng.next() - 0.5) * MapRenderer.ISO_HH * 0.7;
+    const jx = (rng.next() - 0.5) * MapRenderer.ISO_HW * 0.7 * jitter;
+    const jy = (rng.next() - 0.5) * MapRenderer.ISO_HH * 0.7 * jitter;
     const wx = this.originX + cx + jx;
     const wy = this.originY + cy + jy;
     const im = this.scene.add.image(wx, wy, key).setOrigin(0.5, 1);
@@ -620,10 +1038,23 @@ export class MapRenderer {
     let s = (scaleTiles * ISO_TILE_H) / nativeH;
     if (!Number.isFinite(s) || s <= 0) s = 0.1;
     im.setScale(s);
+    // rock_boulder.webp 的接地阴影止于 880/1024；补回透明下缘，不改格子或排序深度。
+    if (pick === 'rock_boulder') im.y += nativeH * s * (144 / 1024);
+    // The two shoreline WebPs have different transparent margins below the painted contact.
+    if (slot === RIVER_EDGE && pick === 'reed_clump') im.y += nativeH * s * (114 / 1024);
+    if (slot === RIVER_EDGE && pick === 'grass_tuft') im.y += nativeH * s * (179 / 1024);
+    // Shift only the painted contact; sorting and tile occupancy keep the original jittered anchor.
+    const plantPad = pick === undefined ? undefined : LAND_PLANT_BOTTOM_PAD[pick];
+    if (plantPad) im.y += nativeH * s * (plantPad / 1024);
     if (rng.next() < 0.5) im.setFlipX(true);
-    im.setDepth(wy);
+    im.setDepth(cy + jy);
     if (this.viewportMask) im.setMask(this.viewportMask);
+    if (this.scatterTint !== undefined) im.setTint(this.scatterTint);
     this.scatterImages.push(im);
+    if (slot !== RIVER_EDGE) {
+      const tile = isoToGridF(cx - this.isoOffsetX, cy);
+      this.scatterCell.set(im, { x: Math.floor(tile.gx), y: Math.floor(tile.gy) });
+    }
   }
 
   private bakeResourceNodes(accessor: WorldMapAccessor): void {
@@ -638,45 +1069,45 @@ export class MapRenderer {
         console.warn('[MapRenderer] skipping out-of-bounds resource node:', n);
         continue;
       }
-      // 美术修：从刺眼的实心大方块改为**小而柔的菱形 pip**——半透明、贴在 tile 右上角，
-      // 读作"此处有物产"的标记，不再是程序色块（手绘地貌上不违和）。
       const color = resourceNodeColor(n.kind);
-      const r = ISO_TILE_H * 0.32; // pip 半径（相对 tile 高）
+      const r = ISO_TILE_H * 0.32;
       const c = this.isoCenter(n.position.x, n.position.y);
-      const cx = c.x;
-      const cy = c.y - ISO_TILE_H * 0.25; // 稍微上移，浮在菱形上方
-      // 暗色描边垫底（提升对比、像枚徽记）
+      const cy = c.y - ISO_TILE_H * 0.10; // 描边也不跨到相邻格。
       g.fillStyle(COLORS.INK, 0.45);
-      g.fillPoints([
-        { x: cx, y: cy - r - 1.2 }, { x: cx + r + 1.2, y: cy },
-        { x: cx, y: cy + r + 1.2 }, { x: cx - r - 1.2, y: cy },
-      ], true);
-      // 物产色菱形（半透明，融进地面）
+      g.fillPoints(resourceNodePoints(n.kind, c.x, cy, r + 1.2), true);
       g.fillStyle(color, 0.8);
-      g.fillPoints([
-        { x: cx, y: cy - r }, { x: cx + r, y: cy },
-        { x: cx, y: cy + r }, { x: cx - r, y: cy },
-      ], true);
-      // 高光小点
+      g.fillPoints(resourceNodePoints(n.kind, c.x, cy, r), true);
       g.fillStyle(COLORS.PAPER, 0.5);
-      g.fillCircle(cx - r * 0.25, cy - r * 0.3, r * 0.22);
+      g.fillCircle(c.x - r * 0.10, cy - r * 0.18, r * 0.15);
     }
   }
 
   /** 重画 buildings layer。每次 BUILDING_PLACED / BUILDING_COMPLETED 触发。 */
   rerenderBuildings(buildings: readonly BuildingInstance[]): void {
+    this.groundBuildings = buildings;
+    this.traffic?.sync(buildings);
+    this.copperForges?.clear();
     const g = this.buildingsGfx;
     if (!g) return;
     g.clear();
     // 池子先全部隐藏，下面按需逐个亮起
+    this.phaseSigils.length = 0;
     for (const t of this.sigilTexts) t.setVisible(false);
     for (const im of this.buildingImages) im.setVisible(false);
+    const housesByRow = new Map<number, HouseXY[]>();
+    for (const b of buildings) {
+      if (b.defId !== 'bld_house' || b.status === 'blueprint') continue;
+      const row = housesByRow.get(b.position.y);
+      if (row) row.push(b.position);
+      else housesByRow.set(b.position.y, [b.position]);
+    }
+    let wallDepthIdx = 0;
     let sigilIdx = 0; // 沙印 text 池索引：每栋建筑占一槽
     let imgIdx = 0;   // 建筑精灵池索引：仅"有原画"的建筑占槽（与 sigil 池解耦，避免有图/无图交错时错位）
 
     const textures = this.scene.textures;
     let skippedUnknown1 = 0; const unknownDefIds1 = new Set<string>(); // c930-08 案②：skip 可观测
-    for (const b of buildings) {
+    for (const [buildingIndex, b] of buildings.entries()) {
       const def = getBuildingDef(b.defId);
       if (!def) { skippedUnknown1++; unknownDefIds1.add(b.defId); continue; }
       const wT = def.size.width;
@@ -694,16 +1125,19 @@ export class MapRenderer {
       const depth = frontY;
 
       const isWorking = b.status === 'working';
+      const isBlueprint = b.status === 'blueprint';
       const hasSprite = !!textures && typeof textures.exists === 'function' && textures.exists(def.assetKey);
+      const anchor = hasSprite ? getBuildingAnchor(def.assetKey) : undefined;
+      const paintedGround = anchor?.paintedGround === true;
 
       // 仅"缺图占位"建筑才画菱形（填色 + 金边 footprint）。
       // 有原画的建筑不再画 footprint 金边：① 符合"地图无格线/像纪元"设计铁律；
       // ② AI 原画地基与引擎精确 2:1 网格无法像素级重合，画出参照线只会把这点误差暴露成"没对齐"。
-      if (!hasSprite) {
-        const fill = isWorking ? COLORS.WOOD : COLORS.WOOD_LIGHT;
-        g.fillStyle(fill, isWorking ? 1 : 0.6);
+      if (!hasSprite || isBlueprint) {
+        const fill = isBlueprint ? COLORS.INK : isWorking ? COLORS.WOOD : COLORS.WOOD_LIGHT;
+        g.fillStyle(fill, isBlueprint ? 0.12 : isWorking ? 1 : 0.6);
         g.fillPoints(diamond, true);
-        g.lineStyle(2, COLORS.GOLD_DIM, 1);
+        g.lineStyle(2, isBlueprint ? COLORS.INK : COLORS.GOLD_DIM, isBlueprint ? 0.55 : 1);
         g.strokePoints(diamond, true);
         if (def.tier >= 3) {
           g.lineStyle(1, COLORS.GOLD, 0.9);
@@ -712,8 +1146,63 @@ export class MapRenderer {
       }
 
       // sprite：bottom-center 锚在 footprint 前下角，宽度≈等距块宽（方形原画，等比）
+      if (!isBlueprint) {
+        // The wall master has a narrow directional contact shadow. A broad
+        // screen-space ellipse underneath cuts across the neighbouring tiles.
+        // These finished illustrations already show ground contact; an oval
+        // beneath their apron spills across the narrow road and river margins.
+        const finishedPaintedContact = isWorking && paintedGround &&
+          (FIELD_IDS.has(b.defId) || FINISHED_PAINTED_CONTACT_IDS.has(b.defId));
+        if (!finishedPaintedContact && !(b.defId === 'bld_city_wall' && paintedGround)) {
+          const contactY = frontY - (botV.y - topV.y) * 0.10;
+          g.fillStyle(0x34271d, 0.13);
+          g.fillEllipse(cx + isoW * 0.035, contactY, isoW * 0.80, (botV.y - topV.y) * 0.26, 16);
+          g.fillStyle(0x30261d, 0.13);
+          g.fillEllipse(cx, contactY, isoW * 0.62, (botV.y - topV.y) * 0.17, 16);
+        }
+        if (!FIELD_IDS.has(b.defId) && !paintedGround) {
+          // Thin solid plinth follows the two visible footprint faces. The
+          // artwork remains anchored to the original ground contact vertex.
+          const rise = isWorking ? (def.tier >= 2 ? 3 : 2) : 1;
+          // The post-road artwork sits on packed earth, not a raised stone apron.
+          const stone = def.tier >= 2 && b.defId !== 'bld_post_road';
+          const alpha = isWorking ? 0.94 : 0.45;
+          const down = (p: GroundPoint, amount: number) => ({ x: p.x, y: p.y + amount });
+          g.fillStyle(stone ? 0x9c927b : 0xa38b62, alpha);
+          g.fillPoints(diamond, true);
+          g.fillStyle(stone ? 0x797363 : 0x806b4a, alpha);
+          g.fillPoints([leftV, botV, down(botV, rise), down(leftV, rise)], true);
+          g.fillStyle(stone ? 0x605e54 : 0x695839, alpha);
+          g.fillPoints([botV, rightV, down(rightV, rise), down(botV, rise)], true);
+          // A short entry step, rather than an outline around every map tile.
+          if (isWorking) {
+            const entry = { x: (leftV.x + botV.x) / 2, y: (leftV.y + botV.y) / 2 };
+            g.fillStyle(stone ? 0xb0a58a : 0xb39b70, 0.95);
+            g.fillPoints([
+              { x: entry.x - 4, y: entry.y - 2 }, { x: entry.x + 4, y: entry.y + 2 },
+              { x: entry.x + 1, y: entry.y + 5 }, { x: entry.x - 7, y: entry.y + 1 },
+            ], true);
+          }
+        }
+      }
+      if (!isBlueprint && FIELD_IDS.has(b.defId) && !paintedGround) {
+        const inset = 0.08;
+        const corners = [[inset, inset], [wT - inset, inset], [wT - inset, hT - inset], [inset, hT - inset]];
+        const border = corners.map(([x, y]) => this.isoVert(b.position.x + x!, b.position.y + y!));
+        g.fillStyle(FIELD_COLORS[this.currentSeason], 0.62);
+        g.fillPoints(border, true);
+        g.lineStyle(2.4, 0x8c7652, 0.85);
+        g.strokePoints(border, true);
+        for (const row of fieldRows(wT, hT, b.defId)) {
+          const [a, z] = row.map(p => this.isoVert(b.position.x + p.x, b.position.y + p.y));
+          g.lineStyle(b.defId === 'bld_mulberry_grove' ? 3 : 1.4, 0x514c33, 0.62);
+          g.lineBetween(a!.x, a!.y, z!.x, z!.y);
+          g.lineStyle(0.8, FIELD_COLORS[this.currentSeason], 0.95);
+          g.lineBetween(a!.x, a!.y - 1, z!.x, z!.y - 1);
+        }
+      }
       let im = this.buildingImages[imgIdx];
-      if (hasSprite) {
+      if (anchor) {
         if (!im) {
           im = this.scene.add.image(0, 0, def.assetKey).setOrigin(0.5, 1);
           if (this.viewportMask) im.setMask(this.viewportMask);
@@ -725,22 +1214,62 @@ export class MapRenderer {
         }
         // 数据驱动锚点(buildingAnchors)：把"原画里地基的前下顶点"锚到 footprint 前下顶点，
         // 并让"原画里地基宽 = footprintWidthFrac×原画宽"缩放到地块等距宽 isoW，使菱形地基正好叠在地块上。
-        // X 用 cx(footprint 水平中心，正方形 footprint 下 = botV.x；对非正方形也正确)，Y 用前下顶点 botV.y。
-        const a = getBuildingAnchor(def.assetKey);
+        // Legacy assets measure X at the width midpoint. Visually calibrated
+        // rectangular assets can instead use the true front tip as the origin.
+        const a = anchor;
         im.setOrigin(a.anchorXFrac, a.anchorYFrac);
-        im.setPosition(this.originX + cx, this.originY + botV.y);
+        const inset = a.footprintInsetFrac ?? 0;
+        const artWidth = isoW * (1 - inset);
+        const artX = a.anchorAtFrontTip ? cx + (botV.x - cx) * (1 - inset) : cx;
+        im.setPosition(this.originX + artX, this.originY + botV.y - (botV.y - topV.y) * inset / 2);
         const nativeW = (im.width as number) || isoW;
         // 缩放：原画地基宽 → isoW。footprintWidthFrac/nativeW 异常时回退整宽；再 clamp 防细高建筑 scale 爆炸。
         const denom = a.footprintWidthFrac * nativeW;
-        let scale = denom > 0 ? isoW / denom : (nativeW > 0 ? isoW / nativeW : 1);
-        if (!Number.isFinite(scale)) scale = nativeW > 0 ? isoW / nativeW : 1;
+        let scale = denom > 0 ? artWidth / denom : (nativeW > 0 ? artWidth / nativeW : 1);
+        if (!Number.isFinite(scale)) scale = nativeW > 0 ? artWidth / nativeW : 1;
         scale = Math.min(scale, MAP_BUILDING_MAX_SCALE);
-        im.setScale(scale);
-        im.setAlpha(isWorking ? 1 : 0.55);
+        if (a.verticalCalibration === undefined) im.setScale(scale);
+        else im.setScale(scale, scale * a.verticalCalibration);
+        // A pooled sprite must drop the previous asset's art-only angle.
+        if (a.rotationDegrees !== undefined || im.rotation) {
+          im.setRotation((a.rotationDegrees ?? 0) * Math.PI / 180);
+        }
+        im.setAlpha(isBlueprint ? 0.3 : isWorking ? 1 : 0.55);
+        if (isBlueprint) im.setTint?.(COLORS.INK);
+        else im.clearTint?.();
         im.setDepth(depth);
         im.setVisible(true);
-        if (FARM_BUILDING_IDS.has(b.defId) && isWorking) {
-          im.setTint(FARM_SEASON_TINTS[this.currentSeason]);
+        if (im.isCropped) im.setCrop();
+        if (b.defId === 'bld_smithy') this.copperForges?.add(buildingIndex, im);
+        // Keep an isolated wall pixel-identical and use the local split only
+        // beside the supported house footprints. The cut is in the R7 master,
+        // independent of camera offset/zoom and building map position.
+        if (b.defId === 'bld_city_wall' && wT === 5 && hT === 1 && paintedGround
+            && !isBlueprint && im.width === 1024 && im.height === 768
+            && typeof im.setCrop === 'function') {
+          const y = b.position.y;
+          const crops = wallDepthCrop(b.position.x, y, [
+            ...(housesByRow.get(y + 1) ?? []), ...(housesByRow.get(y - 2) ?? []),
+          ]);
+          if (crops) {
+            const half = im.width / 2;
+            let back = this.wallDepthImages[wallDepthIdx++];
+            if (!back) {
+              back = this.scene.add.image(0, 0, def.assetKey);
+              if (this.viewportMask) back.setMask(this.viewportMask);
+              this.wallDepthImages.push(back);
+            }
+            const normal = b.position.x + y + wT + hT;
+            im.setCrop(0, 0, half, im.height)
+              .setDepth(depth + (crops.frontLeft - normal) * MapRenderer.ISO_HH);
+            back.setOrigin(a.anchorXFrac, a.anchorYFrac).setPosition(im.x, im.y)
+              .setScale(scale).setAlpha(im.alpha).setCrop(half, 0, half, im.height)
+              .setDepth(depth + (crops.rearRight - normal) * MapRenderer.ISO_HH).setVisible(true);
+          }
+        }
+        if (FIELD_IDS.has(b.defId) && isWorking) {
+          // Whole-sprite multiplication also colors the farmhouse and stone banks.
+          im.setTint(paintedGround ? [0xf0edd4, 0xe5ead0, 0xf9e6c8, 0xcbd2d5][this.currentSeason] : FARM_SEASON_TINTS[this.currentSeason]);
         }
         imgIdx++;
       }
@@ -748,8 +1277,12 @@ export class MapRenderer {
       // 沙印 fallback（缺图时）：footprint 中心
       const center = this.isoCenter(b.position.x + (wT - 1) / 2, b.position.y + (hT - 1) / 2);
       const sigil = getBuildingSigil(b.defId, def.name);
-      const fontPx = Math.max(12, Math.floor(Math.min(isoW, ISO_TILE_H * (wT + hT)) * 0.4));
-      const wantColor = isWorking ? COLORS_HEX.GOLD : COLORS_HEX.PAPER_DIM;
+      const phase = hasSprite
+        ? isBlueprint ? '蓝图' : b.status === 'constructing' ? '施工中' : null
+        : null;
+      const fallbackFontPx = Math.max(12, Math.floor(Math.min(isoW, ISO_TILE_H * (wT + hT)) * 0.4));
+      const fontPx = phase ? 14 : fallbackFontPx;
+      const wantColor = phase ? COLORS_HEX.PAPER : isWorking ? COLORS_HEX.GOLD : COLORS_HEX.PAPER_DIM;
       let t = this.sigilTexts[sigilIdx];
       if (!t) {
         t = this.scene.add.text(0, 0, '', {
@@ -772,14 +1305,30 @@ export class MapRenderer {
           this.sigilLastColor[sigilIdx] = wantColor;
         }
       }
-      t.setPosition(this.originX + center.x, this.originY + center.y);
-      t.setText(sigil);
-      t.setAlpha(isWorking ? 1 : 0.7);
-      t.setDepth(depth);
-      t.setVisible(!hasSprite);
+      const bg = phase ? COLORS_HEX.INK : '';
+      if ((t.style?.backgroundColor ?? '') !== bg) t.setBackgroundColor?.(bg);
+      const textScale = phase ? 1 / readZoom(this.scene.cameras.main) : 1;
+      if (t.scale !== textScale) t.setScale?.(textScale);
+      t.setPosition(this.originX + center.x, this.originY + (phase ? frontY - 8 : center.y));
+      t.setText(phase ? ` ${phase} ` : isBlueprint ? `图·${sigil}` : sigil);
+      t.setAlpha(phase || isWorking ? 1 : isBlueprint ? 0.5 : 0.7);
+      t.setDepth(phase ? 19002 : depth);
+      t.setVisible(!hasSprite || phase !== null);
+      if (phase) this.phaseSigils.push(t);
       sigilIdx++;
     }
     if (skippedUnknown1 > 0) console.error(`[MapRenderer] ${skippedUnknown1} building(s) skipped, unknown defId: [${[...unknownDefIds1].join(", ")}]`); // c930-08 案②
+    const walls = buildings.filter(b => b.defId === 'bld_city_wall' && b.status !== 'blueprint');
+    const wallFootprints = walls.map(b => ({ ...b.position, ...getBuildingDef(b.defId)!.size }));
+    for (const [i, j] of wallNeighborPairs(wallFootprints)) {
+      const contact = wallContact(wallFootprints[i]!, wallFootprints[j]!);
+      if (!contact) continue;
+      const [p, q] = contact.map(v => this.isoVert(v.x, v.y));
+      g.lineStyle(7, 0x554c3d, 0.9);
+      g.lineBetween(p!.x, p!.y - 3, q!.x, q!.y - 3);
+      g.lineStyle(2, 0xb3a183, 0.95);
+      g.lineBetween(p!.x, p!.y - 7, q!.x, q!.y - 7);
+    }
     // 池只增不减会泄漏（DeepSeek 二审 memory）：截断多余槽位
     while (this.sigilTexts.length > sigilIdx) {
       this.sigilTexts.pop()?.destroy();
@@ -791,11 +1340,12 @@ export class MapRenderer {
       this.buildingImageLastKey.pop();
     }
 
+    while (this.wallDepthImages.length > wallDepthIdx) this.wallDepthImages.pop()?.destroy();
+
     // A-4：建筑微动画 — 重建粒子发射器
     this.syncBuildingEmitters(buildings);
 
-    // W4：建筑增减后重烘散布层，跳过建筑占用的格子（避免树/石叠在建筑上）。
-    // 放置不频繁，一次性重烘可接受；散布是确定性的，重烘后位置稳定不变。
+    // W4：占用或贴图确实变化才重建；散布位置仍按地块固定。
     const occupied = new Set<string>();
     for (const b of buildings) {
       const bd = getBuildingDef(b.defId);
@@ -805,7 +1355,8 @@ export class MapRenderer {
         for (let dy = 0; dy < bh; dy++) occupied.add(`${b.position.x + dx},${b.position.y + dy}`);
       }
     }
-    this.bakeScatter(this.accessor, occupied);
+    this.syncScatter(occupied);
+    this.updateScatterVisibility(this.trafficView);
   }
 
   /** Slice E hooks: convert screen → grid coords. Useful for click-to-place.
@@ -819,7 +1370,7 @@ export class MapRenderer {
    * 当前视口中心对准的格子（resize 时用：origin/zoom 都会变，用格子坐标做"锚"最稳）。
    * 与 screenToGrid 不同——这里把超界点**夹回边界**而非返回 null，保证总能拿到一个对准目标。
    */
-  private viewportCenterTile(): { x: number; y: number } {
+  viewportCenterTile(): { x: number; y: number } {
     const cam = this.scene.cameras.main;
     const z = readZoom(cam);
     const vp = this.computeViewportRect(cam.width, cam.height);
@@ -1018,15 +1569,30 @@ export class MapRenderer {
     this.originX = newOriginX;
     this.originY = newOriginY;
     this.terrainGfx?.setPosition(this.originX, this.originY);
+    this.groundSurface?.image.setPosition(this.originX - MapRenderer.ISO_HW, this.originY);
+    this.terrainDetailGfx?.setPosition(this.originX, this.originY);
+    for (const { gfx, bounds, image } of this.terrainDetailChunks) {
+      gfx.setPosition(this.originX + bounds.x, this.originY + bounds.y);
+      image?.setPosition(this.originX + bounds.x, this.originY + bounds.y);
+    }
     this.nodesGfx?.setPosition(this.originX, this.originY);
     this.buildingsGfx?.setPosition(this.originX, this.originY);
     this.hoverGfx?.setPosition(this.originX, this.originY);
+    this.roadGfx?.setPosition(this.originX, this.originY);
+    for (const image of this.roadImages) image.setPosition(image.x + dx, image.y + dy);
+    this.roadPreviewGfx?.setPosition(this.originX, this.originY);
+    this.coverageGfx?.setPosition(this.originX, this.originY);
+    this.terrainHintGfx?.setPosition(this.originX, this.originY);
+    this.terrainHintKey = "";
+    for (const t of [...this.feedbackTexts, ...this.shortageTexts]) t.setPosition(t.x + dx, t.y + dy);
     // sigil text 不在 buildingsGfx 容器内，要单独平移；隐藏的 text 也要跟着，否则下次复用错位
     for (const t of this.sigilTexts) t.setPosition(t.x + dx, t.y + dy);
     // sprite 同理：不在 buildingsGfx 容器内，单独平移
     for (const im of this.buildingImages) im.setPosition(im.x + dx, im.y + dy);
+    for (const im of this.wallDepthImages) im.setPosition(im.x + dx, im.y + dy);
     // W4 散布精灵同理（绝对坐标，随 origin 平移）
     for (const im of this.scatterImages) im.setPosition(im.x + dx, im.y + dy);
+    this.updateScatterVisibility(this.trafficView);
     // 地形贴图层（TileSprite 在 originX-margin，遮罩在 origin）随 origin 平移
     for (const l of this.terrainTexLayers) {
       l.sprite.setPosition(l.sprite.x + dx, l.sprite.y + dy);
@@ -1036,6 +1602,8 @@ export class MapRenderer {
     for (const p of this.activePulses) p.g.setPosition(this.originX, this.originY);
     // 飘字也跟着平移（它们用绝对坐标，不在 origin 容器里）
     for (const f of this.floatLabels) f.t.setPosition(f.t.x + dx, f.t.y + dy);
+    const vp = this.computeViewportRect(cam.width, cam.height);
+    this.updateTerrainDetailVisibility(worldRectForMask(vp, cam.zoom, cam.scrollX, cam.scrollY), readZoom(cam));
   }
 
   /**
@@ -1045,15 +1613,185 @@ export class MapRenderer {
    * 调用方负责传入 gridX/gridY（建议先 screenToGrid 再过来）。
    * 越界或 NaN 输入直接清空（防御 Slice E pointer 边界）。
    */
+  rerenderRoads(): void {
+    if (this.destroyed) return;
+    this.traffic?.sync(this.groundBuildings);
+    this.roadGfx?.clear();
+    let used = 0;
+    let atlas: boolean | undefined;
+    for (let y = 0; y < this.height; y++) for (let x = 0; x < this.width; x++) {
+      const type = this.accessor.getRoad(x, y);
+      if (!type) continue;
+      const center = this.isoCenter(x, y);
+      atlas ??= ensureRoadAtlas(this.scene.textures);
+      if (atlas) {
+        let frame = type === 2 ? 16 : 0;
+        for (const [i, [dx, dy]] of ROAD_DIRS.entries()) {
+          if (this.accessor.getRoad(x + dx, y + dy)) frame |= 1 << i;
+        }
+        const piece = this.roadImages[used++] ??= this.scene.add.image(0, 0, ROAD_ATLAS).setScale(0.5).setDepth(-1);
+        piece.setFrame('road-' + frame).setPosition(this.originX + center.x, this.originY + center.y);
+        continue;
+      }
+      const g = this.roadGfx ??= this.makeRoadLayer(-1);
+      g.lineStyle(type === 2 ? 15 : 11, type === 2 ? 0xaaa48f : 0xb69c72, 1);
+      // Draw each half independently so mixed road grades join at the tile edge.
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+        if (!this.accessor.getRoad(x + dx, y + dy)) continue;
+        const neighbor = this.isoCenter(x + dx, y + dy);
+        g.lineBetween(center.x, center.y, (center.x + neighbor.x) / 2, (center.y + neighbor.y) / 2);
+      }
+      g.fillStyle(type === 2 ? 0xaaa48f : 0xb69c72, 1);
+      g.fillCircle(center.x, center.y, type === 2 ? 7.5 : 5.5);
+    }
+    while (this.roadImages.length > used) this.roadImages.pop()?.destroy();
+    this.updateScatterVisibility(this.trafficView);
+  }
+
+  updateTraffic(deltaMs: number, paused: boolean): void {
+    const zoom = this.getMapZoom();
+    this.traffic?.update(deltaMs, this.trafficView, zoom, paused);
+    this.copperForges?.update(deltaMs, paused, this.trafficView, zoom);
+  }
+
+  setForgeProduction(buildings: readonly BuildingInstance[], details: readonly BuildingProductionDetail[]): void {
+    this.copperForges?.sync(buildings, details);
+  }
+
+  setRoadPreview(preview: { cells: readonly RoadCell[]; valid: boolean } | null): void {
+    if (this.destroyed) return;
+    this.roadPreviewGfx?.clear();
+    if (!preview) return;
+    const g = this.roadPreviewGfx ??= this.makeRoadLayer(19001);
+    g.fillStyle(preview.valid ? COLORS.STONE_GREEN : COLORS.CINNABAR, 0.55);
+    for (const cell of preview.cells) {
+      if (!this.accessor.inBounds(cell.x, cell.y)) continue;
+      const d = this.footprintDiamond(cell.x, cell.y, 1, 1);
+      g.fillPoints(d.rel.map(p => ({ x: d.cx + p.x, y: d.cy + p.y })), true);
+    }
+    // The cross marks refusal of the whole stroke, not the first blocked tile.
+    const end = preview.cells.at(-1);
+    if (preview.valid || !end || !this.accessor.inBounds(end.x, end.y)) return;
+    const center = this.isoCenter(end.x, end.y);
+    const zoom = readZoom(this.scene.cameras.main);
+    const arm = 7 / zoom;
+    for (const [width, color] of [[5, COLORS.BG_INK], [2.5, COLORS.PAPER]] as const) {
+      g.lineStyle(width / zoom, color, 1);
+      g.lineBetween(center.x - arm, center.y - arm, center.x + arm, center.y + arm);
+      g.lineBetween(center.x - arm, center.y + arm, center.x + arm, center.y - arm);
+    }
+  }
+
+  setLogisticsCoverage(cells: readonly RoadCell[] | null): void {
+    if (this.destroyed) return;
+    this.coverageGfx?.clear();
+    if (!cells?.length) return;
+    const g = this.coverageGfx ??= this.makeRoadLayer(18000);
+    g.fillStyle(COLORS.STONE_GREEN, 0.28);
+    for (const cell of cells ?? []) {
+      if (!this.accessor.inBounds(cell.x, cell.y)) continue;
+      const d = this.footprintDiamond(cell.x, cell.y, 1, 1);
+      g.fillPoints(d.rel.map(p => ({ x: d.cx + p.x, y: d.cy + p.y })), true);
+    }
+  }
+
+  private makeRoadLayer(depth: number): Phaser.GameObjects.Graphics {
+    const g = this.scene.add.graphics({ x: this.originX, y: this.originY }).setDepth(depth);
+    if (this.viewportMask) g.setMask(this.viewportMask);
+    return g;
+  }
+
   setHoverPreview(
-    preview: { gridX: number; gridY: number; w: number; h: number; valid: boolean } | null,
+    preview: BuildHoverPreview | null,
   ): void {
     const g = this.hoverGfx;
-    if (!g) return;
+    if (!g || this.destroyed) return;
     g.clear();
+    for (const t of this.feedbackTexts) t.destroy();
+    this.feedbackTexts = [];
+    this.buildPreview = null;
+    if (!preview || !preview.defId) {
+      this.terrainHintGfx?.clear();
+      this.terrainHintKey = '';
+    }
     if (!preview) return;
     const { gridX, gridY, w, h, valid } = preview;
-    if (!Number.isFinite(gridX) || !Number.isFinite(gridY) || w <= 0 || h <= 0) return;
+    if (![gridX, gridY, w, h].every(Number.isFinite) || w <= 0 || h <= 0) {
+      this.terrainHintGfx?.clear();
+      this.terrainHintKey = '';
+      return;
+    }
+    this.buildPreview = preview;
+    const def = preview.defId ? getBuildingDef(preview.defId) : undefined;
+    if (!def) { this.terrainHintGfx?.clear(); this.terrainHintKey = ''; }
+    if (def) {
+      const cam = this.scene.cameras.main;
+      this.refreshTerrainHints(worldRectForMask(this.computeViewportRect(cam.width, cam.height), cam.zoom, cam.scrollX, cam.scrollY));
+      const reverseRules = [...BUILDING_REGISTRY.values()].flatMap(candidate => (candidate.adjacencyBonus ?? []).filter(rule => rule.partnerDefId === def.id));
+      const range = Math.max(0, ...[...(def.adjacencyBonus ?? []), ...reverseRules].map(rule => rule.range));
+      if (range > 0) {
+        const left = gridX, right = gridX + w, top = gridY, bottom = gridY + h;
+        const outline = [
+          this.isoVert(left - range, top), this.isoVert(left, top - range),
+          this.isoVert(right, top - range), this.isoVert(right + range, top),
+          this.isoVert(right + range, bottom), this.isoVert(right, bottom + range),
+          this.isoVert(left, bottom + range), this.isoVert(left - range, bottom),
+        ];
+        g.lineStyle(2, COLORS.GOLD, 0.45);
+        g.strokePoints(outline, true);
+      }
+      const self: BuildingInstance = { defId: def.id, position: { x: gridX, y: gridY }, status: 'working', tier: def.tier, constructionProgress: 100, modifiers: [] };
+      const buildings = (preview.buildings ?? []).filter((_, index) => index !== preview.ignoreIndex);
+      const eleganceSource = getEleganceSource(def.id);
+      const site = { x: gridX, y: gridY, width: w, height: h };
+      const center = this.isoCenter(gridX + (w-1)/2, gridY + (h-1)/2);
+      const projectedBuildings = [...buildings, self];
+      for (const other of buildings) {
+        const partner = getBuildingDef(other.defId);
+        if (!partner || other.status !== 'working') continue;
+        if (eleganceSource && isHousing(other.defId) &&
+            footprintDistance(site, { ...other.position, ...partner.size }) <= eleganceSource.radius) {
+          const d = this.footprintDiamond(other.position.x, other.position.y, partner.size.width, partner.size.height);
+          const points = d.rel.map(p => ({ x: d.cx + p.x, y: d.cy + p.y }));
+          const positive = eleganceSource.value > 0;
+          g.fillStyle(positive ? COLORS.STONE_GREEN : COLORS.CINNABAR, 0.28);
+          g.fillPoints(points, true);
+          g.lineStyle(2, positive ? COLORS.GOLD : COLORS.CINNABAR, 0.8);
+          g.strokePoints(points, true);
+        }
+        const forward = def.output.some(output => computeAdjacencyMul(self, def, output.resource, [other], getBuildingDef).mul > 1);
+        const reverse = partner.adjacencyBonus?.some(rule => rule.partnerDefId === def.id) ? partner.output.flatMap(output => {
+          const before = computeAdjacencyMul(other, partner, output.resource, buildings, getBuildingDef).mul;
+          const after = computeAdjacencyMul(other, partner, output.resource, projectedBuildings, getBuildingDef).mul;
+          return after > before ? [`${partner.name} +${Math.round((after-1)*100)}% ${RESOURCE_LABEL[output.resource]}`] : [];
+        }) : [];
+        if (!forward && !reverse.length) continue;
+        const pc = this.isoCenter(other.position.x + (partner.size.width-1)/2, other.position.y + (partner.size.height-1)/2);
+        g.lineStyle(2, COLORS.GOLD, 0.75);
+        g.lineBetween(center.x, center.y, pc.x, pc.y);
+        if (reverse.length) this.feedbackTexts.push(this.mapLabel(pc.x, pc.y - ISO_TILE_H, reverse.join(' · '), COLORS_HEX.GOLD));
+      }
+      const labels = def.output.flatMap(output => {
+        const result = computeAdjacencyMul(self, def, output.resource, buildings, getBuildingDef);
+        return result.mul > 1 ? [`+${Math.round((result.mul-1)*100)}% ${RESOURCE_LABEL[output.resource]}`] : [];
+      });
+      if (TERRAIN_PREFERENCE_IDS.has(def.id)) {
+        const factor = computeTerrainOutputMul(def, gridX, gridY, this.accessor);
+        const site = factor === 1.35 ? '临河沃土' : factor === 1.4 ? (def.id === 'bld_woodcutter' ? '林木丰茂' : '山石丰厚') : factor < 1 ? '地势减产' : '地势产出';
+        labels.push(`${site} ×${factor.toFixed(2)}`);
+      }
+      const estimate = preview.farmYield;
+      const caption = [labels.join(' · ')];
+      if (estimate) {
+        const status = estimate.access.roadStatus;
+        const transport = status === 'unrestricted' ? '' : ' · ' + ROAD_STATUS_LABELS[status];
+        caption.push(`此田建成后约产 ${formatRate(estimate.output)} 粮/日${transport}`);
+      }
+      if (labels.length || estimate) {
+        const text = this.mapLabel(center.x, center.y - ISO_TILE_H, caption.filter(Boolean).join('\n'), COLORS_HEX.GOLD);
+        this.addFittedFeedback(text, this.isoVert(gridX + w, gridY + h).y);
+      }
+    }
     // 等距：footprint 块菱形高亮（绿=可放 / 红=不可放）
     const top = this.isoVert(gridX, gridY);
     const right = this.isoVert(gridX + w, gridY);
@@ -1065,6 +1803,118 @@ export class MapRenderer {
     g.fillPoints(pts, true);
     g.lineStyle(2, fill, 1);
     g.strokePoints(pts, true);
+    if (!valid) {
+      // Keep the same footprint, but make refusal readable without red/green.
+      const c = this.isoVert(gridX + w / 2, gridY + h / 2);
+      const arm = Math.min(w, h, 2) * 9;
+      for (const [width, color] of [[6, COLORS.BG_INK], [3, COLORS.PAPER]] as const) {
+        g.lineStyle(width, color, 1);
+        g.lineBetween(c.x - arm, c.y - arm, c.x + arm, c.y + arm);
+        g.lineBetween(c.x - arm, c.y + arm, c.x + arm, c.y - arm);
+      }
+    }
+  }
+
+  /** UI-only cue for the existing ground-cell demolition target. */
+  setDemolitionPreview(instance: BuildingInstance): void {
+    this.setHoverPreview(null);
+    const g = this.hoverGfx;
+    const def = getBuildingDef(instance.defId);
+    if (!g || !def || this.destroyed) return;
+    const { x, y } = instance.position;
+    const { width: w, height: h } = def.size;
+    const points = [this.isoVert(x, y), this.isoVert(x + w, y),
+      this.isoVert(x + w, y + h), this.isoVert(x, y + h)];
+    const zoom = readZoom(this.scene.cameras.main);
+    g.fillStyle(COLORS.CINNABAR, 0.2);
+    g.fillPoints(points, true);
+    g.lineStyle(5 / zoom, COLORS.BG_INK, 0.95);
+    g.strokePoints(points, true);
+    g.lineStyle(2 / zoom, COLORS.PAPER, 1);
+    g.strokePoints(points, true);
+    const front = points[2]!;
+    const text = this.mapLabel(front.x, front.y, ` 拆除目标：${def.name} `, COLORS_HEX.PAPER);
+    this.addFittedFeedback(text);
+  }
+
+  private addFittedFeedback(text: Phaser.GameObjects.Text, footprintBottom?: number): void {
+    const cam = this.scene.cameras.main;
+    const zoom = readZoom(cam);
+    const scroll = readScroll(cam);
+    const position = fitMapCaption(
+      { x: (text.x - scroll.x) * zoom, y: (text.y - scroll.y) * zoom },
+      text,
+      this.computeViewportRect(cam.width, cam.height),
+      footprintBottom === undefined ? undefined : (this.originY + footprintBottom - scroll.y) * zoom,
+    );
+    if (position) {
+      text.setPosition(position.x / zoom + scroll.x, position.y / zoom + scroll.y);
+      this.feedbackTexts.push(text);
+    } else {
+      text.destroy();
+    }
+  }
+
+  private mapLabel(x: number, y: number, label: string, color: string): Phaser.GameObjects.Text {
+    const text = this.scene.add.text(this.originX + x, this.originY + y, label, {
+      fontFamily: 'serif', fontSize: '14px', color,
+      backgroundColor: COLORS_HEX.INK,
+    }).setOrigin(0.5, 1).setDepth(20000);
+    if (this.viewportMask) text.setMask(this.viewportMask);
+    text.setScale?.(1 / readZoom(this.scene.cameras.main));
+    return text;
+  }
+
+  private refreshFeedbackTextScale(): void {
+    const scale = 1 / readZoom(this.scene.cameras.main);
+    for (const text of [...this.feedbackTexts, ...this.shortageTexts]) text.setScale?.(scale);
+    for (const text of this.phaseSigils) {
+      if (text.scale !== scale) text.setScale?.(scale);
+    }
+  }
+
+  /** Refresh only status labels; daily production must not rebake terrain or particles. */
+  setProductionDetails(buildings: readonly BuildingInstance[], details: readonly BuildingProductionDetail[]): void {
+    if (this.destroyed) return;
+    for (const text of this.shortageTexts) text.destroy();
+    this.shortageTexts = [];
+    for (const detail of details) {
+      const b = buildings[detail.buildingIndex];
+      const def = b && getBuildingDef(b.defId);
+      const resource = detail.shortageResource ?? detail.limitingResource;
+      if (!b || !def || b.status !== 'working' || !resource || detail.inputSupplyRatio >= 1) continue;
+      const c = this.isoCenter(b.position.x + (def.size.width-1)/2, b.position.y + (def.size.height-1)/2);
+      this.shortageTexts.push(this.mapLabel(c.x, c.y - ISO_TILE_H * def.size.height, `缺${RESOURCE_LABEL[resource]}`, COLORS_HEX.PAPER));
+    }
+  }
+
+  private refreshTerrainHints(view: Rect): void {
+    const def = this.buildPreview?.defId ? getBuildingDef(this.buildPreview.defId) : undefined;
+    if (!def || this.destroyed) return;
+    if (!TERRAIN_PREFERENCE_IDS.has(def.id)) { this.terrainHintGfx?.clear(); this.terrainHintKey = ''; return; }
+    const key = `${def.id}:${view.x}:${view.y}:${view.w}:${view.h}`;
+    if (key === this.terrainHintKey) return;
+    this.terrainHintKey = key;
+    if (!this.terrainHintGfx) {
+      this.terrainHintGfx = this.scene.add.graphics({ x: this.originX, y: this.originY });
+      this.terrainHintGfx.setDepth(1);
+      if (this.viewportMask) this.terrainHintGfx.setMask(this.viewportMask);
+    }
+    const g = this.terrainHintGfx;
+    g.clear();
+    const corners = [[view.x,view.y],[view.x+view.w,view.y],[view.x,view.y+view.h],[view.x+view.w,view.y+view.h]].map(([x,y]) => isoToGridF(x!-this.originX-this.isoOffsetX,y!-this.originY));
+    const x0 = Math.max(0, Math.floor(Math.min(...corners.map(p => p.gx))));
+    const y0 = Math.max(0, Math.floor(Math.min(...corners.map(p => p.gy))));
+    const x1 = Math.min(this.width-def.size.width, Math.ceil(Math.max(...corners.map(p => p.gx))));
+    const y1 = Math.min(this.height-def.size.height, Math.ceil(Math.max(...corners.map(p => p.gy))));
+    for (let y=y0; y<=y1; y++) for (let x=x0; x<=x1; x++) {
+      if (!this.accessor.isBuildable(x,y,def.size.width,def.size.height)) continue;
+      const preferred = computeTerrainOutputMul(def,x,y,this.accessor) > 1
+        || ((def.id === 'bld_water_mill' || def.id === 'bld_tin_mine') && meetsTerrainPlacement(def,x,y,this.accessor));
+      if (!preferred) continue;
+      g.fillStyle(COLORS.STONE_GREEN, 0.16);
+      g.fillPoints([this.isoVert(x,y),this.isoVert(x+1,y),this.isoVert(x+1,y+1),this.isoVert(x,y+1)], true);
+    }
   }
 
   // ─── A-4：建筑微动画 ───────────────────────────────────────────
@@ -1091,7 +1941,8 @@ export class MapRenderer {
       const cx = this.originX + (topV.x + botV.x) / 2;
       const topY = this.originY + topV.y;
 
-      if (SMOKE_BUILDING_IDS.has(b.defId)) {
+      // The copper forge has an artwork-aligned, production-driven effect.
+      if (SMOKE_BUILDING_IDS.has(b.defId) && b.defId !== 'bld_smithy') {
         const em = this.scene.add.particles(cx, topY, SMOKE_TEX_KEY, {
           speedY: { min: -25, max: -45 },
           speedX: { min: -8, max: 8 },
@@ -1134,9 +1985,12 @@ export class MapRenderer {
     3: 0xc8d8e8, // 冬：灰白青蓝
   };
 
-  setSeasonTint(season: 0 | 1 | 2 | 3): void {
-    this.currentSeason = season;
+  setSeasonTint(season: 0 | 1 | 2 | 3, redrawBuildings = true): void {
     const tint = MapRenderer.SEASON_TINTS[season];
+    this.scatterTint = tint;
+    const changed = this.currentSeason !== season;
+    this.currentSeason = season;
+    if (changed && redrawBuildings && this.groundBuildings.length) this.rerenderBuildings(this.groundBuildings);
     for (const im of this.scatterImages) {
       im.setTint(tint);
     }
@@ -1148,6 +2002,7 @@ export class MapRenderer {
   }
 
   clearSeasonTint(): void {
+    this.scatterTint = undefined;
     for (const im of this.scatterImages) {
       im.clearTint();
     }
@@ -1190,12 +2045,38 @@ export class MapRenderer {
   }
 
   destroy(): void {
+    this.traffic?.destroy();
+    this.traffic = null;
+    this.roadGfx?.destroy(); this.roadGfx = null;
+    for (const piece of this.roadImages) piece.destroy();
+    this.roadImages = [];
+    this.roadPreviewGfx?.destroy(); this.roadPreviewGfx = null;
+    this.coverageGfx?.destroy(); this.coverageGfx = null;
     if (this.destroyed) return;
     this.destroyed = true;
+    this.groundBuildings = [];
     this.terrainGfx?.destroy();
+    if (this.groundSurface) {
+      this.groundSurface.image.destroy();
+      this.scene.textures.remove(this.groundSurface.key);
+      this.groundSurface = undefined;
+    }
+    for (const chunk of this.terrainDetailChunks) {
+      this.disposeTerrainDetailImage(chunk);
+      if (chunk.gfx !== this.terrainDetailGfx) chunk.gfx.destroy();
+    }
+    this.terrainDetailChunks = [];
+    this.terrainDetailGfx?.destroy();
+    this.terrainDetailGfx = null;
     this.nodesGfx?.destroy();
     this.buildingsGfx?.destroy();
     this.hoverGfx?.destroy();
+    this.terrainHintGfx?.destroy();
+    this.terrainHintGfx = null;
+    this.buildPreview = null;
+    for (const t of [...this.feedbackTexts, ...this.shortageTexts]) t.destroy();
+    this.feedbackTexts = [];
+    this.shortageTexts = [];
     this.terrainGfx = null;
     this.nodesGfx = null;
     this.buildingsGfx = null;
@@ -1209,11 +2090,17 @@ export class MapRenderer {
     this.viewportMaskGfx = null;
     for (const t of this.sigilTexts) t.destroy();
     this.sigilTexts = [];
+    this.phaseSigils = [];
     this.sigilLastFontPx = [];
     this.sigilLastColor = [];
+    this.copperForges?.clear();
+    this.copperForges = null;
     for (const im of this.buildingImages) im.destroy();
+    for (const im of this.wallDepthImages) im.destroy();
+    this.wallDepthImages = [];
     for (const im of this.scatterImages) im.destroy();
-    for (const l of this.terrainTexLayers) { l.sprite.destroy(); l.maskGfx.destroy(); }
+    for (const l of this.terrainTexLayers) { l.sprite.destroy(); l.mask.destroy(); l.maskGfx.destroy(); }
+    this.terrainTexLayers = [];
     this.buildingImages = [];
     this.buildingImageLastKey = [];
     // 进行中的脉冲：先 stop tween（DeepSeek 二审 critical：避免 destroy 后 onComplete 仍触发），

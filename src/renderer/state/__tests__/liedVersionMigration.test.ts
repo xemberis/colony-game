@@ -46,6 +46,8 @@ function realBlobAt(version: number): BlobShape {
   // 不克隆会污染 JSON 模块单例、把擦除串给同文件后续用例（组 E 就是这条纪律的哨兵）。
   const blob = structuredClone(fixture) as unknown as BlobShape;
   blob.schemaVersion = version;
+  // The historical v9 fixture predates required v13 route escrow. Keep its four-field canaries unchanged.
+  if (version === SAVE_SCHEMA_VERSION) blob.state['tradeRoutes'] = [];
   return blob;
 }
 
@@ -81,7 +83,7 @@ function expectedSnapshot(label: number) {
   };
 }
 
-const EXPECTED_NET_LOSS_COUNT: Record<number, number> = { 1: 4, 2: 2, 3: 2, 4: 2, 5: 1, 6: 1, 7: 0, 8: 0 };
+const EXPECTED_NET_LOSS_COUNT: Record<number, number> = { 1: 4, 2: 2, 3: 2, 4: 2, 5: 1, 6: 1, 7: 0, 8: 0, 9: 0, 10: 0, 11: 0, 12: 0 };
 
 function netLossCount(label: number): number {
   const before = snapshot(deserialize(realBlobAt(SAVE_SCHEMA_VERSION)));
@@ -105,7 +107,7 @@ describe('c927-48 组 0 · 诚实当版档基线（零迁移分支，四字段�
   });
 });
 
-describe('c927-48 组 A · 谎标低于实际：真 v9 档标 v1..v8 → 迁移链擦除逐字段快照（e29e E5 复现）', () => {
+describe('c927-48 组 A · 谎标低于实际：真 v9 档标 v1..v9 → 迁移链擦除逐字段快照（e29e E5 复现）', () => {
   for (let label = 1; label < SAVE_SCHEMA_VERSION; label++) {
     it(`label v${label} → 四字段快照钉死（净损失 ${EXPECTED_NET_LOSS_COUNT[label]} 枚）`, () => {
       const blob = realBlobAt(label);
@@ -205,6 +207,7 @@ describe('c927-48 组 C · 谎标高于实际：真·稀疏老档标当版 → �
       schemaVersion: SAVE_SCHEMA_VERSION,
       savedAt: 0,
       state: {
+        tradeRoutes: [],
         rngSeed: 7,
         eventHistory: [],
         speed: 1,
@@ -267,7 +270,7 @@ describe('c927-48 组 D · 谎标**低**档可绕过 r5 B2 载荷键闸（现状
 describe('c927-48 组 E · 夹具单例零污染（结构化克隆纪律哨兵）', () => {
   it('跑完全部擦除用例后，import 进来的 fixture 仍是 v9 真值原样', () => {
     const s = (fixture as unknown as BlobShape);
-    expect(s.schemaVersion).toBe(SAVE_SCHEMA_VERSION);
+    expect(s.schemaVersion).toBe(9);
     expect(s.state['populationClasses']).toEqual({ farmer: 42, worker: 4, soldier: 0, scholar: 0 });
     expect(s.state['grainNegativeDays']).toBe(13);
     expect(s.state['lastWarinessReason']).toBe('国格晋阶');

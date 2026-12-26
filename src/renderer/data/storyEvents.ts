@@ -20,7 +20,8 @@ export const STORY_EVENTS: CourtEvent[] = [
   // ============ 一 · 血堤（破土：旧秩序裂缝中采火种） ============
   {
     id: 'evt_s_ch1_dike',
-    illustrationKey: 'evt_art_flood',
+    illustrationKey: 'evt_art_story_dike_breach',
+    illustrationLayout: 'wide',
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 1' }],
     contexts: [{
@@ -55,6 +56,8 @@ export const STORY_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_s_ch1_cadre',
+    illustrationKey: 'evt_art_story_crew',
+    illustrationLayout: 'wide',
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 1' }],
     contexts: [{
@@ -90,6 +93,8 @@ export const STORY_EVENTS: CourtEvent[] = [
 
   {
     id: 'evt_s_ch1_arrest',
+    illustrationKey: 'evt_art_story_live_arrest',
+    illustrationLayout: 'wide',
     tags: ['故事'],
     triggers: [{ condition: 'story_chapter == 1' }],
     contexts: [{
@@ -124,6 +129,9 @@ export const STORY_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_s_ch1_oath',
+    illustrationKey: 'evt_art_story_bread_oath',
+    illustrationCropY: 0.13,
+    illustrationLayout: 'wide',
     tags: ['故事'],
     triggers: [{ condition: 'story_chapter == 1' }],
     contexts: [{
@@ -158,6 +166,9 @@ export const STORY_EVENTS: CourtEvent[] = [
 
   {
     id: 'evt_s_ch1_stand',
+    illustrationKey: 'evt_art_story_help_to_stand',
+    illustrationCropY: 0.15,
+    illustrationLayout: 'wide',
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 1' }],
     contexts: [{
@@ -194,7 +205,9 @@ export const STORY_EVENTS: CourtEvent[] = [
   // ============ 二 · 分田（立碑：阶级斗争初展） ============
   {
     id: 'evt_s_ch2_grievance',
-    illustrationKey: 'evt_art_rebellion',
+    illustrationKey: 'evt_art_story_grievance',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.40,
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 2' }],
     contexts: [{
@@ -229,6 +242,8 @@ export const STORY_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_s_ch2_stele',
+    illustrationKey: 'evt_art_story_public_stele',
+    illustrationLayout: 'wide',
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 2' }],
     contexts: [{
@@ -264,6 +279,9 @@ export const STORY_EVENTS: CourtEvent[] = [
 
   {
     id: 'evt_s_ch2_shen',
+    illustrationKey: 'evt_art_story_shen_earth',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.40,
     tags: ['故事'],
     triggers: [{ condition: 'story_chapter == 2' }],
     contexts: [{
@@ -298,6 +316,9 @@ export const STORY_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_s_ch2_zhou',
+    illustrationKey: 'evt_art_story_zhou_school',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.40,
     tags: ['故事'],
     triggers: [{ condition: 'story_chapter == 2' }],
     contexts: [{
@@ -332,6 +353,9 @@ export const STORY_EVENTS: CourtEvent[] = [
 
   {
     id: 'evt_s_ch2_night_watch',
+    illustrationKey: 'evt_art_story_night_watch',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.40,
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 2' }],
     contexts: [{
@@ -369,6 +393,9 @@ export const STORY_EVENTS: CourtEvent[] = [
   // ============ 三 · 淬火（自噬：自我革命）—— OQ-S3 起：3 章加滤镜变体 ============
   {
     id: 'evt_s_ch3_corruption',
+    illustrationKey: 'evt_art_story_grain_account',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 3' }],
     contexts: [
@@ -413,6 +440,9 @@ export const STORY_EVENTS: CourtEvent[] = [
 
   {
     id: 'evt_s_ch3_arrest',
+    illustrationKey: 'evt_art_story_cart_letter',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事'],
     triggers: [{ condition: 'story_chapter == 3' }],
     contexts: [{
@@ -446,6 +476,9 @@ export const STORY_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_s_ch3_wang',
+    illustrationKey: 'evt_art_story_accountability',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事'],
     triggers: [{ condition: 'story_chapter == 3' }],
     contexts: [
@@ -488,6 +521,9 @@ export const STORY_EVENTS: CourtEvent[] = [
 
   {
     id: 'evt_s_ch3_last_drink',
+    illustrationKey: 'evt_art_story_last_toast',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 3' }],
     contexts: [{
@@ -522,6 +558,8 @@ export const STORY_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_s_ch3_mirror',
+    illustrationKey: 'evt_art_story_mirror',
+    illustrationLayout: 'wide',
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 3' }],
     contexts: [{
@@ -558,6 +596,8 @@ export const STORY_EVENTS: CourtEvent[] = [
   // ============ 四 · 铁与火（熔铸：生产力革命）🔀③技术归公/归私——生产资料轴关键 ============
   {
     id: 'evt_s_ch4_patent',
+    illustrationKey: 'evt_art_story_workshop',
+    illustrationLayout: 'wide',
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 4' }],
     contexts: [{
@@ -593,6 +633,9 @@ export const STORY_EVENTS: CourtEvent[] = [
 
   {
     id: 'evt_s_ch4_smith',
+    illustrationKey: 'evt_art_story_steam_furnace',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事'],
     triggers: [{ condition: 'story_chapter == 4' }],
     contexts: [{
@@ -626,6 +669,9 @@ export const STORY_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_s_ch4_spy',
+    illustrationKey: 'evt_art_story_open_knowledge',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事'],
     triggers: [{ condition: 'story_chapter == 4' }],
     contexts: [{
@@ -661,6 +707,9 @@ export const STORY_EVENTS: CourtEvent[] = [
 
   {
     id: 'evt_s_ch4_rail',
+    illustrationKey: 'evt_art_story_steam_freight',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 4' }],
     contexts: [{
@@ -695,6 +744,9 @@ export const STORY_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_s_ch4_frontier',
+    illustrationKey: 'evt_art_story_frontier_mine',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 4' }],
     contexts: [{
@@ -731,6 +783,8 @@ export const STORY_EVENTS: CourtEvent[] = [
   // ============ 五 · 海与灯（远航：人类命运共同体）🔀④共同体/帝国殖民 ============
   {
     id: 'evt_s_ch5_lighthouse',
+    illustrationKey: 'evt_art_story_coast',
+    illustrationLayout: 'wide',
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 5' }],
     contexts: [{
@@ -766,6 +820,9 @@ export const STORY_EVENTS: CourtEvent[] = [
 
   {
     id: 'evt_s_ch5_gu',
+    illustrationKey: 'evt_art_story_shared_water',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事'],
     triggers: [{ condition: 'story_chapter == 5' }],
     contexts: [{
@@ -800,6 +857,9 @@ export const STORY_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_s_ch5_ruan',
+    illustrationKey: 'evt_art_story_rice_memorial',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事'],
     triggers: [{ condition: 'story_chapter == 5' }],
     contexts: [{
@@ -835,6 +895,9 @@ export const STORY_EVENTS: CourtEvent[] = [
 
   {
     id: 'evt_s_ch5_cabinet',
+    illustrationKey: 'evt_art_story_sidehall_meal',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 5' }],
     contexts: [{
@@ -869,6 +932,9 @@ export const STORY_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_s_ch5_watcher',
+    illustrationKey: 'evt_art_story_keeper_brush',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 5' }],
     contexts: [{
@@ -905,6 +971,8 @@ export const STORY_EVENTS: CourtEvent[] = [
   // ============ 六 · 惊蛰（让权：制度性自我消解）🔀⑤让权/集权回潮——权力轴关键 ============
   {
     id: 'evt_s_ch6_term_limit',
+    illustrationKey: 'evt_art_story_council',
+    illustrationLayout: 'wide',
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 6' }],
     contexts: [
@@ -948,6 +1016,9 @@ export const STORY_EVENTS: CourtEvent[] = [
 
   {
     id: 'evt_s_ch6_shen',
+    illustrationKey: 'evt_art_story_first_rotation',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事'],
     triggers: [{ condition: 'story_chapter == 6' }],
     contexts: [{
@@ -982,6 +1053,9 @@ export const STORY_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_s_ch6_yifa',
+    illustrationKey: 'evt_art_story_hoe_at_council',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事'],
     triggers: [
       { condition: 'story_chapter == 6' },
@@ -1026,6 +1100,9 @@ export const STORY_EVENTS: CourtEvent[] = [
 
   {
     id: 'evt_s_ch6_sickbed',
+    illustrationKey: 'evt_art_story_bedside_question',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 6' }],
     contexts: [{
@@ -1060,6 +1137,9 @@ export const STORY_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_s_ch6_title',
+    illustrationKey: 'evt_art_story_public_clerk',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 6' }],
     contexts: [{
@@ -1096,6 +1176,9 @@ export const STORY_EVENTS: CourtEvent[] = [
   // ============ 七 · 归根（归去：个人退场，制度向前） ============
   {
     id: 'evt_s_ch7_debate',
+    illustrationKey: 'evt_art_story_seven_day_debate',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 7' }],
     contexts: [{
@@ -1130,6 +1213,8 @@ export const STORY_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_s_ch7_charter',
+    illustrationKey: 'evt_art_story_charter',
+    illustrationLayout: 'wide',
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 7' }],
     contexts: [{
@@ -1164,6 +1249,9 @@ export const STORY_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_s_ch7_war_vote',
+    illustrationKey: 'evt_art_story_council_vote',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 7' }],
     contexts: [{
@@ -1197,6 +1285,9 @@ export const STORY_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_s_ch7_stele',
+    illustrationKey: 'evt_art_story_communal_field_marker',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事'],
     triggers: [{ condition: 'story_chapter == 7' }],
     contexts: [{
@@ -1231,6 +1322,9 @@ export const STORY_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_s_ch7_throne',
+    illustrationKey: 'evt_art_story_empty_chair',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.48,
     tags: ['故事', '抉择'],
     triggers: [{ condition: 'story_chapter == 7' }],
     contexts: [

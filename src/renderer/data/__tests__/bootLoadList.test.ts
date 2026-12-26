@@ -75,7 +75,7 @@ import { EVENTS } from '../../data/events';
 describe('c18 manifest equivalence', () => {
   it('① ART_MANIFEST 并集=各类之和（无幽灵条目；c1023-10 起 scatter 类目入账）', () => {
     expect(ART_MANIFEST.length).toBe(
-      BUILDING_ART.length + GENERAL_ART.length + EVENT_ART.length + TERRAIN_ART.length + SCATTER_ART.length
+      BUILDING_ART.length + GENERAL_ART.length + EVENT_ART.length + TERRAIN_ART.length + SCATTER_ART.length + UI_ART.length
     );
   });
 
@@ -123,7 +123,7 @@ describe('c18 manifest equivalence', () => {
 // 其键名在此**逐名锁定**并各配一条正向断言，新增漂移不可能靠放宽判据藏进去。
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { SCATTER_ART } from '../artManifest';
+import { SCATTER_ART, UI_ART } from '../artManifest';
 
 const PUBLIC_DIR = resolve(process.cwd(), 'public');
 
@@ -145,6 +145,7 @@ function urlOnDisk(url: string): boolean {
  * 这里刻意**重新拼一遍 URL 模板**而不是复用 getBootLoadList 的输出：模板漂移正是本守卫要抓的东西。
  */
 const LOAD_SOURCES: Array<{ site: string; items: Array<{ key: string; url: string }> }> = [
+  { site: 'UI: BootScene and ModeSelectScene', items: UI_ART.map(a => ({ key: a.key, url: a.path })) },
   { site: 'building: getBootLoadList(building)', items: getBootLoadList('building') },
   { site: 'terrain: TERRAIN_ART 直取 asset.path', items: TERRAIN_ART.map(a => ({ key: a.key, url: a.path })) },
   { site: 'scatter: SCATTER_ART 直取 asset.path（c1023-10 权威化）', items: SCATTER_ART.map(a => ({ key: a.key, url: a.path })) },
@@ -168,7 +169,7 @@ describe('c922-04 boot 加载清单的磁盘不变量（双轨守卫）', () => 
       }
     }
     expect(missing).toEqual([]);
-    expect(total).toBe(63); // c921-07 探针实测 35+5+8+5+10；条数变化须连同两轨一起复核
+    expect(total).toBe(114); // 43+5+8+5+51+2
   });
 
   it('② 同 key 的 manifest.path ↔ 运行时 loadUrl 同义（不变量二：双轨不许只改一轨）', () => {
@@ -186,17 +187,13 @@ describe('c922-04 boot 加载清单的磁盘不变量（双轨守卫）', () => 
     expect(drift).toEqual([]);
   });
 
-  it('③ 例外集逐名锁定：NO_OWN_ART 两型确为占位（不是拿例外藏断链）', () => {
-    expect([...NO_OWN_ART_KEYS].sort()).toEqual(['bld_hemp_field', 'bld_tin_mine']);
-    const byKey = new Map(ART_MANIFEST.map(a => [a.key, a]));
-    for (const key of NO_OWN_ART_KEYS) {
-      const declared = byKey.get(key);
-      expect(declared?.required, `${key} 例外须 required=false`).toBe(false);
-      // 占位 path 确实不在盘（说真话的「素材未生成」），而运行时借图目标实存 ⇒ 不构成断链。
-      expect(declared !== undefined && !urlOnDisk(declared.path), `${key} 占位 path 竟在盘上`).toBe(true);
-      const loaded = getBootLoadList('building').find(item => item.key === key);
-      expect(loaded, `${key} 未进入 boot 加载清单`).toBeDefined();
-      expect(loaded !== undefined && urlOnDisk(loaded.url), `${key} 借图目标不在盘`).toBe(true);
+  it('③ 建筑贴图全部有独立启动路径，且文件实存', () => {
+    expect([...NO_OWN_ART_KEYS]).toEqual([]);
+    const buildings = getBootLoadList('building');
+    expect(buildings.length).toBeGreaterThan(0);
+    for (const { key, url } of buildings) {
+      expect(url).toBe(`art/buildings/${key}.webp`);
+      expect(urlOnDisk(url), `${key} 的独立贴图不存在`).toBe(true);
     }
   });
 });

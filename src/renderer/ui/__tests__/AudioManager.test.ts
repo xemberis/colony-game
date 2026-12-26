@@ -2,6 +2,7 @@
 // 递归 Proxy stub 场景（cache.audio.exists 可控 + sound.play spy），零生产码改动。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { AudioManager } from '../AudioManager';
+import { AmbientAudio } from '../AmbientAudio';
 
 type AnyRec = Record<string, any>;
 
@@ -37,7 +38,7 @@ function makeManager(existsKeys: string[] = ['sfx_chime'], muted = false) {
     off: vi.fn(),
   };
   const mgr = new AudioManager(scene as never, store as never);
-  return { mgr, soundPlay };
+  return { mgr, soundPlay, scene };
 }
 
 function resetMocks() {
@@ -73,6 +74,34 @@ describe('AudioManager characterization（c920-10）', () => {
     mgr.destroy();
     mgr.playSfx('sfx_chime', 0.4);
     expect(soundPlay).not.toHaveBeenCalled();
+  });
+});
+
+describe('AudioManager ambient settings', () => {
+  it('follows SFX volume and mute even without BGM; destroy prevents further updates', () => {
+    resetMocks();
+    const update = vi.spyOn(AmbientAudio.prototype, 'update').mockImplementation(() => {});
+    const destroy = vi.spyOn(AmbientAudio.prototype, 'destroy').mockImplementation(() => {});
+    const { mgr, scene } = makeManager([]);
+    scene.sound.context = { state: 'running' };
+    scene.sound.destination = {};
+    const mix = { market: 1, forge: 0, river: 0.5 };
+    mgr.setAmbientMix(mix);
+    expect(update).toHaveBeenLastCalledWith(mix, 0.5);
+    shared.muted = true;
+    const callback = (settingsStore.onSettingsChange.mock.calls.at(-1) as unknown as [() => void])[0];
+    callback();
+    expect(update).toHaveBeenLastCalledWith(mix, 0);
+    shared.muted = false;
+    shared.sfxVolume = 80;
+    callback();
+    expect(update).toHaveBeenLastCalledWith(mix, 0.8);
+    mgr.destroy();
+    expect(destroy).toHaveBeenCalledOnce();
+    update.mockClear();
+    mgr.setAmbientMix(mix);
+    expect(update).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
   });
 });
 

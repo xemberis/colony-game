@@ -428,6 +428,9 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   // --- 经济 (7) ---
   {
     id: 'evt_b_harvest_bumper',
+    illustrationKey: 'evt_art_ordinary_harvest_bumper',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.5,
     tags: ['正'],
     triggers: [{ condition: 'random', value: 0.12 }, { condition: 'season == autumn' }],
     contexts: [{ condition: 'default', title: '丰年', desc: '五谷丰登，仓廪充盈。', descPlain: '秋收大丰。' }],
@@ -439,6 +442,9 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_b_merchant_caravan',
+    illustrationKey: 'evt_art_ordinary_merchant_caravan',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.5,
     tags: ['正'],
     triggers: [{ condition: 'random', value: 0.10 }],
     contexts: [{ condition: 'default', title: '商队过境', desc: '远方商队途经此地，愿留货交易。', descPlain: '商队来了。' }],
@@ -461,6 +467,9 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_b_silk_demand',
+    illustrationKey: 'evt_art_ordinary_silk_demand',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.5,
     tags: ['正'],
     triggers: [{ condition: 'random', value: 0.10 }, { condition: 'grade >= 2' }],
     contexts: [{ condition: 'default', title: '绢帛热销', desc: '四方争购本邦绢帛。', descPlain: '布匹卖得好。' }],
@@ -472,6 +481,9 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_b_granary_fire',
+    illustrationKey: 'evt_art_ordinary_granary_fire',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.5,
     tags: ['负'],
     triggers: [{ condition: 'random', value: 0.07 }],
     contexts: [{ condition: 'default', title: '粮仓失火', desc: '天干物燥，仓中粮草被引燃。', descPlain: '粮仓着火了。' }],
@@ -494,6 +506,9 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_b_trade_route',
+    illustrationKey: 'evt_art_ordinary_trade_route',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.5,
     tags: ['正'],
     triggers: [{ condition: 'random', value: 0.08 }, { condition: 'grade >= 3' }],
     contexts: [{ condition: 'default', title: '新商路开通', desc: '探路者发现通往远方的捷径。', descPlain: '发现新商路。' }],

@@ -8,6 +8,9 @@
 
 import type { GameStore } from '../state/gameStore';
 import type { BuildMode } from '../state/buildMode';
+import type { BuildPanel } from './BuildPanel';
+import type { Legend } from './Legend';
+import type { ZoomControl } from './ZoomControl';
 import type { GameMode } from '../scenes/ModeSelectScene';
 import type { Toast } from './Toast';
 import type { AudioManager } from './AudioManager';
@@ -22,6 +25,7 @@ import type { GradePanel } from './GradePanel';
 import type { ScoreCardPanel } from './ScoreCardPanel';
 import type { SaveLoadPanel } from './SaveLoadPanel';
 import type { SettingsPanel } from './SettingsPanel';
+import type { TradeRoutePanel } from './TradeRoutePanel';
 import type { InfluencePanel } from './InfluencePanel';
 import type { MapRenderer } from '../render/MapRenderer';
 
@@ -29,6 +33,9 @@ import type { MapRenderer } from '../render/MapRenderer';
 export const REGISTRY_KEYS = {
   store: 'store',
   buildMode: 'buildMode',
+  buildPanel: 'buildPanel',
+  legend: 'legend',
+  zoomControl: 'zoomControl',
   gameMode: 'gameMode',
   toast: 'toast',
   audioManager: 'audioManager',
@@ -44,6 +51,7 @@ export const REGISTRY_KEYS = {
   saveLoadPanel: 'saveLoadPanel',
   settingsPanel: 'settingsPanel',
   influencePanel: 'influencePanel',
+  tradeRoutePanel: 'tradeRoutePanel',
   mapRenderer: 'mapRenderer',
   introDone: 'introDone',
   treePanelOpen: 'treePanelOpen',
@@ -57,6 +65,9 @@ export type RegistryKey = (typeof REGISTRY_KEYS)[keyof typeof REGISTRY_KEYS];
 export interface RegistryTypes {
   [REGISTRY_KEYS.store]: GameStore;
   [REGISTRY_KEYS.buildMode]: BuildMode;
+  [REGISTRY_KEYS.buildPanel]: BuildPanel;
+  [REGISTRY_KEYS.legend]: Legend;
+  [REGISTRY_KEYS.zoomControl]: ZoomControl;
   [REGISTRY_KEYS.gameMode]: GameMode;
   [REGISTRY_KEYS.toast]: Toast;
   [REGISTRY_KEYS.audioManager]: AudioManager;
@@ -72,6 +83,7 @@ export interface RegistryTypes {
   [REGISTRY_KEYS.saveLoadPanel]: SaveLoadPanel;
   [REGISTRY_KEYS.settingsPanel]: SettingsPanel;
   [REGISTRY_KEYS.influencePanel]: InfluencePanel;
+  [REGISTRY_KEYS.tradeRoutePanel]: TradeRoutePanel;
   [REGISTRY_KEYS.mapRenderer]: MapRenderer;
   [REGISTRY_KEYS.introDone]: boolean;
   [REGISTRY_KEYS.treePanelOpen]: boolean;

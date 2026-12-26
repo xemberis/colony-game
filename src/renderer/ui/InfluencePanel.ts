@@ -1,7 +1,9 @@
 import Phaser from 'phaser';
 import { COLORS, FONTS } from './palette';
 import { REGISTRY_KEYS, registryGet } from './registry';
-import type { GameStore } from '../state/gameStore';
+import { panelHitArea } from './panelHitArea';
+import { panelRefresh } from './panelRefresh';
+import { STATE_EVENTS, type GameStore } from '../state/gameStore';
 
 /**
  * InfluencePanel（史官）：B2 影响力消费入口。
@@ -18,6 +20,10 @@ export class InfluencePanel {
   private readonly backdrop: Phaser.GameObjects.Graphics;
   private readonly infoText: Phaser.GameObjects.Text;
   private visible = false;
+  private destroyed = false;
+  private readonly schedule = panelRefresh(() => this.visible && !this.destroyed, () => this.refresh());
+  private readonly events = [STATE_EVENTS.DAY_TICK, STATE_EVENTS.RESOURCES_CHANGED, STATE_EVENTS.GRADE_CHANGED,
+    STATE_EVENTS.STATE_REPLACED, STATE_EVENTS.BUILDING_COMPLETED, STATE_EVENTS.BUILDING_REMOVED] as const;
 
   constructor(scene: Phaser.Scene, store: GameStore) {
     this.scene = scene;
@@ -28,7 +34,7 @@ export class InfluencePanel {
     this.backdrop.fillStyle(0x000000, 0.4);
     this.backdrop.fillRect(0, 0, scene.scale.width, scene.scale.height);
     this.backdrop.setDepth(1999).setVisible(false).setScrollFactor(0);
-    this.backdrop.setInteractive({ contains: (): boolean => true } as never, (): boolean => true);
+    this.backdrop.setInteractive(panelHitArea(scene.scale));
     this.backdrop.on('pointerdown', () => this.hide());
 
     const panelBg = scene.add.graphics();
@@ -38,15 +44,15 @@ export class InfluencePanel {
     panelBg.strokeRect(0, 0, InfluencePanel.PANEL_W, InfluencePanel.PANEL_H);
     panelBg.lineStyle(1, COLORS.GOLD_DIM, 0.6);
     panelBg.strokeRect(4, 4, InfluencePanel.PANEL_W - 8, InfluencePanel.PANEL_H - 8);
-    panelBg.setInteractive({ contains: (): boolean => true } as never, (): boolean => true);
+    panelBg.setInteractive(panelHitArea({ width: InfluencePanel.PANEL_W, height: InfluencePanel.PANEL_H }));
     this.container.add(panelBg);
 
-    const title = scene.add.text(InfluencePanel.PANEL_W / 2, 22, '史官 · 名望', {
+    const title = scene.add.text(InfluencePanel.PANEL_W / 2, 14, '史官 · 名望', {
       ...FONTS.panelHeading, color: '#C9A84C',
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0);
     this.container.add(title);
 
-    this.infoText = scene.add.text(24, 64, '', {
+    this.infoText = scene.add.text(24, 66, '', {
       ...FONTS.small, color: '#E6DCC3',
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0, 0.5);
     this.container.add(this.infoText);
@@ -70,7 +76,7 @@ export class InfluencePanel {
     ];
 
     rows.forEach((row, i) => {
-      const y = 104 + i * 58;
+      const y = 110 + i * 58;
       const label = scene.add.text(24, y, row.label, {
         ...FONTS.body, color: '#F5ECD7',
       } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0, 0.5);
@@ -102,6 +108,7 @@ export class InfluencePanel {
     this.container.add(closeBtn);
 
     this.layout();
+    for (const event of this.events) store.on(event, this.schedule.afterSettlement);
   }
 
   toggle(): void {
@@ -110,6 +117,7 @@ export class InfluencePanel {
   }
 
   show(): void {
+    if (this.destroyed) return;
     this.visible = true;
     this.refresh();
     this.container.setVisible(true);
@@ -118,6 +126,7 @@ export class InfluencePanel {
 
   hide(): void {
     this.visible = false;
+    this.schedule.cancel();
     this.container.setVisible(false);
     this.backdrop.setVisible(false);
   }
@@ -134,10 +143,20 @@ export class InfluencePanel {
   }
 
   private refresh(): void {
+    this.schedule.cancel();
     const inf = this.store.getInfluence();
     const cap = this.store.getInfluenceCap();
-    const gain = this.store.getState().grade + 1;
-    this.infoText.setText(`名望：${inf} / ${cap}　每日 +${gain}（国格越高产出越多，满则不再累积）`);
+    const balance = `名望：${inf} / ${cap}`;
+    if (this.store.isAtCalendarLimit()) {
+      this.infoText.setText(`${balance}　纪年已满，停止日结`);
+      return;
+    }
+    const base = this.store.getGrade() + 1;
+    const gross = this.store.getBaseInfluenceGain(this.store.getCurrentDay() + 1);
+    const gain = Math.max(0, Math.min(cap - inf, gross));
+    const extra = gross > base ? `　旬末清雅 +${gross - base}` : '';
+    const loss = gain < gross ? `　上限少收 ${gross - gain}` : '';
+    this.infoText.setText(`${balance}　明日预计 +${gain}\n国格 +${base}${extra}${loss}`);
   }
 
   private toast(): { show: (m: string, kind?: 'info' | 'error', durationMs?: number) => void } | null {
@@ -145,6 +164,11 @@ export class InfluencePanel {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.visible = false;
+    this.schedule.cancel();
+    for (const event of this.events) this.store.off(event, this.schedule.afterSettlement);
     this.container.destroy(true);
     this.backdrop.destroy(true);
   }

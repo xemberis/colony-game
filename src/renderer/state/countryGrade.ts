@@ -24,18 +24,15 @@ export interface GradeInput {
   diplomacyFlags: ReadonlySet<string>;
 }
 
+/** 判定和升格面板共用同一份资源顺序。 */
+export const GRADE_RESOURCES = ['gold', 'cloth', 'rite', 'bronze'] as const;
+
 /** 综合门槛：人口必达 + 列出的各资源必达；未列出的资源项不要求。 */
 export function meetsThreshold(t: GradeThreshold, input: GradeInput): boolean {
   if (input.population < t.population) return false;
   const res = input.resources;
-  const checks: [keyof GradeThreshold, ResourceId][] = [
-    ['gold', 'gold'],
-    ['cloth', 'cloth'],
-    ['rite', 'rite'],
-    ['bronze', 'bronze'],
-  ];
-  for (const [key, rid] of checks) {
-    const need = t[key];
+  for (const rid of GRADE_RESOURCES) {
+    const need = t[rid];
     if (need !== undefined && (res[rid] ?? 0) < need) return false;
   }
   return true;

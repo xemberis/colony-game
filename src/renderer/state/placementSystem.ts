@@ -3,6 +3,8 @@ import { canAfford } from '../data/resourceRegistry';
 import type { ResourceId } from '../data/resourceRegistry';
 import { getBuildingDef } from '../data/buildingRegistry';
 import type { WorldMapAccessor } from './worldMap';
+import { meetsTerrainPlacement } from './terrainOutput';
+import { isAdvancedHousing } from './housingEvolution';
 
 export interface MapBounds {
   width: number;
@@ -10,6 +12,7 @@ export interface MapBounds {
 }
 
 export type PlacementFailReason =
+  | 'upgrade_only'
   | 'insufficient_resources'
   | 'insufficient_labor'
   | 'out_of_bounds'
@@ -28,7 +31,7 @@ function isOutOfBounds(x: number, y: number, w: number, h: number, bounds: MapBo
   return x < 0 || y < 0 || x + w > bounds.width || y + h > bounds.height;
 }
 
-function aabbOverlap(
+export function aabbOverlap(
   ax: number, ay: number, aw: number, ah: number,
   bx: number, by: number, bw: number, bh: number,
 ): boolean {
@@ -49,36 +52,71 @@ export function canPlace(
   bounds: MapBounds,
   worldMap: WorldMapAccessor,
 ): PlacementResult {
+  if (isAdvancedHousing(def.id)) return { ok: false, reason: 'upgrade_only' };
+  const spatial = canPlaceFootprint(buildings, def, x, y, bounds, worldMap);
+  if (!spatial.ok) return spatial;
+  // Population is reserved as labor by GameStore, never charged as material.
+  const matCost = { ...def.cost };
+  delete matCost.people;
+  if (!canAfford(resources, matCost)) return { ok: false, reason: 'insufficient_resources' };
+  return { ok: true };
+}
+
+/** Spatial rules shared by paid placement, blueprints and relocation. */
+export function canPlaceFootprint(
+  buildings: readonly BuildingInstance[],
+  def: BuildingDef,
+  x: number,
+  y: number,
+  bounds: MapBounds,
+  worldMap: WorldMapAccessor,
+  ignoreIndex?: number,
+): PlacementResult {
   if (isOutOfBounds(x, y, def.size.width, def.size.height, bounds)) {
     return { ok: false, reason: 'out_of_bounds' };
   }
 
-  if (!worldMap.isBuildable(x, y, def.size.width, def.size.height)) {
+  if (!worldMap.isBuildable(x, y, def.size.width, def.size.height)
+    || !meetsTerrainPlacement(def, x, y, worldMap)) {
     return { ok: false, reason: 'unbuildable_terrain' };
   }
 
-  for (const existing of buildings) {
+  if (worldMap.hasRoad(x, y, def.size.width, def.size.height)) {
+    return { ok: false, reason: 'overlap' };
+  }
+
+  if (overlapsBuilding(buildings, x, y, def.size.width, def.size.height, ignoreIndex)) {
+    return { ok: false, reason: 'overlap' };
+  }
+
+  return { ok: true };
+}
+
+/** Building occupancy includes reserved upgrade footprints and uncommitted blueprints. */
+export function overlapsBuilding(
+  buildings: readonly BuildingInstance[], x: number, y: number,
+  width: number, height: number, ignoreIndex?: number,
+): boolean {
+  for (const [index, existing] of buildings.entries()) {
+    if (index === ignoreIndex) continue;
     const existingDef = getBuildingDef(existing.defId);
     // pessimistic: if any existing building has unknown def, refuse placement.
     // beats silently using 1x1 fallback that would let new buildings overlap a corrupted footprint.
     if (!existingDef) {
-      return { ok: false, reason: 'overlap' };
+      return true;
     }
-    const sz = existingDef.size;
+    const targetDef = existing.upgradingTo ? getBuildingDef(existing.upgradingTo) : undefined;
+    const sz = {
+      width: Math.max(existingDef.size.width, targetDef?.size.width ?? 0),
+      height: Math.max(existingDef.size.height, targetDef?.size.height ?? 0),
+    };
     if (aabbOverlap(
-      x, y, def.size.width, def.size.height,
+      x, y, width, height,
       existing.position.x, existing.position.y, sz.width, sz.height,
     )) {
-      return { ok: false, reason: 'overlap' };
+      return true;
     }
   }
 
-  // 占用制：people 不是材料（劳力门槛在 gameStore.placeBuilding 判），材料校验排除 people。
-  const matCost = { ...def.cost };
-  delete matCost.people;
-  if (!canAfford(resources, matCost)) {
-    return { ok: false, reason: 'insufficient_resources' };
-  }
-
-  return { ok: true };
+  return false;
 }

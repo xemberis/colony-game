@@ -61,6 +61,7 @@ export type BuildingCategory = '民生' | '工坊' | '礼制' | '军事' | '科�
 export type BuildingTier = 1 | 2 | 3 | 4;
 
 export type BuildingStatus =
+  | 'blueprint'
   | 'idle'
   | 'constructing'
   | 'working'
@@ -102,6 +103,8 @@ export interface BuildingDef {
   adjacencyBonus?: AdjacencyBonus[];
   /** Phase1：提供的住房容量（人口增长上限）。仅居住类建筑（民居/王宫等）设置。 */
   housingCapacity?: number;
+  /** 每栋运作建筑对曼哈顿半径内占地的清雅贡献。 */
+  elegance?: Readonly<{ value: number; radius: number }>;
   /** B-0：该建筑需要哪种阶层劳力。缺省='farmer'；无劳力需求的建筑(cost.people=0/undefined)忽略此字段 */
   classType?: PopulationClass;
 }
@@ -235,6 +238,10 @@ export interface CourtEvent {
   defaultTimeoutDays?: number;
   /** 2026-06-19：事件插画纹理 key（如 'evt_art_flood'）。有则 EventModal 在标题下展示一张插画；缺图静默回退纯文字。 */
   illustrationKey?: string;
+  /** Wide, full-width artwork and side-by-side live content when room permits. */
+  illustrationLayout?: 'wide';
+  /** Vertical cover alignment for wide art: 0 top, 1 bottom. */
+  illustrationCropY?: number;
 }
 
 // ============== Royal Decree (朝令) =====================================

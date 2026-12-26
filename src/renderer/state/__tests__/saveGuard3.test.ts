@@ -83,13 +83,13 @@ describe('#3 无迁移路径', () => {
 // ---------- #7 回归保险：未来版本 ----------
 
 describe('#7 未来版本报错含版本号', () => {
-  it('schemaVersion=10 的报错信息包含 "10"', () => {
-    expect(() => deserialize({ schemaVersion: 10, state: {} })).toThrow(/10/);
-    expect(() => deserialize({ schemaVersion: 10, state: {} })).toThrow(SaveLoadError);
+  it('schemaVersion=12 的报错信息包含未来版本与当前版本', () => {
+    expect(() => deserialize({ schemaVersion: 14, state: {} })).toThrow(/future schema version 14 \(current: 13\)/);
+    expect(() => deserialize({ schemaVersion: 14, state: {} })).toThrow(SaveLoadError);
   });
 
-  it('当前版本常量仍为 9（迁移链钉桩前提）', () => {
-    expect(SAVE_SCHEMA_VERSION).toBe(9);
+  it('当前版本常量为 11（迁移链钉桩前提）', () => {
+    expect(SAVE_SCHEMA_VERSION).toBe(13);
   });
 });
 

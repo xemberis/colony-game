@@ -268,7 +268,7 @@ describe('c923-28 钉子五：effects.target 与 cost 键名全量注册（只�
     const used = [...new Set(COST_ROWS.map((r) => r.resource))].sort();
     expect(used).toEqual(['bronze', 'cloth', 'gold', 'grain', 'people', 'rite', 'stone', 'wood']);
     const unconsumed = registry.filter((k) => !used.includes(k)).sort();
-    expect(unconsumed).toEqual(['hemp', 'influence', 'tin']); // B3 中间品 + B2 名望：确不用于朝令成本
+    expect(unconsumed).toEqual(['charcoal', 'hemp', 'influence', 'tin', 'wine']); // B3 中间品 + B2 名望：确不用于朝令成本
     for (const k of used) expect(registry).toContain(k);
   });
 });

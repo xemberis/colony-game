@@ -1,7 +1,17 @@
-import { app, BrowserWindow, shell, ipcMain, dialog } from 'electron';
+import { app, BrowserWindow, shell, ipcMain, dialog, type OpenDialogOptions, type SaveDialogOptions } from 'electron';
 import { join } from 'path';
 import { mkdirSync, existsSync } from 'fs';
-import { readFile, writeFile, readdir, mkdir, stat, rename, copyFile } from 'fs/promises';
+import { writeFile, readdir, lstat, rename } from 'fs/promises';
+import { withSavePublication, withSaveTemporary } from './savePublication';
+import { readSaveSnapshot } from './saveSnapshot';
+import { matchesSavePreview, previewSaveSlot, readSaveGeneration, validateNewSnapshot } from './saveSlotPreview';
+import type { SaveWriteResult } from '../shared/saveMeta';
+import { readFounding, type SaveMeta } from '../shared/saveMeta';
+import type { SaveExportResult } from '../shared/saveExportResult';
+import type { SaveImportResult } from '../shared/saveImportResult';
+import { readValidatedSave, rotateSaveBackup } from './saveRotation';
+import { writeSaveExport } from './saveExport';
+import { importSlotOccupied, publishSaveImport, readSaveImport } from './saveImport';
 
 // c1006-04（案 b，主班 2026-10-06 拍板）：加用户命名空间层——多 Windows 账号
 // 各自独立存档，互不串档。配方单源：colony-userdata-3path-verdict-20261006.md。
@@ -168,29 +178,67 @@ function createWindow(): void {
 
 const VALID_SLOT_RE = /^[a-z0-9_-]{1,32}$/;
 const MAX_SAVE_BYTES = 10 * 1024 * 1024;
+const pendingSlotWrites = new Map<string, Promise<unknown>>();
 
-ipcMain.handle('save-game', async (_event, slot: unknown, json: unknown): Promise<boolean> => {
+async function withSlotAccess<T>(slot: string, operation: () => Promise<T>): Promise<T> {
+  // 同一进程内，同槽预览、指定版本读取与写入按接收顺序执行。前一笔报错不阻塞后续操作。
+  const previous = pendingSlotWrites.get(slot);
+  const current = previous === undefined ? operation() : previous.then(operation, operation);
+  pendingSlotWrites.set(slot, current);
+  try {
+    return await current;
+  } finally {
+    if (pendingSlotWrites.get(slot) === current) pendingSlotWrites.delete(slot);
+  }
+}
+
+ipcMain.handle('preview-save-slot', async (_event, slot: unknown) => {
+  if (typeof slot !== 'string' || !VALID_SLOT_RE.test(slot)) throw new Error('无效的存档槽');
+  const primary = join(app.getPath('userData'), 'saves', `${slot}.json`);
+  return withSlotAccess(slot, () => previewSaveSlot(primary, MAX_SAVE_BYTES));
+});
+
+ipcMain.handle('read-save-generation', async (_event, slot: unknown, source: unknown, hash: unknown) => {
+  if (typeof slot !== 'string' || !VALID_SLOT_RE.test(slot)) throw new Error('无效的存档槽');
+  if (source !== 'primary' && source !== 'backup') throw new Error('无效的存档版本');
+  const path = join(app.getPath('userData'), 'saves', `${slot}.json${source === 'backup' ? '.bak' : ''}`);
+  return withSlotAccess(slot, () => readSaveGeneration(path, MAX_SAVE_BYTES, hash));
+});
+
+ipcMain.handle('save-game', async (_event, slot: unknown, json: unknown, revision?: unknown): Promise<SaveWriteResult> => {
   if (typeof slot !== 'string' || !VALID_SLOT_RE.test(slot)) throw new Error(`invalid slot for save-game (typeof ${typeof slot}; must match [a-z0-9_-]{1,32})`);
   if (typeof json !== 'string') throw new Error(`invalid json payload for save-game slot "${slot}" (typeof ${typeof json})`);
   if (json.length > MAX_SAVE_BYTES) throw new Error(`save data exceeds 10 MB cap for slot "${slot}": ${json.length} bytes > ${MAX_SAVE_BYTES} bytes`);
-  const savesDir = join(app.getPath('userData'), 'saves');
-  await mkdir(savesDir, { recursive: true });
-  // 原子写：先落 .tmp 再 rename 替换，进程中断不会留下半截存档；
-  // 覆盖前把旧档复制为 .bak，每槽保留前一代以便回退。
-  const target = join(savesDir, `${slot}.json`);
-  const tmp = join(savesDir, `${slot}.json.tmp`);
-  const bak = join(savesDir, `${slot}.json.bak`);
-  await writeFile(tmp, json, 'utf-8');
-  if (existsSync(target)) await copyFile(target, bak);
-  await rename(tmp, target);
-  return true;
+  return withSlotAccess(slot, async () => {
+    const savesDir = join(app.getPath('userData'), 'saves');
+    // 原子写：先落 .tmp 再 rename 替换，进程中断不会留下半截存档；
+    // 覆盖前仅把可读的旧档轮换到 .bak；坏主档不能替换上一份可用备份。
+    const target = join(savesDir, `${slot}.json`);
+    const bak = join(savesDir, `${slot}.json.bak`);
+    validateNewSnapshot(json);
+    return withSavePublication<SaveWriteResult>(target, async () => {
+      if (!await matchesSavePreview(target, MAX_SAVE_BYTES, revision)) return 'changed';
+      return withSaveTemporary<SaveWriteResult>(join(savesDir, `${slot}.json.tmp`), async tmp => {
+        await writeFile(tmp, json, { encoding: 'utf-8', flush: true, flag: 'wx' });
+        // 不受进程间互斥约束的工具仍可能替换文件，轮换前重新核对两代。
+        if (revision !== undefined && !await matchesSavePreview(target, MAX_SAVE_BYTES, revision)) return 'changed';
+        await rotateSaveBackup(target, bak, MAX_SAVE_BYTES);
+        await rename(tmp, target);
+        return true;
+      });
+    });
+  });
 });
 
 ipcMain.handle('load-game', async (_event, slot: unknown): Promise<string | null> => {
   if (typeof slot !== 'string' || !VALID_SLOT_RE.test(slot)) throw new Error(`invalid slot for load-game (typeof ${typeof slot}; must match [a-z0-9_-]{1,32})`);
   const fp = join(app.getPath('userData'), 'saves', `${slot}.json`);
-  if (!existsSync(fp)) return null;
-  return await readFile(fp, 'utf-8');
+  try {
+    return (await readSaveSnapshot(fp, MAX_SAVE_BYTES)).json;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  }
 });
 
 // c1006-08（坏档只读回退·保守形态）：读前一代 .bak 备份——不提正不覆盖坏档（坏档保留供排障）。
@@ -198,9 +246,8 @@ ipcMain.handle('load-game', async (_event, slot: unknown): Promise<string | null
 ipcMain.handle('load-game-bak', async (_event, slot: unknown): Promise<string | null> => {
   if (typeof slot !== 'string' || !VALID_SLOT_RE.test(slot)) throw new Error(`invalid slot for load-game-bak (typeof ${typeof slot}; must match [a-z0-9_-]{1,32})`);
   const fp = join(app.getPath('userData'), 'saves', `${slot}.json.bak`);
-  if (!existsSync(fp)) return null;
   try {
-    return await readFile(fp, 'utf-8');
+    return (await readSaveSnapshot(fp, MAX_SAVE_BYTES)).json;
   } catch {
     return null;
   }
@@ -209,35 +256,101 @@ ipcMain.handle('load-game-bak', async (_event, slot: unknown): Promise<string | 
 ipcMain.handle('list-saves', async (): Promise<string[]> => {
   const savesDir = join(app.getPath('userData'), 'saves');
   if (!existsSync(savesDir)) return [];
-  const files = await readdir(savesDir);
-  return files.filter(f => f.endsWith('.json')).map(f => f.slice(0, -5));
+  const files = await readdir(savesDir, { withFileTypes: true });
+  return files.filter(f => f.isFile() && f.name.endsWith('.json'))
+    .map(f => f.name.slice(0, -5)).filter(name => VALID_SLOT_RE.test(name)).sort();
 });
 
-ipcMain.handle('save-meta', async (_event, slot: unknown): Promise<{ slot: string; savedAt: number; currentDay: number | null } | null> => {
+async function getSlotEntry(path: string) {
+  try {
+    return await lstat(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    // Read failures are not empty slots and should not invite overwrites.
+    throw err;
+  }
+}
+
+ipcMain.handle('save-meta', async (_event, slot: unknown): Promise<SaveMeta | null> => {
   if (typeof slot !== 'string' || !VALID_SLOT_RE.test(slot)) throw new Error(`invalid slot for save-meta (typeof ${typeof slot}; must match [a-z0-9_-]{1,32})`);
   const fp = join(app.getPath('userData'), 'saves', `${slot}.json`);
-  if (!existsSync(fp)) return null;
-  let mtimeMs = 0;
-  try {
-    mtimeMs = (await stat(fp)).mtimeMs;
-  } catch {
-    // mtime 拿不到就退化为 0，不影响读档。
+  const primary = await getSlotEntry(fp);
+  if (primary === null) {
+    const backup = await getSlotEntry(`${fp}.bak`);
+    if (!backup?.isFile()) return null;
+    // 只标出备份的存在和文件时间；等玩家确认读档再读取和校验内容。
+    return { slot, savedAt: backup.mtimeMs, currentDay: null, backupOnly: true };
   }
+  if (!primary.isFile()) throw new Error('存档路径不是普通文件');
+  const { mtimeMs } = primary;
   try {
-    const raw = await readFile(fp, 'utf-8');
-    const data = JSON.parse(raw) as { savedAt?: unknown; state?: { currentDay?: unknown } };
+    const { json: raw } = await readSaveSnapshot(fp, MAX_SAVE_BYTES);
+    const data = JSON.parse(raw) as { savedAt?: unknown; state?: { currentDay?: unknown; founding?: unknown; mode?: unknown } };
+    const founding = readFounding(data.state?.founding);
+    const mode = data.state?.mode;
     return {
       slot,
-      savedAt: typeof data.savedAt === 'number' ? data.savedAt : mtimeMs,
+      ...(founding && { countryName: founding.countryName }),
+      ...(mode === 'story' || mode === 'sandbox' ? { mode } : {}),
+      savedAt: typeof data.savedAt === 'number' && Number.isFinite(new Date(data.savedAt).getTime()) ? data.savedAt : mtimeMs,
       currentDay:
-        data.state !== undefined && typeof data.state.currentDay === 'number'
+        data.state && typeof data.state.currentDay === 'number' && Number.isFinite(data.state.currentDay) && data.state.currentDay >= 0
           ? data.state.currentDay
           : null,
     };
-  } catch {
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code && code !== 'ERR_ENCODING_INVALID_ENCODED_DATA') throw err;
     // 存档 JSON 损坏时仍给出文件时间，让面板能显示"此槽有存档（损坏）"由读档流程报错。
     return { slot, savedAt: mtimeMs, currentDay: null };
   }
+});
+
+ipcMain.handle('export-save', async (_event, slot: unknown): Promise<SaveExportResult> => {
+  if (typeof slot !== 'string' || !VALID_SLOT_RE.test(slot)) throw new Error('无效的存档槽');
+  // Use the last completed generation available when export starts, without holding the
+  // save queue open while the player chooses a destination.
+  await pendingSlotWrites.get(slot)?.catch(() => {});
+  const savesDir = join(app.getPath('userData'), 'saves');
+  const source = join(savesDir, `${slot}.json`);
+  const primary = await readValidatedSave(source, MAX_SAVE_BYTES);
+  const bytes = primary ?? await readValidatedSave(`${source}.bak`, MAX_SAVE_BYTES);
+  if (bytes === null) return 'unavailable';
+
+  const options: SaveDialogOptions = {
+    title: '导出存档',
+    defaultPath: join(app.getPath('documents'), `邦国录-${slot}-${new Date().toISOString().slice(0, 10)}.json`),
+    filters: [{ name: '邦国录存档', extensions: ['json'] }],
+  };
+  const result = mainWindow !== null && !mainWindow.isDestroyed()
+    ? await dialog.showSaveDialog(mainWindow, options)
+    : await dialog.showSaveDialog(options);
+  if (result.canceled || !result.filePath) return 'cancelled';
+  await writeSaveExport(result.filePath, bytes, savesDir);
+  return primary === null ? 'backup' : 'primary';
+});
+
+ipcMain.handle('import-save', async (_event, slot: unknown): Promise<SaveImportResult> => {
+  if (typeof slot !== 'string' || !/^slot[123]$/.test(slot)) throw new Error('只能导入到手动存档槽');
+  await pendingSlotWrites.get(slot)?.catch(() => {});
+  const primary = join(app.getPath('userData'), 'saves', `${slot}.json`);
+  if (await importSlotOccupied(primary)) return 'occupied';
+
+  const options: OpenDialogOptions = {
+    title: '导入存档',
+    defaultPath: app.getPath('documents'),
+    properties: ['openFile'],
+    filters: [{ name: '邦国录存档', extensions: ['json'] }],
+  };
+  const { canceled, filePaths } = mainWindow !== null && !mainWindow.isDestroyed()
+    ? await dialog.showOpenDialog(mainWindow, options)
+    : await dialog.showOpenDialog(options);
+  const source = filePaths[0];
+  if (canceled || source === undefined) return 'cancelled';
+  const bytes = await readSaveImport(source, MAX_SAVE_BYTES);
+  if (bytes === null) return 'incompatible';
+  return withSlotAccess(slot, () =>
+    withSavePublication(primary, () => publishSaveImport(primary, bytes)));
 });
 
 app.whenReady().then(() => {

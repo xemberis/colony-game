@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { terrainColor, resourceNodeColor, TILE_SIZE, NODE_MARKER_INSET } from '../mapColors';
+import { terrainColor, resourceNodeColor, resourceNodePoints, TILE_SIZE, NODE_MARKER_INSET } from '../mapColors';
 import { COLORS } from '../../ui/palette';
 import { TERRAIN_KINDS, RESOURCE_NODE_KINDS } from '../../data/mapSchema';
 
@@ -67,4 +67,17 @@ describe('layout constants', () => {
     expect(NODE_MARKER_INSET).toBeGreaterThan(0);
     expect(NODE_MARKER_INSET * 2).toBeLessThan(TILE_SIZE);
   });
+});
+
+it('uses distinguishable forest, stone, and river silhouettes, including outlines inside the isometric tile', () => {
+  const tileH = 48;
+  const y = -tileH * 0.10;
+  const shapes = (['forest_node', 'stone_node', 'river_node'] as const)
+    .map(kind => resourceNodePoints(kind, 0, y, tileH * 0.32 + 1.2));
+  expect(shapes.map(points => points.length)).toEqual([3, 4, 8]);
+  for (const shape of shapes) {
+    for (const point of shape) {
+      expect(Math.abs(point.x) / tileH + Math.abs(point.y) / (tileH / 2)).toBeLessThan(1);
+    }
+  }
 });

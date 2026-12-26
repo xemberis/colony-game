@@ -24,10 +24,10 @@ function resolvePrefixTarget(req: string): Set<string> | undefined {
 }
 
 describe('buildingRefs 建筑配置表引用完整性', () => {
-  it('① 建筑 id 全表唯一且数量恒定（=35，防复制粘贴撞 id）', () => {
+  it('① 建筑 id 全表唯一且数量恒定（ =43，防复制粘贴撞 id）', () => {
     const list = BUILDINGS.map((b) => b.id);
     expect(new Set(list).size).toBe(list.length);
-    expect(list.length).toBe(35);
+    expect(list.length).toBe(43);
   });
 
   it('② upgradeRequires 前缀合法且逐条可解析（悬空即列出「哪个建筑的哪一条」）', () => {

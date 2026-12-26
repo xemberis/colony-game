@@ -1,5 +1,7 @@
 import Phaser from 'phaser';
-import { COLORS, FONTS, UI } from './palette';
+import { COLORS, COLORS_HEX, FONTS, UI } from './palette';
+import { HUD_CHROME, planHudLayout } from './hudLayout';
+import { bindPanelClick } from './panelClick';
 import { REGISTRY_KEYS, registryGet } from './registry';
 import { TOP_BAR_RESOURCE_IDS, INTERMEDIATE_RESOURCE_IDS } from '../data/resourceRegistry';
 import type { ResourceId } from '../data/resourceRegistry';
@@ -8,6 +10,8 @@ import { STATE_EVENTS } from '../state/gameStore';
 import { dayToCalendar } from '../state/calendar';
 import { RESOURCE_LABEL } from './courtFormat';
 import { actFor } from '../data/actTimeline';
+import type { GameStateEventMap } from '../state/stateEvents';
+import { oreDispatch } from './oreDispatch';
 
 const SEASON_CN: readonly string[] = ['春', '夏', '秋', '冬'];
 
@@ -35,6 +39,8 @@ const RESOURCE_COLOR: Record<ResourceId, number> = {
   rite: COLORS.STONE_GREEN,
   hemp: COLORS.STONE_GREEN,
   tin: COLORS.ASH,
+  charcoal: COLORS.ASH,
+  wine: COLORS.CINNABAR,
   influence: COLORS.GOLD,
 };
 
@@ -64,6 +70,8 @@ export class HUD {
   private gradeBadgeBg: Phaser.GameObjects.Graphics | null = null;
   private gradeBadgeText: Phaser.GameObjects.Text | null = null;
   private gradeBadgeX = 0;
+  private gradeBadgeY = 24;
+  private gradeBadgeWidth = 106;
   private gradeBadgeTween: Phaser.Tweens.Tween | null = null;
   // Slice I 动画顺滑化：资源数字差值 tween（300ms 缓动到目标值）
   private prevResourceValues: Map<ResourceId, number> = new Map();
@@ -105,10 +113,51 @@ export class HUD {
   // P1 信息可视化：点击资源 token 打开供需面板；点击国格徽章打开升格目标面板
   private resourceTokenZones: Map<ResourceId, Phaser.GameObjects.Zone> = new Map();
   private gradeBadgeZone: Phaser.GameObjects.Zone | null = null;
+  private settlementBg: Phaser.GameObjects.Graphics | null = null;
+  private settlementButtons: { bg: Phaser.GameObjects.Graphics; label: Phaser.GameObjects.Text; zone: Phaser.GameObjects.Zone }[] = [];
+  private warehouseLabel: Phaser.GameObjects.Text | null = null;
+  private warehouseZone: Phaser.GameObjects.Zone | null = null;
+  private dispatchLabel: Phaser.GameObjects.Text | null = null;
+  private dispatchQueued = false;
+  private receipt?: { day: number; id: string; tin: number; grain: number };
+  // One shipment can emit several events per day. Only draw its final position.
+  private readonly queueDispatch = (): void => {
+    if (this.dispatchQueued) return;
+    this.dispatchQueued = true;
+    queueMicrotask(() => {
+      if (!this.dispatchQueued) return;
+      this.dispatchQueued = false;
+      this.layoutDispatch();
+    });
+  };
+  private readonly onDelivery = (delivery: GameStateEventMap['state:tradeRouteDelivered']): void => {
+    const tin = delivery.to === 'capital' ? delivery.cargo.tin ?? 0 : 0;
+    const grain = delivery.to === 'mining_town' ? delivery.cargo.grain ?? 0 : 0;
+    if (tin || grain) this.receipt = { day: this.store.getCurrentDay(), id: delivery.id, tin, grain };
+    this.queueDispatch();
+  };
+  private readonly resetDispatch = (): void => {
+    this.receipt = undefined;
+    this.layoutDispatch();
+  };
+  private onSettlementChanged = (): void => {
+    for (const f of this.floatTexts) { f.tw.stop(); f.t.destroy(); }
+    this.floatTexts = [];
+    this.onReplaced();
+    this.layoutSettlements();
+  };
+  private onSettlementUnlocked = (): void => this.layoutSettlements();
 
   // 监听器引用（destroy 解绑）
   private onResources = (): void => this.refreshResources();
-  private onDayTick = (): void => { this.refreshDate(); this.refreshCraftResources(); };
+  private onDayTick = (): void => {
+    this.refreshDate();
+    this.refreshCraftResources();
+    // A crisis suspends passive decay. The deadline still advances even when
+    // neither morale nor wrath emits a change event for several days.
+    const deadline = this.store.getUltimatum();
+    if (deadline.active) this.refreshWrath(deadline);
+  };
   private onSeasonTick = (): void => this.refreshDate();
   private onYearTick = (): void => this.refreshDate();
   private onPaused = (): void => this.refreshSpeed();
@@ -125,6 +174,7 @@ export class HUD {
     this.refreshGrade(false);
     this.refreshSentiment();
     this.refreshCraftResources();
+    this.layoutSettlements();
   };
 
   constructor(scene: Phaser.Scene, store: GameStore) {
@@ -134,7 +184,8 @@ export class HUD {
     this.container.setScrollFactor(0).setDepth(1000);
 
     this.bgGfx = scene.add.graphics();
-    this.container.add(this.bgGfx);
+    this.toolbarBg = scene.add.graphics();
+    this.container.add([this.bgGfx, this.toolbarBg]);
 
     this.dateText = scene.add.text(0, 0, '', { ...FONTS.body, color: '#F5ECD7' } as Phaser.Types.GameObjects.Text.TextStyle);
     this.container.add(this.dateText);
@@ -143,20 +194,20 @@ export class HUD {
     this.gradeBadgeBg = scene.add.graphics();
     this.container.add(this.gradeBadgeBg);
     this.gradeBadgeText = scene.add.text(0, 0, '', {
-      ...FONTS.glyph,
-      color: '#C9A84C',
-    } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0, 0.5);
+      ...FONTS.glyph, fontSize: '15px',
+      color: COLORS_HEX.LACQUER_LABEL,
+    } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0.5);
     this.container.add(this.gradeBadgeText);
 
     // A1：双轴民心米（心/怨）
     this.moraleText = scene.add.text(0, 0, '', {
-      ...FONTS.glyph, color: '#4A7C59',
+      ...FONTS.glyph, fontSize: '14px', color: HUD_CHROME.positive,
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0, 0.5);
     this.wrathText = scene.add.text(0, 0, '', {
-      ...FONTS.glyph, color: '#B71C1C',
+      ...FONTS.glyph, fontSize: '14px', color: HUD_CHROME.danger,
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0, 0.5);
     this.craftText = scene.add.text(0, 0, '', {
-      ...FONTS.small, color: '#E6DCC3',
+      ...FONTS.small, color: '#E6DCC3', align: 'right',
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(1, 0.5);
     // P2 三幕时间轴：幕名（工具栏中段）
     this.actText = scene.add.text(0, 0, '', {
@@ -184,6 +235,11 @@ export class HUD {
     store.on(STATE_EVENTS.PAUSED_CHANGED, this.onPaused);
     store.on(STATE_EVENTS.SPEED_CHANGED, this.onSpeed);
     store.on(STATE_EVENTS.STATE_REPLACED, this.onReplaced);
+    store.on(STATE_EVENTS.STATE_REPLACED, this.resetDispatch);
+    store.on(STATE_EVENTS.TRADE_ROUTE_CHANGED, this.queueDispatch);
+    store.on(STATE_EVENTS.TRADE_ROUTE_DELIVERED, this.onDelivery);
+    store.on(STATE_EVENTS.SETTLEMENT_SWITCHED, this.onSettlementChanged);
+    store.on(STATE_EVENTS.SETTLEMENT_UNLOCKED, this.onSettlementUnlocked);
     store.on(STATE_EVENTS.GRADE_CHANGED, this.onGradeChanged);
     store.on(STATE_EVENTS.MORALE_CHANGED, this.onMoraleChanged);
     store.on(STATE_EVENTS.WRATH_CHANGED, this.onWrathChanged);
@@ -194,127 +250,106 @@ export class HUD {
     const w = this.scene.scale.width;
     const h = UI.topbarHeight;
 
+    const grid = planHudLayout(w, TOP_BAR_RESOURCE_IDS.indexOf('people'), TOP_BAR_RESOURCE_IDS.length);
     this.bgGfx.clear();
-    this.bgGfx.fillStyle(COLORS.BG_INK, 0.96);
+    this.bgGfx.fillStyle(HUD_CHROME.ink, 0.98);
     this.bgGfx.fillRect(0, 0, w, h);
-    this.bgGfx.lineStyle(1, COLORS.GOLD_DIM, 0.6);
+    this.bgGfx.lineStyle(1, HUD_CHROME.rim, 0.8);
     this.bgGfx.lineBetween(0, h - 0.5, w, h - 0.5);
-    this.bgGfx.lineStyle(1, COLORS.GOLD_DIM, 0.8);
-    this.bgGfx.lineBetween(0, h, w, h);
-
-    // 资源区域：左侧起，每个资源占 ~104px。早期 84px 太挤（数字贴下一个色块），
-    // 且"民"改成 X/Y 后更宽；放宽到 104 让每项有呼吸感。日期块动态贴在 cursorX 之后，
-    // 1280px 最小宽度下 8×104 + 日期 + 国格仍排得下。
-    const tokenW = 104;
-    // 2026-06-19：「民」token 显示"现有/上限 + 趋势箭头"（如 120/120 ▲），三位数时远超普通 token 宽度，
-    // 会顶到下一个"布"。给它略宽的槽位 + refreshResources 里把该数字字号调小到 16px，两者配合容下三位数；
-    // 不取过大值(150)以免 1280 最小宽度下把日期挤进右侧按钮。
-    const peopleTokenW = 120;
-    const padX = 12;
-    let cursorX = padX;
-    const tokenY = Math.floor(h / 2);
-
+    const peopleTokenW = grid.stock[TOP_BAR_RESOURCE_IDS.indexOf('people')]!.width;
     // 重建 / 更新每个资源 token（Slice E High #1：layout 必须重定位 swatch/label/txt 三件套，
     // 否则窗口缩放后色块和资源名会卡在初始坐标，只有数字跟着走）
-    for (const id of TOP_BAR_RESOURCE_IDS) {
+    for (const [index, id] of TOP_BAR_RESOURCE_IDS.entries()) {
+      const { x: tokenX, width: tokenSpan } = grid.stock[index]!;
       let token = this.resourceTokens.get(id);
       if (!token) {
         const swatch = this.scene.add.graphics();
-        swatch.fillStyle(RESOURCE_COLOR[id], 1);
-        swatch.fillRect(0, -7, 14, 14);
-        swatch.lineStyle(1, COLORS.INK, 0.8);
-        swatch.strokeRect(0, -7, 14, 14);
         this.container.add(swatch);
 
         // Slice H：资源字形改墨笔金字（serif + bold + GOLD），小字号比 swatch 略高一点
         const label = this.scene.add.text(0, 0, RESOURCE_LABEL[id], {
-          ...FONTS.glyph,
-        } as Phaser.Types.GameObjects.Text.TextStyle);
+          ...FONTS.glyph, fontSize: '14px', color: HUD_CHROME.muted,
+        } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0.5);
         this.container.add(label);
 
         const txt = this.scene.add.text(0, 0, '0', {
-          ...FONTS.number,
+          ...FONTS.number, fontSize: id === 'people' ? '16px' : '17px',
           color: '#F5ECD7',
-        } as Phaser.Types.GameObjects.Text.TextStyle);
+        } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0.5);
         this.container.add(txt);
 
         token = { swatch, label, txt };
         this.resourceTokens.set(id, token);
       }
-      const tokenX = cursorX;
-      token.swatch.setPosition(cursorX, tokenY);
-      token.label.setPosition(cursorX + 18, tokenY - 9);
-      token.txt.setPosition(cursorX + 36, tokenY - 9);
-      const tokenSpan = id === 'people' ? peopleTokenW : tokenW;
-      if (id === 'people') { this.peopleTokenX = cursorX; }
+      token.swatch.clear();
+      token.swatch.fillStyle(HUD_CHROME.plate, 1);
+      token.swatch.fillRect(0, 0, tokenSpan, 38);
+      token.swatch.fillStyle(RESOURCE_COLOR[id], 1);
+      token.swatch.fillRect(3, 6, 2, 26);
+      token.swatch.setPosition(tokenX, 5);
+      token.label.setPosition(tokenX + tokenSpan / 2, 14);
+      token.txt.setPosition(tokenX + tokenSpan / 2, 31);
+      if (id === 'people') { this.peopleTokenX = tokenX; }
       else {
         // P1：非「民」token 均可点 → 打开供需面板（民已有人口面板专属点击区）
         let zone = this.resourceTokenZones.get(id);
         if (!zone) {
-          zone = this.scene.add.zone(0, 0, tokenW, 28).setOrigin(0, 0).setInteractive({ useHandCursor: true });
-          zone.on('pointerup', () => {
+          zone = this.scene.add.zone(0, 0, tokenSpan, 38).setOrigin(0, 0).setInteractive({ useHandCursor: true });
+          bindPanelClick(zone, () => {
             registryGet(this.scene.registry, REGISTRY_KEYS.productionPanel)?.toggle?.();
           });
           this.resourceTokenZones.set(id, zone);
           this.container.add(zone);
         }
-        zone.setPosition(tokenX, tokenY - 16).setSize(tokenW, 28);
+        zone.setPosition(tokenX, 5).setSize(tokenSpan, 38);
       }
-      cursorX += tokenSpan;
     }
 
-    // A1：双轴民心（资源区右侧，日期左侧）
-    const sentimentGap = 16;
-    this.sentimentX = cursorX + sentimentGap;
-    this.moraleText?.setPosition(this.sentimentX, tokenY - 9);
-    this.wrathText?.setPosition(this.sentimentX + 92, tokenY - 9);
-    cursorX = this.sentimentX + 184;
-
-    // 2026-06-17：覆盖"民"token 的点击区，开关人口详情面板（PopulationPanel）
     if (!this.populationZone) {
       this.populationZone = this.scene.add.zone(0, 0, peopleTokenW, 28).setOrigin(0, 0)
         .setInteractive({ useHandCursor: true });
       // pointerup（非 pointerdown）：否则打开的那一下"松手"会落到刚弹出的面板遮罩上→秒关（"按着才看得见"bug）
-      this.populationZone.on('pointerup', () => {
+      bindPanelClick(this.populationZone, () => {
         const panel = registryGet(this.scene.registry, REGISTRY_KEYS.populationPanel);
         panel?.toggle?.();
       });
       this.container.add(this.populationZone);
     }
-    this.populationZone.setPosition(this.peopleTokenX, tokenY - 16).setSize(peopleTokenW, 28);
+    this.populationZone.setPosition(this.peopleTokenX, 5).setSize(peopleTokenW, 38);
 
     // 日期文字：放在资源区右侧，紧跟 cursorX（J-1 修缺陷 #4：v0.7 用 w/2-80
     // 固定位置，资源 token 多时会和日期重叠；现在动态贴在最后一个 token 后面）
-    const dateGapX = 18;
-    this.dateText.setPosition(cursorX + dateGapX, tokenY - 9);
-
-    // 国格徽章：日期块右侧固定偏移处（为日期文本预留 ~175px，避免随日期长度抖动）
-    this.gradeBadgeX = cursorX + dateGapX + 175;
-    this.layoutGradeBadge(tokenY);
-
-    // P1：国格徽章点击区 → 升格目标面板（徽章宽随级名变化，点击区给固定 112px 安全宽度）
+    const railMid = h + UI.toolbarHeight / 2;
+    this.dateText.setPosition(grid.dateX + 6, railMid - 9).setFontSize(14);
+    this.gradeBadgeX = grid.gradeX;
+    this.gradeBadgeWidth = grid.gradeWidth;
+    this.gradeBadgeY = railMid;
+    this.layoutGradeBadge(railMid);
+    this.sentimentX = grid.moraleX;
+    this.moraleText?.setPosition(grid.moraleX + 4, railMid);
+    this.wrathText?.setPosition(grid.wrathX + 4, railMid);
     if (!this.gradeBadgeZone) {
       this.gradeBadgeZone = this.scene.add.zone(0, 0, 112, 30).setOrigin(0, 0).setInteractive({ useHandCursor: true });
-      this.gradeBadgeZone.on('pointerup', () => {
+      bindPanelClick(this.gradeBadgeZone, () => {
         registryGet(this.scene.registry, REGISTRY_KEYS.gradePanel)?.toggle?.();
       });
       this.container.add(this.gradeBadgeZone);
     }
-    this.gradeBadgeZone.setPosition(this.gradeBadgeX, Math.floor(UI.topbarHeight / 2) - 15).setSize(112, 30);
+    this.gradeBadgeZone.setPosition(this.gradeBadgeX, railMid - 14).setSize(this.gradeBadgeWidth, 28);
 
     // 速度按钮（右侧）
-    const btnSize = 32;
-    const btnGap = 6;
+    const btnSize = grid.controlSize;
+    const btnGap = grid.gap;
     const btnY = Math.floor((h - btnSize) / 2);
     const labels: { speed: 0 | 1 | 2 | 3; text: string }[] = [
-      { speed: 0, text: '||' },
-      { speed: 1, text: '>' },
-      { speed: 2, text: '>>' },
-      { speed: 3, text: '>>>' },
+      { speed: 0, text: 'Ⅱ' },
+      { speed: 1, text: '1×' },
+      { speed: 2, text: '2×' },
+      { speed: 3, text: '3×' },
     ];
     // 先给"?"按钮留位（speed 按钮往左挪一格）
-    const helpBtnW = 28;
-    const helpBtnX = w - padX - labels.length * (btnSize + btnGap) + btnGap - helpBtnW - btnGap * 2;
+    const helpBtnW = grid.auxiliarySize;
+    const helpBtnX = grid.speedStart - helpBtnW - btnGap * 2;
     if (!this.helpZone) {
       this.helpBg = this.scene.add.graphics();
       this.helpLabel = this.scene.add.text(0, 0, '?', {
@@ -323,7 +358,7 @@ export class HUD {
       this.helpZone = this.scene.add.zone(0, 0, helpBtnW, btnSize).setOrigin(0, 0)
         .setInteractive({ useHandCursor: true });
       // 2026-06-19：「?」改为打开「典册」（新手引导/百科），比重放一次性欢迎引导更有用、可随时查
-      this.helpZone.on('pointerup', () => {
+      bindPanelClick(this.helpZone, () => {
         registryGet(this.scene.registry, REGISTRY_KEYS.audioManager)?.playUi?.('sfx_click');
         const codex = registryGet(this.scene.registry, REGISTRY_KEYS.codexPanel);
         codex?.toggle?.();
@@ -333,7 +368,7 @@ export class HUD {
     if (this.helpZone && this.helpBg && this.helpLabel) {
       this.helpZone.setPosition(helpBtnX, btnY).setSize(helpBtnW, btnSize);
       this.helpBg.clear();
-      this.helpBg.fillStyle(COLORS.WOOD, 0.7);
+      this.helpBg.fillStyle(HUD_CHROME.plate, 1);
       this.helpBg.fillRect(helpBtnX, btnY, helpBtnW, btnSize);
       this.helpBg.lineStyle(1, COLORS.GOLD_DIM, 1);
       this.helpBg.strokeRect(helpBtnX, btnY, helpBtnW, btnSize);
@@ -341,7 +376,7 @@ export class HUD {
     }
 
     // A-1：设置按钮（顶栏右侧，? 按钮左侧，28px）。邦交已移到下方主功能工具栏。
-    const settingsBtnW = 28;
+    const settingsBtnW = grid.auxiliarySize;
     const settingsBtnX = helpBtnX - btnGap - settingsBtnW;
     if (!this.settingsZone) {
       this.settingsBg = this.scene.add.graphics();
@@ -350,7 +385,7 @@ export class HUD {
       } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0.5);
       this.settingsZone = this.scene.add.zone(0, 0, settingsBtnW, btnSize).setOrigin(0, 0)
         .setInteractive({ useHandCursor: true });
-      this.settingsZone.on('pointerup', () => {
+      bindPanelClick(this.settingsZone, () => {
         registryGet(this.scene.registry, REGISTRY_KEYS.saveLoadPanel)?.hide?.();
         const panel = registryGet(this.scene.registry, REGISTRY_KEYS.settingsPanel);
         panel?.toggle?.();
@@ -360,7 +395,7 @@ export class HUD {
     if (this.settingsZone && this.settingsBg && this.settingsLabel) {
       this.settingsZone.setPosition(settingsBtnX, btnY).setSize(settingsBtnW, btnSize);
       this.settingsBg.clear();
-      this.settingsBg.fillStyle(COLORS.WOOD, 0.7);
+      this.settingsBg.fillStyle(HUD_CHROME.plate, 1);
       this.settingsBg.fillRect(settingsBtnX, btnY, settingsBtnW, btnSize);
       this.settingsBg.lineStyle(1, COLORS.GOLD_DIM, 1);
       this.settingsBg.strokeRect(settingsBtnX, btnY, settingsBtnW, btnSize);
@@ -368,7 +403,7 @@ export class HUD {
     }
 
     // 存档/读档按钮（顶栏右侧，设置按钮左侧，28px）
-    const saveBtnW = 28;
+    const saveBtnW = grid.auxiliarySize;
     const saveBtnX = settingsBtnX - btnGap - saveBtnW;
     if (!this.saveZone) {
       this.saveBg = this.scene.add.graphics();
@@ -377,7 +412,7 @@ export class HUD {
       } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0.5);
       this.saveZone = this.scene.add.zone(0, 0, saveBtnW, btnSize).setOrigin(0, 0)
         .setInteractive({ useHandCursor: true });
-      this.saveZone.on('pointerup', () => {
+      bindPanelClick(this.saveZone, () => {
         registryGet(this.scene.registry, REGISTRY_KEYS.audioManager)?.playUi?.('sfx_click');
         registryGet(this.scene.registry, REGISTRY_KEYS.settingsPanel)?.hide?.();
         const panel = registryGet(this.scene.registry, REGISTRY_KEYS.saveLoadPanel);
@@ -388,7 +423,7 @@ export class HUD {
     if (this.saveZone && this.saveBg && this.saveLabel) {
       this.saveZone.setPosition(saveBtnX, btnY).setSize(saveBtnW, btnSize);
       this.saveBg.clear();
-      this.saveBg.fillStyle(COLORS.WOOD, 0.7);
+      this.saveBg.fillStyle(HUD_CHROME.plate, 1);
       this.saveBg.fillRect(saveBtnX, btnY, saveBtnW, btnSize);
       this.saveBg.lineStyle(1, COLORS.GOLD_DIM, 1);
       this.saveBg.strokeRect(saveBtnX, btnY, saveBtnW, btnSize);
@@ -396,7 +431,7 @@ export class HUD {
     }
 
     // P2：功业记分牌按钮（顶栏右侧，档按钮左侧，28px）
-    const scoreBtnW = 28;
+    const scoreBtnW = grid.auxiliarySize;
     const scoreBtnX = saveBtnX - btnGap - scoreBtnW;
     if (!this.scoreZone) {
       this.scoreBg = this.scene.add.graphics();
@@ -405,7 +440,7 @@ export class HUD {
       } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0.5);
       this.scoreZone = this.scene.add.zone(0, 0, scoreBtnW, btnSize).setOrigin(0, 0)
         .setInteractive({ useHandCursor: true });
-      this.scoreZone.on('pointerup', () => {
+      bindPanelClick(this.scoreZone, () => {
         registryGet(this.scene.registry, REGISTRY_KEYS.audioManager)?.playUi?.('sfx_click');
         const panel = registryGet(this.scene.registry, REGISTRY_KEYS.scoreCardPanel);
         panel?.toggle?.();
@@ -415,7 +450,7 @@ export class HUD {
     if (this.scoreZone && this.scoreBg && this.scoreLabel) {
       this.scoreZone.setPosition(scoreBtnX, btnY).setSize(scoreBtnW, btnSize);
       this.scoreBg.clear();
-      this.scoreBg.fillStyle(COLORS.WOOD, 0.7);
+      this.scoreBg.fillStyle(HUD_CHROME.plate, 1);
       this.scoreBg.fillRect(scoreBtnX, btnY, scoreBtnW, btnSize);
       this.scoreBg.lineStyle(1, COLORS.GOLD_DIM, 1);
       this.scoreBg.strokeRect(scoreBtnX, btnY, scoreBtnW, btnSize);
@@ -423,9 +458,10 @@ export class HUD {
     }
 
     // 2026-06-19：主功能按钮（朝堂/邦交/军务/大业）移到顶栏下方独立工具栏（见 layoutFunctionToolbar）。
-    this.layoutFunctionToolbar(w);
+    this.layoutFunctionToolbar(w, grid);
+    this.layoutSettlements();
 
-    let btnX = w - padX - labels.length * (btnSize + btnGap) + btnGap;
+    let btnX = grid.speedStart;
 
     if (this.speedButtons.length === 0) {
       for (const cfg of labels) {
@@ -451,13 +487,14 @@ export class HUD {
   }
 
   /** 2026-06-19：主功能工具栏——顶栏正下方一排大按钮（朝堂/邦交/军务/大业），参考钢铁雄心主菜单的醒目布局。 */
-  private layoutFunctionToolbar(w: number): void {
-    const defs: { text: string; reg: 'policyTreePanel' | 'diplomacyPanel' | 'militaryPanel' | 'megaProjectPanel' | 'influencePanel' }[] = [
+  private layoutFunctionToolbar(w: number, grid: ReturnType<typeof planHudLayout>): void {
+    const defs: { text: string; reg: 'policyTreePanel' | 'diplomacyPanel' | 'militaryPanel' | 'megaProjectPanel' | 'influencePanel' | 'tradeRoutePanel' }[] = [
       { text: '朝堂', reg: 'policyTreePanel' },
       { text: '邦交', reg: 'diplomacyPanel' },
       { text: '军务', reg: 'militaryPanel' },
       { text: '大业', reg: 'megaProjectPanel' },
       { text: '史官', reg: 'influencePanel' },
+      { text: '漕运', reg: 'tradeRoutePanel' },
     ];
     const tbY = UI.topbarHeight;
     const tbH = UI.toolbarHeight;
@@ -466,33 +503,34 @@ export class HUD {
       this.container.add(this.toolbarBg);
     }
     this.toolbarBg.clear();
-    this.toolbarBg.fillStyle(COLORS.WOOD_LIGHT, 0.96);
+    this.toolbarBg.fillStyle(HUD_CHROME.rail, 0.98);
     this.toolbarBg.fillRect(0, tbY, w, tbH);
-    this.toolbarBg.lineStyle(2, COLORS.GOLD_DIM, 1);
+    this.toolbarBg.lineStyle(1, HUD_CHROME.rim, 0.9);
     this.toolbarBg.lineBetween(0, tbY + tbH, w, tbY + tbH);
 
-    // B3：工具栏右侧工坊物资（麻/锡），不挤占顶栏 8 资源 token
-    this.craftText?.setPosition(w - 14, tbY + tbH / 2);
+    this.craftText?.setPosition(w - 14, tbY + tbH / 2).setFontSize(14);
     this.refreshCraftResources();
 
-    const btnW = 104, btnH = 30, gap = 8, padLeft = 12;
+    const btnW = grid.tabWidth, btnH = 28, gap = grid.tabGap, padLeft = grid.pad;
     // P2 三幕时间轴：幕名放在按钮组与工坊物资之间的空档
-    this.actText?.setPosition(12 + 5 * (btnW + gap) + 16, tbY + tbH / 2);
+    this.actText?.setPosition(grid.actX, tbY + tbH / 2).setVisible(grid.actWidth >= 86);
     const y = tbY + Math.floor((tbH - btnH) / 2);
     defs.forEach((d, i) => {
       let b = this.toolbarBtns[i];
       if (!b) {
         const bg = this.scene.add.graphics();
         const label = this.scene.add.text(0, 0, d.text, {
-          ...FONTS.panelHeading, fontSize: '18px', color: '#F5ECD7',
+          ...FONTS.panelHeading, fontSize: '15px', color: '#F5ECD7',
         } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0.5);
         const zone = this.scene.add.zone(0, 0, btnW, btnH).setOrigin(0, 0).setInteractive({ useHandCursor: true });
         // pointerup：朝堂/邦交/军务/大业面板都会"点遮罩关闭"，若用 pointerdown，开面板那一下的松手会落在遮罩上秒关（军务 bug）
-        zone.on('pointerup', () => {
+        bindPanelClick(zone, () => {
           registryGet(this.scene.registry, REGISTRY_KEYS.audioManager)?.playUi?.('sfx_click');
           const panel = registryGet(this.scene.registry, REGISTRY_KEYS[d.reg]);
           panel?.toggle?.();
         });
+        zone.on('pointerover', () => label.setColor(COLORS_HEX.LACQUER_FOCUS));
+        zone.on('pointerout', () => label.setColor('#F5ECD7'));
         this.container.add([bg, label, zone]);
         b = { bg, label, zone };
         this.toolbarBtns[i] = b;
@@ -500,12 +538,87 @@ export class HUD {
       const x = padLeft + i * (btnW + gap);
       b.zone.setPosition(x, y).setSize(btnW, btnH);
       b.bg.clear();
-      b.bg.fillStyle(COLORS.GOLD_DIM, 0.95);
+      b.bg.fillStyle(HUD_CHROME.plate, 1);
       b.bg.fillRect(x, y, btnW, btnH);
-      b.bg.lineStyle(1.5, COLORS.GOLD, 1);
+      b.bg.lineStyle(1, HUD_CHROME.rim, 0.9);
       b.bg.strokeRect(x, y, btnW, btnH);
       b.label.setPosition(x + btnW / 2, y + btnH / 2);
     });
+  }
+
+  /** A separate band keeps settlement actions clear of resources and national controls. */
+  private layoutSettlements(): void {
+    const w = this.scene.scale.width;
+    const y = UI.topbarHeight + UI.toolbarHeight;
+    const height = UI.settlementbarHeight;
+    if (!this.settlementBg) {
+      this.settlementBg = this.scene.add.graphics();
+      this.container.add(this.settlementBg);
+    }
+    this.settlementBg.clear().fillStyle(COLORS.INK, 1).fillRect(0, y, w, height);
+    const settlements = this.store.getSettlements();
+    const active = this.store.getActiveSettlementId();
+    const defs = [
+      { id: 'capital' as const, name: '王都', lock: '' },
+      { id: 'mining_town' as const, name: '山野矿邑', lock: '邦国解锁' },
+      { id: 'jiangnan_town' as const, name: '江南桑渔邑', lock: '诸侯解锁' },
+    ];
+    const buttonWidth = 184;
+    defs.forEach((def, index) => {
+      let button = this.settlementButtons[index];
+      if (!button) {
+        const bg = this.scene.add.graphics();
+        const label = this.scene.add.text(0, 0, '', { ...FONTS.small, fontSize: '14px', color: COLORS_HEX.PAPER }).setOrigin(0.5, 0.5);
+        const zone = this.scene.add.zone(0, 0, buttonWidth, 28).setOrigin(0, 0).setInteractive({ useHandCursor: true });
+        bindPanelClick(zone, () => {
+          if (this.store.hasPauseHolders()) return;
+          const settlement = this.store.getSettlements().find(entry => entry.id === def.id);
+          if (settlement?.unlocked) this.store.switchSettlement(def.id);
+          else registryGet(this.scene.registry, REGISTRY_KEYS.toast)?.show(`${def.name}：国格升至${def.lock.replace('解锁', '')}后开辟`);
+        });
+        this.container.add([bg, label, zone]);
+        button = { bg, label, zone };
+        this.settlementButtons[index] = button;
+      }
+      const unlocked = settlements.some(entry => entry.id === def.id && entry.unlocked);
+      const selected = active === def.id;
+      const x = 12 + index * (buttonWidth + 6);
+      button.bg.clear().fillStyle(selected ? COLORS.GOLD : COLORS.WOOD, 1).fillRect(x, y + 4, buttonWidth, 28);
+      button.label.setPosition(x + buttonWidth / 2, y + height / 2).setText(`${selected ? '◆ ' : ''}${def.name}${unlocked ? '' : ` · ${def.lock}`}`).setColor(selected ? COLORS_HEX.INK : unlocked ? COLORS_HEX.PAPER : COLORS_HEX.PAPER_DIM);
+      button.zone.setPosition(x, y + 4).setSize(buttonWidth, 28);
+    });
+    if (!this.warehouseLabel) {
+      this.warehouseLabel = this.scene.add.text(0, 0, '', { ...FONTS.small, fontSize: '14px', color: COLORS_HEX.PAPER }).setOrigin(1, 0.5);
+      // Phaser skips hit-area creation for zero-size Zones; later setSize then dereferences null.
+      this.warehouseZone = this.scene.add.zone(0, 0, 1, 28).setOrigin(0, 0).setInteractive({ useHandCursor: true });
+      bindPanelClick(this.warehouseZone, () => {
+        if (!this.store.hasPauseHolders()) registryGet(this.scene.registry, REGISTRY_KEYS.productionPanel)?.openWarehouses();
+      });
+      this.container.add([this.warehouseLabel, this.warehouseZone]);
+    }
+    const name = settlements.find(entry => entry.id === active)?.name ?? '本邑';
+    this.warehouseLabel.setPosition(w - 14, y + height / 2).setText(`${name} · 各邑仓储 ›`);
+    const warehouseX = Math.max(12 + 3 * (buttonWidth + 6), w - 204);
+    this.warehouseZone?.setPosition(warehouseX, y + 4).setSize(Math.max(1, w - warehouseX - 12), 28);
+    this.layoutDispatch();
+  }
+
+  /** Non-interactive status in the unused section between town and warehouse buttons. */
+  private layoutDispatch(): void {
+    const width = this.scene.scale.width;
+    const left = 594, right = width - 216;
+    const line = right - left >= 325 ? oreDispatch(this.store.getTradeRoutes(), this.store.getCurrentDay(), this.receipt) : '';
+    if (!line && !this.dispatchLabel) return;
+    if (!this.dispatchLabel) {
+      this.dispatchLabel = this.scene.add.text(0, 0, '', {
+        ...FONTS.glyph, fontSize: '15px', color: COLORS_HEX.GOLD,
+      }).setOrigin(0.5, 0.5);
+      this.container.add(this.dispatchLabel);
+    }
+    const label = this.dispatchLabel;
+    if (label.text !== line) label.setText(line);
+    label.setPosition((left + right) / 2, UI.topbarHeight + UI.toolbarHeight + UI.settlementbarHeight / 2);
+    label.setVisible(!!line && label.width <= right - left);
   }
 
   private onSpeedButton(speed: 0 | 1 | 2 | 3): void {
@@ -539,13 +652,12 @@ export class HUD {
           : status.reason === 'cap' ? '●'
           : '─';
         token.txt.setText(`${status.total}/${status.cap} ${arrow}`);
-        token.txt.setFontSize(16); // 「民」是 X/Y 复合文本，比纯数字宽；调小到 16px 容下三位数，不顶到"布"
         // 配色守 11 色板：缺粮→朱砂(CINNABAR #B71C1C)预警；满/超/接近上限→金(GOLD #C9A84C)；正常→奶纸(PAPER)
         const ratio = status.cap > 0 ? status.total / status.cap : 0;
         let color = '#F5ECD7';
-        if (status.reason === 'starve') color = '#B71C1C';
+        if (status.reason === 'starve') color = HUD_CHROME.danger;
         else if (status.reason === 'overflow' || status.reason === 'cap' || ratio >= 0.8) color = '#C9A84C';
-        token.txt.setColor(color);
+        if (token.txt.style?.color !== color) token.txt.setColor(color);
         this.prevResourceValues.set(id, v);
         continue;
       }
@@ -588,27 +700,31 @@ export class HUD {
     this.refreshCraftResources();
   }
 
-  /** B3：刷新工坊物资小字（麻/锡）。 */
+  /** 工坊库存分两行显示，给高库存留出位数。 */
   private refreshCraftResources(): void {
     if (!this.craftText) return;
     const r = this.store.getResources();
-    const parts = INTERMEDIATE_RESOURCE_IDS.map((id) => `${RESOURCE_LABEL[id]} ${r[id] ?? 0}`);
+    const parts = INTERMEDIATE_RESOURCE_IDS.map((id) => `${RESOURCE_LABEL[id]}${r[id] ?? 0}`);
     const inf = r.influence ?? 0;
     const cap = this.store.getInfluenceCap();
-    this.craftText.setText(`名望 ${inf}/${cap}　工坊物资　${parts.join(' · ')}`);
+    this.craftText.setText(`影响${inf}/${cap}  ${parts.slice(0, 2).join('  ')}\n${parts.slice(2).join('  ')}`);
   }
 
   /** A1：刷新 心/怨 双米（阈值处变红提示）；P2 通牒进行中在「怨」后追加倒计时。 */
   private refreshSentiment(): void {
     if (!this.moraleText || !this.wrathText) return;
     const morale = this.store.getPlayerMorale();
-    const wrath = this.store.getPublicWrath();
     this.moraleText.setText(`心 ${morale}`);
-    this.moraleText.setColor(morale <= 25 ? '#B71C1C' : '#4A7C59');
-    const ult = this.store.getUltimatum();
+    const color = morale <= 25 ? HUD_CHROME.danger : HUD_CHROME.positive;
+    if (this.moraleText.style?.color !== color) this.moraleText.setColor(color);
+    this.refreshWrath(this.store.getUltimatum());
+  }
+
+  private refreshWrath(ult: ReturnType<GameStore['getUltimatum']>): void {
+    if (!this.wrathText) return;
+    const wrath = this.store.getPublicWrath();
     const ultText = ult.active ? ` ⏳${ult.daysLeft} 日` : '';
     this.wrathText.setText(`怨 ${wrath}${wrath >= 70 ? '！' : ''}${ultText}`);
-    this.wrathText.setColor('#B71C1C');
   }
 
   private spawnResourceFloat(token: ResourceToken, delta: number): void {
@@ -618,7 +734,7 @@ export class HUD {
     const color = isPositive ? '#4A7C59' : '#B71C1C'; // 色板：石绿/朱砂（P2-4 复扫）
     const fontSize = isLarge ? 18 : 13;
 
-    const x = token.txt.x + 20;
+    const x = token.txt.x;
     const y = token.txt.y - 4;
     const t = this.scene.add.text(x, y, text, {
       fontFamily: '"Noto Sans SC", sans-serif',
@@ -655,18 +771,17 @@ export class HUD {
 
   /** 仅重排徽章位置（layout 调用）；匾宽随级名变化由 paintGradeBadge 处理。 */
   private layoutGradeBadge(centerY: number): void {
-    if (this.gradeBadgeText) this.gradeBadgeText.setPosition(this.gradeBadgeX + 10, centerY);
+    if (this.gradeBadgeText) this.gradeBadgeText.setPosition(this.gradeBadgeX + this.gradeBadgeWidth / 2, centerY);
     this.paintGradeBadge();
   }
 
   /** 画印章风金框小匾（按当前级名宽度自适应）。 */
   private paintGradeBadge(): void {
     if (!this.gradeBadgeBg || !this.gradeBadgeText) return;
-    const padX = 10;
     const h = 28;
-    const w = Math.ceil(this.gradeBadgeText.width) + padX * 2;
+    const w = this.gradeBadgeWidth;
     const x = this.gradeBadgeX;
-    const y = Math.floor(UI.topbarHeight / 2) - h / 2;
+    const y = this.gradeBadgeY - h / 2;
     const g = this.gradeBadgeBg;
     g.clear();
     g.fillStyle(COLORS.WOOD, 0.82);
@@ -715,7 +830,7 @@ export class HUD {
     const day = this.store.getCurrentDay();
     const cal = dayToCalendar(day);
     const seasonName = SEASON_CN[cal.season] ?? '?';
-    const next = `第 ${cal.year + 1} 年 · ${seasonName} · 第 ${cal.dayOfSeason + 1} 日`;
+    const next = `${cal.year + 1}年 · ${seasonName} · ${cal.dayOfSeason + 1}日`;
     if (this.dateText.text === next) return; // 文本没变就别折腾
     this.dateText.setText(next);
     // 软淡入：alpha 0.55→1 200ms。即便快进 3x（3Hz 刷）也只是温柔脉动，不刺眼。
@@ -741,7 +856,7 @@ export class HUD {
         (btn.speed === 0 && paused) ||
         (btn.speed !== 0 && !paused && btn.speed === speed);
       btn.bg.clear();
-      btn.bg.fillStyle(active ? COLORS.GOLD : COLORS.WOOD, active ? 0.9 : 0.7);
+      btn.bg.fillStyle(active ? HUD_CHROME.gold : HUD_CHROME.plate, 1);
       btn.bg.fillRect(btn.zone.x, btn.zone.y, btn.zone.width, btn.zone.height);
       btn.bg.lineStyle(1, COLORS.GOLD_DIM, 1);
       btn.bg.strokeRect(btn.zone.x, btn.zone.y, btn.zone.width, btn.zone.height);
@@ -761,6 +876,12 @@ export class HUD {
     this.store.off(STATE_EVENTS.PAUSED_CHANGED, this.onPaused);
     this.store.off(STATE_EVENTS.SPEED_CHANGED, this.onSpeed);
     this.store.off(STATE_EVENTS.STATE_REPLACED, this.onReplaced);
+    this.store.off(STATE_EVENTS.STATE_REPLACED, this.resetDispatch);
+    this.store.off(STATE_EVENTS.TRADE_ROUTE_CHANGED, this.queueDispatch);
+    this.store.off(STATE_EVENTS.TRADE_ROUTE_DELIVERED, this.onDelivery);
+    this.dispatchQueued = false;
+    this.store.off(STATE_EVENTS.SETTLEMENT_SWITCHED, this.onSettlementChanged);
+    this.store.off(STATE_EVENTS.SETTLEMENT_UNLOCKED, this.onSettlementUnlocked);
     this.store.off(STATE_EVENTS.GRADE_CHANGED, this.onGradeChanged);
     this.store.off(STATE_EVENTS.MORALE_CHANGED, this.onMoraleChanged);
     this.store.off(STATE_EVENTS.WRATH_CHANGED, this.onWrathChanged);

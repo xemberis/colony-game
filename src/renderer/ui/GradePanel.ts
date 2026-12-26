@@ -1,13 +1,13 @@
 import Phaser from 'phaser';
-import { COLORS, FONTS } from './palette';
+import { COLORS, COLORS_HEX, FONTS } from './palette';
 import type { GameStore } from '../state/gameStore';
 import { STATE_EVENTS } from '../state/gameStore';
-import { drawDecorativePanelFrame } from './panelDecoration';
-import { meetsThreshold, meetsSignature } from '../state/countryGrade';
+import { bindPanelBackdrop, centeredPanel, drawDecorativePanelFrame } from './panelDecoration';
+import { panelRefresh } from './panelRefresh';
+import { GRADE_RESOURCES, meetsThreshold, meetsSignature } from '../state/countryGrade';
 import type { SignatureAchievement } from '../data/countryGrades';
 import { getBuildingDef } from '../data/buildingRegistry';
 import { RESOURCE_LABEL } from './courtFormat';
-import type { ResourceId } from '../data/resourceRegistry';
 
 /**
  * 升格目标面板（中央模态）——P1 信息可视化第二件（2026-08-14）。
@@ -23,10 +23,15 @@ import type { ResourceId } from '../data/resourceRegistry';
 
 const PANEL_WIDTH = 560;
 const PANEL_HEIGHT = 420;
+const PROGRESS_EVENTS = [
+  STATE_EVENTS.DAY_TICK, STATE_EVENTS.BUILDING_COMPLETED, STATE_EVENTS.BUILDING_UPGRADED,
+  STATE_EVENTS.BUILDING_REMOVED, STATE_EVENTS.BUILDING_RELOCATED,
+] as const;
 
 interface GradeItemTexts {
   label: Phaser.GameObjects.Text;
   value: Phaser.GameObjects.Text;
+  gap: Phaser.GameObjects.Text;
   mark: Phaser.GameObjects.Text;
 }
 
@@ -43,25 +48,25 @@ export class GradePanel {
   private readonly nextBlurbText: Phaser.GameObjects.Text;
   private readonly itemTexts: GradeItemTexts[] = [];
   private readonly footerText: Phaser.GameObjects.Text;
+  private readonly peopleAction?: Phaser.GameObjects.Text;
+  private readonly ratesAction?: Phaser.GameObjects.Text;
   private readonly closeBg: Phaser.GameObjects.Graphics;
   private readonly closeLabel: Phaser.GameObjects.Text;
   private readonly closeZone: Phaser.GameObjects.Zone;
   private isOpen = false;
   private destroyed = false;
 
-  private onResources = (): void => { if (this.isOpen) this.refresh(); };
-  private onDayTick = (): void => { if (this.isOpen) this.refresh(); };
-  private onGradeChanged = (): void => { if (this.isOpen) this.refresh(); };
+  private readonly schedule = panelRefresh(() => this.isOpen, () => this.refresh());
   private onReplaced = (): void => { if (this.isOpen) this.refresh(); };
 
-  constructor(scene: Phaser.Scene, store: GameStore) {
+  constructor(scene: Phaser.Scene, store: GameStore, actions?: { people(): void; rates(): void }) {
     this.scene = scene;
     this.store = store;
     this.container = scene.add.container(0, 0).setScrollFactor(0).setDepth(2000).setVisible(false);
 
     this.overlayBg = scene.add.graphics();
     this.overlayZone = scene.add.zone(0, 0, 1, 1).setOrigin(0, 0).setInteractive();
-    this.overlayZone.on('pointerdown', () => this.close());
+    bindPanelBackdrop(this.overlayZone, scene.scale, PANEL_WIDTH, PANEL_HEIGHT, () => this.close());
     this.container.add([this.overlayBg, this.overlayZone]);
 
     this.bgGfx = scene.add.graphics();
@@ -91,14 +96,20 @@ export class GradePanel {
       const mark = scene.add.text(0, 0, '', {
         ...FONTS.body, fontStyle: 'bold',
       } as Phaser.Types.GameObjects.Text.TextStyle);
-      this.itemTexts.push({ label, value, mark });
-      this.container.add([label, value, mark]);
+      const gap = scene.add.text(0, 0, '', { ...FONTS.body, color: COLORS_HEX.LACQUER_ALERT });
+      this.itemTexts.push({ label, value, gap, mark });
+      this.container.add([label, value, gap, mark]);
     }
 
     this.footerText = scene.add.text(0, 0, '', {
-      ...FONTS.small, color: '#E6DCC3',
+      ...FONTS.small, color: COLORS_HEX.PAPER_DIM, lineSpacing: 3,
+      wordWrap: { width: PANEL_WIDTH - 40, useAdvancedWrap: true },
     } as Phaser.Types.GameObjects.Text.TextStyle);
     this.container.add(this.footerText);
+    if (actions) {
+      this.peopleAction = this.makeAction('查看人口', actions.people);
+      this.ratesAction = this.makeAction('本邑出入', actions.rates);
+    }
 
     this.closeBg = scene.add.graphics();
     this.closeLabel = scene.add.text(0, 0, '×', {
@@ -113,10 +124,25 @@ export class GradePanel {
 
     this.layout();
 
-    store.on(STATE_EVENTS.RESOURCES_CHANGED, this.onResources);
-    store.on(STATE_EVENTS.DAY_TICK, this.onDayTick);
-    store.on(STATE_EVENTS.GRADE_CHANGED, this.onGradeChanged);
+    store.on(STATE_EVENTS.RESOURCES_CHANGED, this.schedule.onResources);
+    store.on(STATE_EVENTS.GRADE_CHANGED, this.schedule.onResources);
+    for (const event of PROGRESS_EVENTS) store.on(event, this.schedule.afterSettlement);
     store.on(STATE_EVENTS.STATE_REPLACED, this.onReplaced);
+  }
+
+  private makeAction(label: string, run: () => void): Phaser.GameObjects.Text {
+    const button = this.scene.add.text(0, 0, label, {
+      ...FONTS.body, color: COLORS_HEX.INK, backgroundColor: COLORS_HEX.GOLD,
+      padding: { x: 18, y: 10 },
+    }).setInteractive({ useHandCursor: true });
+    button.on('pointerdown', (_p: unknown, _x: number, _y: number, event?: Phaser.Types.Input.EventData) => {
+      event?.stopPropagation();
+      if (!this.isOpen || this.destroyed || this.store.hasPauseHolders()) return;
+      this.close();
+      run();
+    });
+    this.container.add(button);
+    return button;
   }
 
   open(): void {
@@ -130,6 +156,7 @@ export class GradePanel {
   close(): void {
     if (!this.isOpen) return;
     this.isOpen = false;
+    this.schedule.cancel();
     this.container.setVisible(false);
   }
 
@@ -150,10 +177,7 @@ export class GradePanel {
     this.overlayBg.fillRect(0, 0, sw, sh);
     this.overlayZone.setPosition(0, 0).setSize(sw, sh);
 
-    const w = Math.min(PANEL_WIDTH, sw - 40);
-    const h = Math.min(PANEL_HEIGHT, sh - 40);
-    const x = Math.floor((sw - w) / 2);
-    const y = Math.floor((sh - h) / 2);
+    const { x, y, w, h } = centeredPanel(this.scene.scale, PANEL_WIDTH, PANEL_HEIGHT);
 
     this.bgGfx.clear();
     drawDecorativePanelFrame(this.bgGfx, x, y, w, h, 'left');
@@ -177,11 +201,14 @@ export class GradePanel {
     this.nextBlurbText.setPosition(x + 20, cy); cy += 34;
     for (const t of this.itemTexts) {
       t.label.setPosition(x + 24, cy);
-      t.value.setPosition(x + 330, cy);
-      t.mark.setPosition(x + 470, cy);
+      t.value.setPosition(x + 240, cy);
+      t.gap.setPosition(x + 370, cy);
+      t.mark.setPosition(x + w - 52, cy);
       cy += 30;
     }
-    this.footerText.setPosition(x + 20, cy + 8);
+    this.footerText.setPosition(x + 20, cy);
+    this.peopleAction?.setPosition(x + 20, y + h - 64);
+    this.ratesAction?.setPosition(x + 144, y + h - 64);
   }
 
   /** 标志成就的人类可读名（建筑名/国策名/朝令名/邦交语义）。 */
@@ -196,20 +223,22 @@ export class GradePanel {
   }
 
   private refresh(): void {
+    this.schedule.cancel();
     if (this.destroyed) return;
     const progress = this.store.getGradeProgress();
     const cur = progress.current;
     const next = progress.next;
     const input = progress.input;
 
-    this.currentText.setText('当前：' + cur.name + (cur.level > 0 ? '（第 ' + cur.level + ' 格）' : ''));
+    this.currentText.setText('当前：' + cur.name + (cur.level > 0 ? '（第 ' + cur.level + ' 格）' : '')
+      + (next ? '　按全国人口和王都库存核算' : ''));
 
     if (!next) {
       // 已是天下共主：圆满 + 终局提示
       this.nextTitleText.setText('已至「天下共主」，山河任君纵横');
       this.nextBlurbText.setText(cur.ascendBlurb);
       for (const t of this.itemTexts) {
-        t.label.setText(''); t.value.setText(''); t.mark.setText('');
+        t.label.setText(''); t.value.setText(''); t.gap.setText(''); t.mark.setText('');
       }
       this.footerText.setText('登顶之后仍有风浪：每约二十日一波四方来犯，扛过者史书留名。经营无有尽头。');
       this.footerText.setColor('#E6DCC3');
@@ -220,31 +249,24 @@ export class GradePanel {
     this.nextBlurbText.setText(next.ascendBlurb);
 
     // 逐项：人口 / 资源门槛 / 标志成就
-    const items: { label: string; met: boolean; value: string }[] = [];
+    const items: { label: string; met: boolean; value: string; gap: string }[] = [];
     const res = input.resources;
-    items.push({
-      label: '人口',
-      met: input.population >= next.threshold.population,
-      value: input.population + ' / ' + next.threshold.population,
-    });
-    const resourceChecks: [keyof typeof next.threshold, ResourceId][] = [
-      ['gold', 'gold'], ['cloth', 'cloth'], ['rite', 'rite'], ['bronze', 'bronze'],
-    ];
-    for (const [key, rid] of resourceChecks) {
-      const need = next.threshold[key];
-      if (need === undefined) continue;
-      const have = res[rid] ?? 0;
-      items.push({
-        label: RESOURCE_LABEL[rid] ?? rid,
-        met: have >= need,
-        value: Math.floor(have) + ' / ' + need,
-      });
+    const addTarget = (label: string, have: number, need: number) => {
+      items.push({ label, met: have >= need, value: Math.floor(have) + ' / ' + need,
+        gap: have >= need ? '' : '还差 ' + Math.ceil(need - have) });
+    };
+    addTarget('人口', input.population, next.threshold.population);
+    for (const rid of GRADE_RESOURCES) {
+      const need = next.threshold[rid];
+      if (need !== undefined) addTarget(RESOURCE_LABEL[rid] ?? rid, res[rid] ?? 0, need);
     }
+    const signatureMet = meetsSignature(next.signature, input);
     if (next.signature) {
       const name = this.signatureName(next.signature);
       items.push({
         label: '标志 · ' + next.signature.label,
-        met: meetsSignature(next.signature, input),
+        met: signatureMet,
+        gap: signatureMet ? '' : next.signature.kind === 'building' ? '需建成运作' : '未达成',
         value: name,
       });
     }
@@ -252,27 +274,35 @@ export class GradePanel {
     for (let i = 0; i < this.itemTexts.length; i++) {
       const t = this.itemTexts[i]!;
       const item = items[i];
-      if (!item) { t.label.setText(''); t.value.setText(''); t.mark.setText(''); continue; }
+      if (!item) { t.label.setText(''); t.value.setText(''); t.gap.setText(''); t.mark.setText(''); continue; }
       t.label.setText(item.label);
       t.value.setText(item.value);
+      t.gap.setText(item.gap);
       t.mark.setText(item.met ? '✓' : '✗');
-      t.mark.setColor(item.met ? '#4A7C59' : '#B71C1C');
+      t.mark.setColor(item.met ? COLORS_HEX.LACQUER_POSITIVE : COLORS_HEX.LACQUER_ALERT);
       t.value.setColor(item.met ? '#E6DCC3' : '#F5ECD7');
     }
 
     // 门槛与标志的独立达成状态（供页脚明示缺什么）
     const thresholdMet = meetsThreshold(next.threshold, input);
-    const signatureMet = meetsSignature(next.signature, input);
     let footer: string;
-    if (thresholdMet && signatureMet) {
-      footer = '诸般已备，国格自当晋阶——静候佳音。';
-      this.footerText.setColor('#4A7C59');
+    this.footerText.setColor(COLORS_HEX.GOLD);
+    if (this.store.isAtCalendarLimit()) {
+      footer = '日历已到上限，本局不会再结算升格。';
+    } else if (progress.recoveryDaysLeft > 0) {
+      footer = `危机恢复还需 ${progress.recoveryDaysLeft} 日，暂缓升格。每日结算时王都的钱或粮至少一项要有结余，同时耗尽会重新计天。`;
+      this.footerText.setColor(COLORS_HEX.LACQUER_ALERT);
+    } else if (thresholdMet && signatureMet) {
+      footer = '条件已齐，下一日结算时仍达标即可升格。';
+      this.footerText.setColor(COLORS_HEX.LACQUER_POSITIVE);
     } else if (!thresholdMet) {
-      footer = '尚欠人口或资财。逐项对照，缺什么补什么。';
-      this.footerText.setColor('#C9A84C');
+      const missingHousing = input.population < next.threshold.population
+        ? next.threshold.population - this.store.getHousingCap() : 0;
+      footer = missingHousing > 0 ? `居室还需容纳 ${missingHousing} 人才能达到目标，先建民居或升级住房。`
+        : input.population < next.threshold.population ? '居室足够。查看人口与口粮，粮食不足时先安排备粮。'
+        : '人口已够。核对王都收支和库存，外邑物资需先运回。';
     } else {
-      footer = '资财已足，唯欠标志一事——按「标志」所列去办。';
-      this.footerText.setColor('#C9A84C');
+      footer = '资财已足，唯欠标志一事。请完成表中所列目标。';
     }
     this.footerText.setText(footer);
   }
@@ -280,9 +310,11 @@ export class GradePanel {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    this.store.off(STATE_EVENTS.RESOURCES_CHANGED, this.onResources);
-    this.store.off(STATE_EVENTS.DAY_TICK, this.onDayTick);
-    this.store.off(STATE_EVENTS.GRADE_CHANGED, this.onGradeChanged);
+    this.isOpen = false;
+    this.schedule.cancel();
+    this.store.off(STATE_EVENTS.RESOURCES_CHANGED, this.schedule.onResources);
+    this.store.off(STATE_EVENTS.GRADE_CHANGED, this.schedule.onResources);
+    for (const event of PROGRESS_EVENTS) this.store.off(event, this.schedule.afterSettlement);
     this.store.off(STATE_EVENTS.STATE_REPLACED, this.onReplaced);
     this.container.destroy(true);
   }

@@ -14,8 +14,9 @@ import { computeClassOccupation, canAffordClass, applyStarvation, computeClassCo
 import { computePopulationGrowth, sumHousingCapacity } from '../population';
 import { getBalanceConfig } from '../../data/balanceConfig';
 import { applyModifiers } from '../modifierAggregator';
-import { populationFulfillment, computeClassNeedState } from '../classNeeds';
+import { populationFulfillment, classNeedsSnapshot } from '../classNeeds';
 import { getBuildingDef } from '../../data/buildingRegistry';
+import { TRADE_TRANSPORT_CONFIG, type TradeRoute } from '../tradeRouteSystem';
 
 /** 当前住房上限 = 基数 + working 建筑 housingCapacity，经 country_population_cap modifier 聚合（原 getHousingCap 主体）。 */
 export function housingCapFor(
@@ -29,13 +30,17 @@ export function housingCapFor(
 }
 
 /** 在役建筑(constructing+working)占用的劳力总和 = Σ def.cost.people（原 getEmployedLabor 主体）。 */
-export function employedLaborOf(buildings: readonly BuildingInstance[]): number {
-  let total = 0;
+export function employedLaborOf(buildings: readonly BuildingInstance[], routes: readonly TradeRoute[] = []): number {
+  let total = routeLaborOf(routes);
   for (const b of buildings) {
     if (b.status !== 'constructing' && b.status !== 'working') continue;
     total += getBuildingDef(b.defId)?.cost.people ?? 0;
   }
   return total;
+}
+
+export function routeLaborOf(routes: readonly TradeRoute[]): number {
+  return routes.reduce((sum, route) => sum + (route.paused ? 0 : TRADE_TRANSPORT_CONFIG[route.mode].labor), 0);
 }
 
 /** 闲置劳力 = 总人口 − 已占用，clamp≥0（原 getIdleLabor 内联式）。 */
@@ -136,7 +141,7 @@ export interface PopulationTickIo {
 export interface PopulationTickOutcome {
   /** 小数残差累加器新值（Slice G hardening，store 写回 state.populationCarry）。 */
   carry: number;
-  /** 趋势快照（运行时瞬态，不入存档）——store 写回 lastPopReason / lastPopRawNet。 */
+  /** 当日趋势快照，供 HUD 与人口详情显示。 */
   reason: 'grow' | 'cap' | 'idle' | 'overflow';
   rawNet: number;
 }
@@ -182,7 +187,7 @@ export function populationTickStep(input: PopulationTickInput, io: PopulationTic
     },
     effectiveCfg,
   );
-  // 趋势快照（运行时）——供 HUD 顶栏箭头 + 详情面板"今日约 +X"
+  // 记录结算时的趋势，不以日末库存倒推。
   const outcome: PopulationTickOutcome = { carry: result.carry, reason: result.reason, rawNet: result.rawNet };
   if (result.peopleDelta !== 0) {
     // ID-1 修复：addResource 内部 clamp 到 [0,9999]，故用"调用前后的实际差值"同步阶层，
@@ -280,8 +285,9 @@ export function classNeedsGaps(
   resources: Readonly<Partial<Record<ResourceId, number>>>,
 ): Record<PopulationClass, string[]> {
   const out = {} as Record<PopulationClass, string[]>;
+  const needs = classNeedsSnapshot(buildings, resources);
   for (const cls of POPULATION_CLASSES) {
-    out[cls] = computeClassNeedState(cls, buildings, resources).unmet;
+    out[cls] = needs[cls].unmet;
   }
   return out;
 }

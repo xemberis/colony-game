@@ -51,6 +51,11 @@ export const COLORS_HEX = {
   BG_INK: '#1A1410',
   /** 小字对比度专用（DeepSeek 审 v0.6 必修） */
   INK_SMALL: '#4A3520',
+  LACQUER_MUTED: '#C9B99D',
+  LACQUER_POSITIVE: '#9CD4AD',
+  LACQUER_ALERT: '#FFB5A6',
+  LACQUER_LABEL: '#E4C98D',
+  LACQUER_FOCUS: '#FCE6A7',
 } as const;
 
 /**
@@ -108,6 +113,8 @@ export const UI = {
   topbarHeight: 48,
   /** 2026-06-19：主功能工具栏（朝堂/邦交/军务/大业）行高，紧贴顶栏下方。参考钢铁雄心主菜单一排大按钮。 */
   toolbarHeight: 40,
+  settlementbarHeight: 36,
+  storybarHeight: 34,
   buildPanelWidth: 256,
   rightPanelWidth: 280,
   iconCellSize: 56,

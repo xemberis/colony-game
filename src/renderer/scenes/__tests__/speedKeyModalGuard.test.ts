@@ -28,7 +28,7 @@ function makeStore(): GameStore {
 
 interface SpeedHandlers {
   store?: GameStore;
-  spaceHandler: () => void;
+  spaceHandler: (event?: Partial<KeyboardEvent>) => void;
   speedKeyHandler1: () => void;
   speedKeyHandler2: () => void;
   speedKeyHandler3: () => void;
@@ -39,6 +39,21 @@ function bareScene(): SpeedHandlers {
 }
 
 describe('c930-02 数字键串扰守卫', () => {
+  it('入门说明期间误按空格或长按重复事件，不会撤销开局暂停', () => {
+    const scene = bareScene();
+    const store = makeStore();
+    scene.store = store;
+    store.setPaused(true);
+    store.requestPause('tutorial');
+    scene.spaceHandler();
+    store.releasePause('tutorial');
+    expect(store.isPaused()).toBe(true);
+    scene.spaceHandler({ repeat: true });
+    expect(store.isPaused()).toBe(true);
+    scene.spaceHandler();
+    expect(store.isPaused()).toBe(false);
+  });
+
   it('模态软暂停持有中：按 1/2/3 不解暂停、不改速度档', () => {
     const scene = bareScene();
     const store = makeStore();

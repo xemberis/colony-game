@@ -34,3 +34,5 @@ export const ALL_BGM_KEYS: readonly string[] = BGM_AUDIO.map((a) => a.key);
 
 /** 音效 key（事件触发用，对齐 data/audio.ts AUDIO_CUES）。 */
 export const SFX_KEYS: readonly string[] = SFX_AUDIO.map((a) => a.key);
+
+export { computeAmbientMix, SILENT_AMBIENT_MIX, type AmbientMix } from './ambientMix';

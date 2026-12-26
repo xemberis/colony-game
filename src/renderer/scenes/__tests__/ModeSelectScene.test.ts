@@ -12,7 +12,7 @@ vi.mock('phaser', async () => {
 
 import { ModeSelectScene } from '../../scenes/ModeSelectScene';
 import { REGISTRY_KEYS } from '../../ui/registry';
-import { sceneClassMock } from '../../ui/__tests__/fakeScene';
+import { makeFakeZone, sceneClassMock } from '../../ui/__tests__/fakeScene';
 
 const { registryStore, sceneStart } = sceneClassMock;
 
@@ -32,6 +32,46 @@ describe('ModeSelectScene', () => {
     sceneStart.mockClear();
     scene = new ModeSelectScene();
     scene.create();
+  });
+
+  it('preloads and cover-fits the entrance artwork without replacing the card actions', () => {
+    const artScene = new ModeSelectScene();
+    const landscape = {
+      frame: { cutWidth: 1600, cutHeight: 900 },
+      setOrigin: vi.fn().mockReturnThis(),
+      setDisplaySize: vi.fn().mockReturnThis(),
+      setPosition: vi.fn().mockReturnThis(),
+    };
+    const loadImage = vi.fn();
+    const textures = { exists: vi.fn().mockReturnValue(false) };
+    const fields = artScene as unknown as {
+      textures: typeof textures;
+      load: { image: typeof loadImage };
+      add: { image: ReturnType<typeof vi.fn>; zone: ReturnType<typeof vi.fn> };
+      scale: { width: number; height: number };
+      layout: () => void;
+      storyCard: { zone: { handlers: Record<string, () => void> } };
+    };
+    fields.textures = textures;
+    fields.load = { image: loadImage };
+    fields.add.image = vi.fn(() => landscape);
+    fields.add.zone = vi.fn(makeFakeZone);
+    artScene.preload();
+    expect(loadImage).toHaveBeenCalledWith('ui_frontier_title', 'art/ui/frontier_title.webp');
+    textures.exists.mockReturnValue(true);
+    fields.scale.width = 1280;
+    fields.scale.height = 800;
+    artScene.create();
+    expect(landscape.setDisplaySize).toHaveBeenLastCalledWith(1600 * (800 / 900), 800);
+    expect(landscape.setPosition.mock.lastCall?.[0]).toBeLessThan(0);
+    fields.scale.width = 1600;
+    fields.scale.height = 720;
+    fields.layout();
+    expect(landscape.setDisplaySize).toHaveBeenLastCalledWith(1600, 900);
+    expect(landscape.setPosition.mock.lastCall?.[1]).toBeLessThan(0);
+    fields.storyCard.zone.handlers.pointerup!();
+    expect(registryStore.get(REGISTRY_KEYS.gameMode)).toBe('story');
+    expect(sceneStart).toHaveBeenCalledWith('IntroScene');
   });
 
   it('create 后两卡 zone 各挂 pointerup（择途入口就绪）', () => {

@@ -1,6 +1,8 @@
 import Phaser from 'phaser';
+import { FRONTIER_TITLE_ART } from '../data/artManifest';
 import { COLORS, COLORS_HEX, FONTS } from '../../shared/palette';
-import { REGISTRY_KEYS, registrySet } from '../ui/registry';
+import { REGISTRY_KEYS, registryGet, registrySet } from '../ui/registry';
+import { SaveLoadPanel } from '../ui/SaveLoadPanel';
 
 /**
  * ModeSelectScene — 进游戏第一屏（Phase 1 模式外壳）。
@@ -11,7 +13,7 @@ import { REGISTRY_KEYS, registrySet } from '../ui/registry';
  *     → 进 IntroScene 立国后入序章。
  *
  * 视觉：纪元风考究排版（BG_INK 底 + 金色双框卡片 + 印章式标题），不是裸色块。
- * 万相主视觉原画留 Phase 4 替换；本场景纯引擎绘制，达"单看一帧不简陋"基线。
+ * 已加载开篇山水时用全画幅底图；图缺失时回退到墨色底和原有居中选项。
  *
  * 约束：Phaser.Scale.RESIZE，所有元素在 layout() 重排；文案半文半白、禁偏字。
  */
@@ -32,14 +34,20 @@ interface ModeCard {
 const CARD_W = 560;
 const CARD_H = 148;
 const CARD_GAP = 28;
+const FRONTIER_ART_KEY = FRONTIER_TITLE_ART.key;
+const FRONTIER_ART_URL = FRONTIER_TITLE_ART.path;
 
 export class ModeSelectScene extends Phaser.Scene {
   private bgGfx!: Phaser.GameObjects.Graphics;
+  private landscape?: Phaser.GameObjects.Image;
+  private landscapeVeil?: Phaser.GameObjects.Graphics;
   private frameGfx!: Phaser.GameObjects.Graphics;
   private titleText!: Phaser.GameObjects.Text;
   private subtitleText!: Phaser.GameObjects.Text;
   private promptText!: Phaser.GameObjects.Text;
   private footerText!: Phaser.GameObjects.Text;
+  private resumeButton!: Phaser.GameObjects.Text;
+  private resumePanel: SaveLoadPanel | null = null;
   private sandboxCard!: ModeCard;
   private storyCard!: ModeCard;
   private layoutTimer: number | null = null;
@@ -60,12 +68,23 @@ export class ModeSelectScene extends Phaser.Scene {
     this.layoutTimer = window.setTimeout(() => { this.layoutTimer = null; this.layout(); }, 80);
   };
 
+  preload(): void {
+    if (!this.textures.exists(FRONTIER_ART_KEY)) this.load.image(FRONTIER_ART_KEY, FRONTIER_ART_URL);
+  }
+
   create(): void {
     // 关键修复(2026-06-02)：Phaser 不自动调用 scene.shutdown() 方法（只自动调 init/preload/create）。
     // 必须手动把 shutdown 绑到 SHUTDOWN 事件，否则场景切走后 scale 'resize' 监听**永不移除**，
     // 残留监听在新场景里对**已销毁的文字**跑 layout→Text.updateText→null drawImage 崩溃（resize 崩的真因）。
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, this.shutdown, this);
     this.bgGfx = this.add.graphics();
+    if (this.textures?.exists(FRONTIER_ART_KEY)) {
+      this.landscape = this.add.image(0, 0, FRONTIER_ART_KEY).setOrigin(0, 0);
+      this.landscapeVeil = this.add.graphics();
+    } else {
+      this.landscape = undefined;
+      this.landscapeVeil = undefined;
+    }
     this.frameGfx = this.add.graphics();
 
     this.titleText = this.add.text(0, 0, '邦国录', {
@@ -83,7 +102,8 @@ export class ModeSelectScene extends Phaser.Scene {
     this.promptText = this.add.text(0, 0, '请 择 一 途', {
       ...FONTS.body,
       fontSize: '16px',
-      color: COLORS_HEX.GOLD_DIM,
+      color: COLORS_HEX.GOLD,
+      shadow: { offsetX: 0, offsetY: 1, color: '#1a1410', blur: 4, fill: true },
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0);
 
     this.sandboxCard = this.makeCard(
@@ -101,10 +121,16 @@ export class ModeSelectScene extends Phaser.Scene {
       '序章可玩',
     );
 
-    this.footerText = this.add.text(0, 0, '——沙盒无拘无束；故事有七卷长剧，两个都好，慢慢挑。', {
+    this.footerText = this.add.text(0, 0, '↑ / ↓ 选择 · 回车进入，也可以直接点击卡片', {
       ...FONTS.smallDim,
       fontSize: '14px', // P2-4 字号铁律 ≥14px
+      color: COLORS_HEX.PAPER_DIM,
+      shadow: { offsetX: 0, offsetY: 1, color: '#1a1410', blur: 5, fill: true },
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0);
+    this.resumeButton = this.add.text(0, 0, '继续游戏 · 读取存档  [L]', {
+      ...FONTS.body, color: COLORS_HEX.GOLD, backgroundColor: COLORS_HEX.WOOD, padding: { x: 18, y: 9 },
+    }).setOrigin(0.5, 0).setInteractive({ useHandCursor: true });
+    this.resumeButton.on('pointerup', this.openResume);
 
     // 沙盒卡片可点 → 写 mode → 进立国流程
     if (this.sandboxCard.zone) {
@@ -192,19 +218,41 @@ export class ModeSelectScene extends Phaser.Scene {
   }
 
   private chooseSandbox(): void {
+    if (this.resumePanel?.isVisible()) return;
     registrySet(this.registry, REGISTRY_KEYS.gameMode, 'sandbox');
     this.scene.start('IntroScene');
   }
 
   private chooseStory(): void {
+    if (this.resumePanel?.isVisible()) return;
     registrySet(this.registry, REGISTRY_KEYS.gameMode, 'story');
     this.scene.start('IntroScene');
   }
 
   // ── 键盘入口（c1001-01 重落 c927-07）：UP/DOWN 移光标＋ENTER 确认，与鼠标口共用同一选择函数 ──
 
-  private keyboardCursorUp = (): void => this.moveKeyboardCursor('sandbox');
-  private keyboardCursorDown = (): void => this.moveKeyboardCursor('story');
+  private openResume = (): void => {
+    if (this.resumePanel?.isVisible()) return;
+    const store = registryGet(this.registry, REGISTRY_KEYS.store);
+    if (!store) return;
+    this.resumePanel ??= new SaveLoadPanel(this, store, (usedBackup, offlineSummary) => {
+      registrySet(this.registry, REGISTRY_KEYS.introDone, true);
+      this.scene.start('GameScene', { usedBackup, offlineSummary });
+    });
+    void this.resumePanel.show();
+  };
+  private closeResume = (): void => { this.resumePanel?.hide(); };
+  private previousVersion = (): void => { this.resumePanel?.selectGeneration('backup'); };
+  private currentVersion = (): void => { this.resumePanel?.selectGeneration('primary'); };
+
+  private keyboardCursorUp = (): void => {
+    if (this.resumePanel?.isVisible()) this.resumePanel.moveSelection(-1);
+    else this.moveKeyboardCursor('sandbox');
+  };
+  private keyboardCursorDown = (): void => {
+    if (this.resumePanel?.isVisible()) this.resumePanel.moveSelection(1);
+    else this.moveKeyboardCursor('story');
+  };
 
   /** 复用卡片既有 hovered 态的 paintCard 重画高亮，不新增绘制分支；两卡高亮互斥。 */
   private moveKeyboardCursor(target: 'sandbox' | 'story'): void {
@@ -216,7 +264,9 @@ export class ModeSelectScene extends Phaser.Scene {
   }
 
   /** 光标为 null（进屏未动）时落第一张＝沙盒；确认走既有 chooseSandbox/chooseStory（与点卡片同一函数）。 */
-  private keyboardConfirm = (): void => {
+  private keyboardConfirm = (event?: KeyboardEvent): void => {
+    if (event?.repeat || event?.isComposing) return;
+    if (this.resumePanel?.isVisible()) { void this.resumePanel.confirmSelection(); return; }
     if (this.keyboardCursor === 'story') this.chooseStory();
     else this.chooseSandbox();
   };
@@ -226,7 +276,11 @@ export class ModeSelectScene extends Phaser.Scene {
     if (!kb) return;
     kb.on('keydown-UP', this.keyboardCursorUp);
     kb.on('keydown-DOWN', this.keyboardCursorDown);
+    kb.on('keydown-LEFT', this.previousVersion);
+    kb.on('keydown-RIGHT', this.currentVersion);
     kb.on('keydown-ENTER', this.keyboardConfirm);
+    kb.on('keydown-L', this.openResume);
+    kb.on('keydown-ESC', this.closeResume);
   }
 
   private unbindKeyboard(): void {
@@ -234,7 +288,11 @@ export class ModeSelectScene extends Phaser.Scene {
     if (!kb) return;
     kb.off('keydown-UP', this.keyboardCursorUp);
     kb.off('keydown-DOWN', this.keyboardCursorDown);
+    kb.off('keydown-LEFT', this.previousVersion);
+    kb.off('keydown-RIGHT', this.currentVersion);
     kb.off('keydown-ENTER', this.keyboardConfirm);
+    kb.off('keydown-L', this.openResume);
+    kb.off('keydown-ESC', this.closeResume);
   }
 
   private layout(): void {
@@ -252,20 +310,51 @@ export class ModeSelectScene extends Phaser.Scene {
     this.frameGfx.lineStyle(1, COLORS.WOOD_LIGHT, 0.5);
     this.frameGfx.strokeRect(24, 24, W - 48, H - 48);
 
-    const cx = Math.floor(W / 2);
+    this.layoutLandscape(W, H);
+    // Keep scenery to the right at desktop widths; narrow views keep a centered menu.
+    const cardX = this.landscape && W >= 1040
+      ? Math.floor(Math.min(128, W * 0.075))
+      : Math.floor((W - CARD_W) / 2);
+    const cx = cardX + CARD_W / 2;
 
     // 标题区
     this.titleText.setPosition(cx, Math.max(48, Math.floor(H * 0.12)));
     this.subtitleText.setPosition(cx, this.titleText.y + 64);
     this.promptText.setPosition(cx, this.subtitleText.y + 40);
 
-    // 两张卡片竖排居中
-    const cardX = Math.floor((W - CARD_W) / 2);
+    // 两张选择卡始终是实时文字和同一组键鼠区域。
     const blockTop = this.promptText.y + 44;
     this.placeCard(this.sandboxCard, cardX, blockTop);
     this.placeCard(this.storyCard, cardX, blockTop + CARD_H + CARD_GAP);
 
     this.footerText.setPosition(cx, blockTop + (CARD_H + CARD_GAP) * 2 + 8);
+    this.resumeButton.setPosition(cx, this.footerText.y + 28);
+    this.resumePanel?.layout();
+  }
+
+  private layoutLandscape(width: number, height: number): void {
+    const image = this.landscape;
+    const veil = this.landscapeVeil;
+    if (!image || !veil) return;
+    const sourceW = image.frame.cutWidth;
+    const sourceH = image.frame.cutHeight;
+    const scale = Math.max(width / sourceW, height / sourceH);
+    const imageW = sourceW * scale, imageH = sourceH * scale;
+    image.setDisplaySize(imageW, imageH);
+    image.setPosition((width - imageW) * 0.59, (height - imageH) * 0.48);
+
+    veil.clear();
+    veil.fillStyle(COLORS.BG_INK, 0.22);
+    veil.fillRect(0, 0, width, height);
+    const strips = 32;
+    for (let i = 0; i < strips; i++) {
+      const progress = i / strips;
+      const opacity = width >= 1040 ? 0.65 * Math.pow(1 - progress, 1.75) : 0.38;
+      veil.fillStyle(COLORS.BG_INK, opacity);
+      const left = Math.floor(progress * width);
+      const right = Math.floor((i + 1) * width / strips);
+      veil.fillRect(left, 0, right - left, height);
+    }
   }
 
   private placeCard(card: ModeCard, x: number, y: number): void {
@@ -279,7 +368,9 @@ export class ModeSelectScene extends Phaser.Scene {
   }
 
   shutdown(): void {
-    this.unbindKeyboard(); // 键盘三键 1:1 解绑（本仓「焦点丢失」真形态＝漏 off）
+    this.unbindKeyboard();
+    this.resumePanel?.destroy();
+    this.resumePanel = null;
     this.scale.off('resize', this.scheduleLayout);
     if (this.layoutTimer !== null) { window.clearTimeout(this.layoutTimer); this.layoutTimer = null; }
   }

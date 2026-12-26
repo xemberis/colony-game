@@ -24,6 +24,8 @@ export const RESOURCE_IDS = [
   // B3 加工链中间品（Anno 式原料，不在顶栏主 token 行显示）
   'hemp', // 麻（织官原料）
   'tin', // 锡（青铜合金原料）
+  'charcoal', // 木炭（窑炉燃料）
+  'wine', // 醪（住宅升级）
 
   // B2 影响力（史官/名望资源，产自国格，花在宣传/斡旋/修史）
   'influence', // 名望
@@ -31,13 +33,20 @@ export const RESOURCE_IDS = [
 
 export type ResourceId = typeof RESOURCE_IDS[number];
 
+export const RESOURCE_LABEL: Record<ResourceId, string> = {
+  grain: '粮', wood: '木', stone: '石', gold: '钱',
+  people: '民', cloth: '布', bronze: '铜', rite: '礼',
+  hemp: '麻', tin: '锡', charcoal: '木炭', wine: '醪',
+  influence: '名望',
+};
+
 /** 顶栏主 token 行展示的基础资源（B3 中间品另放工具栏，避免 1280px 溢出） */
 export const TOP_BAR_RESOURCE_IDS = [
   'grain', 'wood', 'stone', 'gold', 'people', 'cloth', 'bronze', 'rite',
 ] as const;
 
 /** B3 加工链中间品（工具栏右侧小字展示） */
-export const INTERMEDIATE_RESOURCE_IDS = ['hemp', 'tin'] as const;
+export const INTERMEDIATE_RESOURCE_IDS = ['hemp', 'tin', 'charcoal', 'wine'] as const;
 
 export type ResourceCost = Partial<Record<ResourceId, number>>;
 export type ResourceBag = Partial<Record<ResourceId, number>>;

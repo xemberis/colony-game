@@ -3,6 +3,9 @@
 // 复用方向由 c922-11 边界门禁决定：data 不得上引 state ⇒ 表留 data 侧、state/calendar 引 data。
 export { SEASON_NAMES } from '../data/dslCore';
 
+/** 现有日历与存档共同的上界。到达后仍允许查看与保存。 */
+export const MAX_CALENDAR_DAY = 3600;
+
 export function dayToCalendar(day: number): { year: number; season: 0 | 1 | 2 | 3; dayOfSeason: number } {
   const totalDays = Math.max(0, Math.floor(day));
   const year = Math.floor(totalDays / 120);

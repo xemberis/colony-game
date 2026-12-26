@@ -1,5 +1,7 @@
 import Phaser from 'phaser';
-import { COLORS, FONTS, UI } from './palette';
+import { FONTS, UI } from './palette';
+import { HUD_CHROME } from './hudLayout';
+import type { Rect } from '../render/cameraMath';
 import { REGISTRY_KEYS, registryGet } from './registry';
 
 /**
@@ -13,12 +15,13 @@ export class Toast {
   private text: Phaser.GameObjects.Text | null = null;
   private bg: Phaser.GameObjects.Graphics | null = null;
   private hideTimer: Phaser.Time.TimerEvent | null = null;
+  private screenBounds: Rect | null = null;
 
   constructor(scene: Phaser.Scene) {
     this.scene = scene;
   }
 
-  show(message: string, kind: 'info' | 'error' = 'info', durationMs = 2200): void {
+  show(message: string, kind: 'info' | 'error' = 'info', durationMs = 2200, layer: 'foreground' | 'world' = 'foreground'): void {
     // A-2：error toast 播放警告音效
     if (kind === 'error') {
       const am = registryGet(this.scene.registry, REGISTRY_KEYS.audioManager);
@@ -26,30 +29,31 @@ export class Toast {
     }
     this.clearCurrent();
     const w = this.scene.scale.width;
-    const h = this.scene.scale.height;
 
-    this.bg = this.scene.add.graphics().setScrollFactor(0).setDepth(2400);
+    const depth = layer === 'world' ? 1700 : 2400;
+    this.bg = this.scene.add.graphics().setScrollFactor(0).setDepth(depth);
     this.text = this.scene.add.text(0, 0, message, {
       ...FONTS.body,
-      fontSize: '18px', // 加大，醒目
+      fontSize: '15px', // 加大，醒目
       fontStyle: 'bold',
       color: '#F5ECD7',
       align: 'center',
-      wordWrap: { width: Math.min(560, w - 80) },
-    } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0).setScrollFactor(0).setDepth(2400);
+      wordWrap: { width: Math.max(120, Math.min(560, w - 80)), useAdvancedWrap: true },
+    } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0).setScrollFactor(0).setDepth(depth);
 
-    const padX = 20;
-    const padY = 12;
+    const padX = 16;
+    const padY = 9;
     const tw = this.text.width + padX * 2;
     const th = this.text.height + padY * 2;
     // 正中偏上：水平居中、竖直在顶栏下方一点（不挡 HUD，也不沉到角落）
     const bx = Math.floor((w - tw) / 2);
-    const by = UI.topbarHeight + UI.toolbarHeight + 16; // 主功能工具栏下方
+    const by = UI.topbarHeight + UI.toolbarHeight + UI.settlementbarHeight + (registryGet(this.scene.registry, REGISTRY_KEYS.store)?.getMode() === 'story' ? UI.storybarHeight : 0) + 16; // 主功能工具栏下方
 
-    const fillColor = kind === 'error' ? COLORS.CINNABAR : COLORS.WOOD;
+    this.screenBounds = { x: bx, y: by, w: tw, h: th };
+    const fillColor = kind === 'error' ? 0x6f3128 : HUD_CHROME.ink;
     this.bg.fillStyle(fillColor, 0.95);
     this.bg.fillRect(bx, by, tw, th);
-    this.bg.lineStyle(2, COLORS.GOLD, 1);
+    this.bg.lineStyle(1, HUD_CHROME.gold, 0.7);
     this.bg.strokeRect(bx, by, tw, th);
     this.text.setPosition(w / 2, by + padY);
 
@@ -60,7 +64,12 @@ export class Toast {
     this.hideTimer = this.scene.time.delayedCall(durationMs, () => this.clearCurrent());
   }
 
+  getScreenBounds(): Rect | null {
+    return this.screenBounds ? { ...this.screenBounds } : null;
+  }
+
   private clearCurrent(): void {
+    this.screenBounds = null;
     if (this.hideTimer) {
       this.hideTimer.remove(false);
       this.hideTimer = null;

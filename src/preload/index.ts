@@ -1,9 +1,16 @@
 import { contextBridge, ipcRenderer } from 'electron';
+import type { SaveMeta, SaveSlotPreview, SaveSource, SaveWriteResult } from '../shared/saveMeta';
+import type { SaveExportResult } from '../shared/saveExportResult';
+import type { SaveImportResult } from '../shared/saveImportResult';
 
 const api = {
   getVersion: (): string => process.versions.electron ?? 'unknown',
-  saveGame: (slot: string, json: string): Promise<boolean> =>
-    ipcRenderer.invoke('save-game', slot, json),
+  saveGame: (slot: string, json: string, revision?: string): Promise<SaveWriteResult> =>
+    ipcRenderer.invoke('save-game', slot, json, revision),
+  previewSaveSlot: (slot: string): Promise<SaveSlotPreview> =>
+    ipcRenderer.invoke('preview-save-slot', slot),
+  readSaveGeneration: (slot: string, source: SaveSource, hash: string): Promise<string | null> =>
+    ipcRenderer.invoke('read-save-generation', slot, source, hash),
   loadGame: (slot: string): Promise<string | null> =>
     ipcRenderer.invoke('load-game', slot),
   // c1006-08：坏档只读回退通道（读前一代 .bak；不提正不覆盖）
@@ -11,8 +18,12 @@ const api = {
     ipcRenderer.invoke('load-game-bak', slot),
   listSaves: (): Promise<string[]> =>
     ipcRenderer.invoke('list-saves'),
-  getSaveMeta: (slot: string): Promise<{ slot: string; savedAt: number; currentDay: number | null } | null> =>
+  getSaveMeta: (slot: string): Promise<SaveMeta | null> =>
     ipcRenderer.invoke('save-meta', slot),
+  exportSave: (slot: string): Promise<SaveExportResult> =>
+    ipcRenderer.invoke('export-save', slot),
+  importSave: (slot: string): Promise<SaveImportResult> =>
+    ipcRenderer.invoke('import-save', slot),
   /** 主进程在窗口 maximize/unmaximize/resize 完成后推送"干净"的内容尺寸；
    *  渲染层据此手动 game.scale.resize()，绕开 Phaser RESIZE 自动监听拿到的退化中间帧。
    *  返回取消订阅函数。 */

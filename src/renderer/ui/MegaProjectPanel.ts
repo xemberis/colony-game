@@ -147,7 +147,7 @@ export class MegaProjectPanel {
 
   private hasPrereq(def: MegaProjectDef): boolean {
     if (!def.prerequisiteBuilding) return true;
-    return this.store.getBuildings().some(b => b.defId === def.prerequisiteBuilding);
+    return this.store.getBuildings().some(b => b.defId === def.prerequisiteBuilding && b.status !== 'blueprint');
   }
 
   toggle(): void { this.isOpen ? this.close() : this.open(); }

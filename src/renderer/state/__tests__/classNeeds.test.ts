@@ -4,7 +4,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   CLASS_NEEDS, computeClassNeedState, fulfillmentFactor,
-  populationFulfillment, buildingFulfillmentFactor,
+  populationFulfillment, buildingFulfillmentFactor, classNeedsSnapshot,
 } from '../classNeeds';
 import { computeProductionTick } from '../productionSystem';
 import type { BuildingDef, BuildingInstance } from '../../data/schema';
@@ -39,6 +39,27 @@ describe('fulfillmentFactor', () => {
 });
 
 describe('computeClassNeedState', () => {
+  it('一次快照仅读取一次在役状态，不会跨日复用旧库存或旧建筑', () => {
+    let reads = 0;
+    const buildings = Array.from({ length: 200 }, (_, i) => {
+      const building = inst(i === 0 ? 'bld_manor' : 'bld_market');
+      Object.defineProperty(building, 'status', { get: () => { reads++; return 'working'; } });
+      return building;
+    });
+    const stock = { grain: 1 };
+    const first = classNeedsSnapshot(buildings, stock);
+    expect(reads).toBe(buildings.length);
+    expect(first.worker.unmet).toEqual([]);
+    stock.grain = 0;
+    buildings.shift();
+    const next = classNeedsSnapshot(buildings, stock);
+    expect(first.worker.unmet).toEqual([]);
+    expect(next.worker.unmet).toEqual(['安居', '足食']);
+    for (const cls of Object.keys(CLASS_NEEDS) as (keyof typeof CLASS_NEEDS)[]) {
+      expect(next[cls]).toEqual(computeClassNeedState(cls, buildings, stock));
+    }
+  });
+
   it('农：有居所+足食 → 无缺口；拆居所 → 缺安居', () => {
     const buildings = [inst('bld_house')];
     const full = computeClassNeedState('farmer', buildings, resources);

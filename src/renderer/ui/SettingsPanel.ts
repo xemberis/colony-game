@@ -1,5 +1,6 @@
 import Phaser from 'phaser';
-import { COLORS, FONTS, UI } from './palette';
+import { COLORS, FONTS } from './palette';
+import { panelHitArea } from './panelHitArea';
 import { getAudioSettings, setBgmVolume, setSfxVolume, toggleMuted } from './settingsStore';
 
 /**
@@ -24,10 +25,12 @@ export class SettingsPanel {
   private muteBtn: Phaser.GameObjects.Text;
   private closeBtn: Phaser.GameObjects.Text;
 
-  private static readonly PANEL_W = 280;
+  private static readonly PANEL_W = 328;
   private static readonly PANEL_H = 200;
   private static readonly BAR_W = 180;
   private static readonly BAR_H = 16;
+  private static readonly HIT_H = 28;
+  private dragging: { zone: Phaser.GameObjects.Zone; pointerId: number } | null = null;
 
   constructor(scene: Phaser.Scene) {
     this.scene = scene;
@@ -35,92 +38,108 @@ export class SettingsPanel {
 
     // Semi-transparent backdrop (click to close)
     this.backdrop = scene.add.graphics();
-    this.backdrop.fillStyle(0x000000, 0.4);
-    this.backdrop.fillRect(0, 0, scene.scale.width, scene.scale.height);
-    this.backdrop.setInteractive(
-      new Phaser.Geom.Rectangle(0, 0, scene.scale.width, scene.scale.height),
-      Phaser.Geom.Rectangle.Contains,
-    );
+    this.backdrop.setInteractive(panelHitArea(scene.scale));
     this.backdrop.on('pointerdown', () => this.hide());
     this.container.add(this.backdrop);
 
     // Panel background
-    const px = Math.floor((scene.scale.width - SettingsPanel.PANEL_W) / 2);
-    const py = Math.floor((scene.scale.height - SettingsPanel.PANEL_H) / 2);
     const panelBg = scene.add.graphics();
     panelBg.fillStyle(COLORS.WOOD, 0.96);
-    panelBg.fillRect(px, py, SettingsPanel.PANEL_W, SettingsPanel.PANEL_H);
+    panelBg.fillRect(0, 0, SettingsPanel.PANEL_W, SettingsPanel.PANEL_H);
     panelBg.lineStyle(2, COLORS.GOLD, 1);
-    panelBg.strokeRect(px, py, SettingsPanel.PANEL_W, SettingsPanel.PANEL_H);
+    panelBg.strokeRect(0, 0, SettingsPanel.PANEL_W, SettingsPanel.PANEL_H);
     panelBg.lineStyle(1, COLORS.GOLD_DIM, 0.6);
-    panelBg.strokeRect(px + 4, py + 4, SettingsPanel.PANEL_W - 8, SettingsPanel.PANEL_H - 8);
+    panelBg.strokeRect(4, 4, SettingsPanel.PANEL_W - 8, SettingsPanel.PANEL_H - 8);
     // Block clicks from passing through panel to backdrop
-    panelBg.setInteractive(
-      new Phaser.Geom.Rectangle(px, py, SettingsPanel.PANEL_W, SettingsPanel.PANEL_H),
-      Phaser.Geom.Rectangle.Contains,
-    );
+    panelBg.setInteractive(panelHitArea({ width: SettingsPanel.PANEL_W, height: SettingsPanel.PANEL_H }));
     this.container.add(panelBg);
 
-    const leftX = px + 16;
-    const barX = px + 84;
+    const leftX = 20;
+    const barX = 78;
 
     // Title
-    const title = scene.add.text(px + SettingsPanel.PANEL_W / 2, py + 20, '音量设置', {
+    const title = scene.add.text(SettingsPanel.PANEL_W / 2, 20, '音量设置', {
       ...FONTS.panelHeading, color: '#C9A84C',
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0);
     this.container.add(title);
 
     // BGM row
-    const rowY1 = py + 60;
+    const rowY1 = 64;
     this.bgmLabel = scene.add.text(leftX, rowY1, '音乐', {
       ...FONTS.body, color: '#F5ECD7',
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0, 0.5);
     this.bgmBar = scene.add.graphics();
-    this.bgmZone = scene.add.zone(barX, rowY1 - SettingsPanel.BAR_H / 2, SettingsPanel.BAR_W, SettingsPanel.BAR_H)
-      .setOrigin(0, 0).setInteractive({ useHandCursor: true });
-    this.bgmZone.on('pointerdown', (p: Phaser.Input.Pointer) => {
-      const pct = Math.max(0, Math.min(1, (p.x - barX) / SettingsPanel.BAR_W));
-      setBgmVolume(Math.round(pct * 100));
-      this.refresh();
-    });
+    this.bgmZone = this.volumeControl(barX, rowY1, setBgmVolume);
     this.bgmValue = scene.add.text(barX + SettingsPanel.BAR_W + 8, rowY1, '', {
       ...FONTS.small, color: '#F5ECD7',
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0, 0.5);
     this.container.add([this.bgmLabel, this.bgmBar, this.bgmZone, this.bgmValue]);
 
     // SFX row
-    const rowY2 = py + 100;
+    const rowY2 = 106;
     this.sfxLabel = scene.add.text(leftX, rowY2, '音效', {
       ...FONTS.body, color: '#F5ECD7',
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0, 0.5);
     this.sfxBar = scene.add.graphics();
-    this.sfxZone = scene.add.zone(barX, rowY2 - SettingsPanel.BAR_H / 2, SettingsPanel.BAR_W, SettingsPanel.BAR_H)
-      .setOrigin(0, 0).setInteractive({ useHandCursor: true });
-    this.sfxZone.on('pointerdown', (p: Phaser.Input.Pointer) => {
-      const pct = Math.max(0, Math.min(1, (p.x - barX) / SettingsPanel.BAR_W));
-      setSfxVolume(Math.round(pct * 100));
-      this.refresh();
-    });
+    this.sfxZone = this.volumeControl(barX, rowY2, setSfxVolume);
     this.sfxValue = scene.add.text(barX + SettingsPanel.BAR_W + 8, rowY2, '', {
       ...FONTS.small, color: '#F5ECD7',
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0, 0.5);
     this.container.add([this.sfxLabel, this.sfxBar, this.sfxZone, this.sfxValue]);
 
     // Mute button
-    this.muteBtn = scene.add.text(px + SettingsPanel.PANEL_W / 2 - 40, py + 145, '', {
+    this.muteBtn = scene.add.text(SettingsPanel.PANEL_W / 2, 145, '', {
       ...FONTS.body, color: '#F5ECD7', backgroundColor: '#5D4037', padding: { x: 10, y: 4 },
-    } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0, 0)
+    } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0)
       .setInteractive({ useHandCursor: true });
     this.muteBtn.on('pointerdown', () => { toggleMuted(); this.refresh(); });
     this.container.add(this.muteBtn);
 
     // Close button
-    this.closeBtn = scene.add.text(px + SettingsPanel.PANEL_W - 30, py + 8, 'X', {
+    this.closeBtn = scene.add.text(SettingsPanel.PANEL_W - 30, 8, 'X', {
       ...FONTS.body, color: '#F5ECD7', fontStyle: 'bold',
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0, 0)
       .setInteractive({ useHandCursor: true });
     this.closeBtn.on('pointerdown', () => this.hide());
     this.container.add(this.closeBtn);
+    this.layout();
+  }
+
+  layout(): void {
+    const { width, height } = this.scene.scale;
+    const x = Math.floor((width - SettingsPanel.PANEL_W) / 2);
+    const y = Math.floor((height - SettingsPanel.PANEL_H) / 2);
+    // UIScene 在窗口动画结束后还会补一次同尺寸排版，不能打断已经开始的新拖动。
+    if (this.container.x !== x || this.container.y !== y) this.dragging = null;
+    this.container.setPosition(x, y);
+    this.backdrop.setPosition(-x, -y);
+    this.backdrop.clear();
+    this.backdrop.fillStyle(0x000000, 0.4);
+    this.backdrop.fillRect(0, 0, width, height);
+  }
+
+  private volumeControl(x: number, y: number, change: (value: number) => void): Phaser.GameObjects.Zone {
+    const zone = this.scene.add.zone(x, y - SettingsPanel.HIT_H / 2, SettingsPanel.BAR_W, SettingsPanel.HIT_H)
+      .setOrigin(0, 0).setInteractive({ useHandCursor: true });
+    const adjust = (localX: number): void => {
+      if (!Number.isFinite(localX)) return;
+      const fraction = Math.max(0, Math.min(1, localX / (SettingsPanel.BAR_W - 1)));
+      change(Math.round(fraction * 100));
+      this.refresh();
+    };
+    zone.on('pointerdown', (p: Phaser.Input.Pointer, localX: number) => {
+      this.dragging = { zone, pointerId: p.id };
+      adjust(localX);
+    });
+    zone.on('pointermove', (p: Phaser.Input.Pointer, localX: number) => {
+      if (this.dragging?.zone === zone && this.dragging.pointerId === p.id && p.isDown) adjust(localX);
+    });
+    const release = (): void => {
+      if (this.dragging?.zone === zone) this.dragging = null;
+    };
+    zone.on('pointerup', release);
+    zone.on('pointerout', release);
+    return zone;
   }
 
   toggle(): void {
@@ -135,6 +154,7 @@ export class SettingsPanel {
 
   hide(): void {
     this.visible = false;
+    this.dragging = null;
     this.container.setVisible(false);
   }
 
@@ -143,8 +163,8 @@ export class SettingsPanel {
   private refresh(): void {
     const s = getAudioSettings();
     const barX = this.bgmZone.x;
-    const rowY1 = this.bgmZone.y + SettingsPanel.BAR_H / 2;
-    const rowY2 = this.sfxZone.y + SettingsPanel.BAR_H / 2;
+    const rowY1 = this.bgmZone.y + SettingsPanel.HIT_H / 2;
+    const rowY2 = this.sfxZone.y + SettingsPanel.HIT_H / 2;
 
     // BGM bar
     this.bgmBar.clear();
@@ -153,7 +173,7 @@ export class SettingsPanel {
     const bgmFill = (s.bgmVolume / 100) * SettingsPanel.BAR_W;
     this.bgmBar.fillStyle(COLORS.GOLD, 0.9);
     this.bgmBar.fillRect(barX, rowY1 - SettingsPanel.BAR_H / 2, bgmFill, SettingsPanel.BAR_H);
-    this.bgmValue.setText(`${s.bgmVolume}`);
+    this.bgmValue.setText(`${s.bgmVolume}%`);
 
     // SFX bar
     this.sfxBar.clear();
@@ -162,7 +182,7 @@ export class SettingsPanel {
     const sfxFill = (s.sfxVolume / 100) * SettingsPanel.BAR_W;
     this.sfxBar.fillStyle(COLORS.GOLD, 0.9);
     this.sfxBar.fillRect(barX, rowY2 - SettingsPanel.BAR_H / 2, sfxFill, SettingsPanel.BAR_H);
-    this.sfxValue.setText(`${s.sfxVolume}`);
+    this.sfxValue.setText(`${s.sfxVolume}%`);
 
     // Mute button text
     this.muteBtn.setText(s.muted ? '[ 已静音 ] 点击恢复' : '[ 静音 ]');

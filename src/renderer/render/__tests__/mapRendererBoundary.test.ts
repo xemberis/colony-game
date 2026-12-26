@@ -81,7 +81,7 @@ interface RecordedText {
 
 function makeFakeGraphics() {
   const g: Record<string, Mock> = {};
-  for (const m of ['clear', 'fillStyle', 'lineStyle', 'fillRect', 'strokeRect', 'fillCircle', 'strokeCircle',
+  for (const m of ['clear', 'fillStyle', 'lineStyle', 'fillRect', 'strokeRect', 'fillCircle', 'strokeCircle', 'fillEllipse',
     'fillPoints', 'strokePoints', 'beginPath', 'moveTo', 'lineTo', 'closePath', 'strokePath', 'fillPath',
     'fillRoundedRect', 'strokeRoundedRect', 'lineBetween', 'generateTexture', 'setPosition', 'setVisible',
     'setScrollFactor', 'setDepth', 'setAlpha', 'setInteractive', 'setMask', 'clearMask', 'setBlendMode']) {
@@ -288,11 +288,11 @@ describe('A 组 字号下限 12（MapRenderer.ts:745，卷宗写的 :738 已漂 
       expect(got).toBeGreaterThan(12);
       seen.push(got);
     });
-    // 读数表用：现役 footprint 和的范围是 4..8 ⇒ 字号 76..153，**离下限 12 最少还有 64px 余量**
+    // 最小造景占 1×1，最大建筑占 4×4，实际字号从 38 到 153。
     // ⇒ 钳位在全部现役在册数据上永不生效（这就是"下限 12 是兜底、不是常态"的实测口径）。
-    expect(Math.min(...seen)).toBe(76);
+    expect(Math.min(...seen)).toBe(38);
     expect(Math.max(...seen)).toBe(153);
-    expect(Math.min(...seen) - 12).toBe(64);
+    expect(Math.min(...seen) - 12).toBe(26);
   });
 
   it('A-6 复用槽位才走 setFontSize：同 footprint 重画不触发改字号，变 footprint 才改', () => {
@@ -360,7 +360,7 @@ describe('B 组 贴图缺失回退（MapRenderer.ts:693 三重守卫 ＋ :775 se
     expect(scene._texts[0]!.visible).toBe(true);
   });
 
-  it('B-4 exists 返回 true ⇒ 建 image、沙印隐藏，且**不画** footprint 菱形', () => {
+  it('B-4 exists 返回 true ⇒ 建 image、沙印隐藏，仅画实体底座而不画占位描边', () => {
     const exists = vi.fn(() => true);
     const scene = makeFakeScene({ exists });
     const renderer = newRenderer(scene);
@@ -371,9 +371,21 @@ describe('B 组 贴图缺失回退（MapRenderer.ts:693 三重守卫 ＋ :775 se
     expect(pool.buildingImages).toHaveLength(1);
     expect(pool.buildingImages[0]!.key).toBe('art_ok');
     expect(scene._texts[0]!.visible).toBe(false); // :773 setVisible(!hasSprite)
-    expect(buildingsGfx(scene).fillPoints).not.toHaveBeenCalled();
+    expect(buildingsGfx(scene).fillPoints).toHaveBeenCalledTimes(4); // 顶面、两个前侧面、台阶
+    expect(buildingsGfx(scene).strokePoints).not.toHaveBeenCalled();
     // 沙印仍然建、字号仍然算（只是隐藏）：2×2 ⇒ 76
     expect(firstSigilFontPx(scene)).toBe(76);
+  });
+
+  it('同一有图建筑从蓝图到施工再到完工，复用标签且不保留过期工地提示', () => {
+    const scene = makeFakeScene({ exists: () => true });
+    const renderer = newRenderer(scene);
+    for (const [status, label] of [['blueprint', '蓝图'], ['constructing', '施工中'], ['working', null]] as const) {
+      renderer.rerenderBuildings([instance('synth_has_art', 0, 0, status)]);
+      expect(scene._texts).toHaveLength(1);
+      expect(scene._texts[0]!.visible).toBe(label !== null);
+      if (label) expect(scene._texts[0]!.text.trim()).toBe(label);
+    }
   });
 
   it('B-5 空 assetKey 不做特判：原串照样交给 exists（回不退由贴图注册表决定）', () => {
@@ -407,7 +419,8 @@ describe('B 组 贴图缺失回退（MapRenderer.ts:693 三重守卫 ＋ :775 se
     expect(pool.buildingImages).toHaveLength(0);                     // 空槽被截断（:782 池只增不减的补丁）
     expect(pool.sigilTexts).toHaveLength(1);
     expect(scene._texts[0]!.visible).toBe(true);
-    expect(buildingsGfx(scene).fillPoints).toHaveBeenCalledTimes(2); // 第 1、3 次重画各画一次菱形
+    expect(buildingsGfx(scene).fillPoints).toHaveBeenCalledTimes(14); // 三次实体底座＋两次缺图占位
+    expect(buildingsGfx(scene).strokePoints).toHaveBeenCalledTimes(2); // 占位只在第1、3次
   });
 
   it('B-7 池解耦边界：缺图与有图交错时，沙印槽逐栋占位、image 槽只在有图时占位（:670 注释的口径）', () => {
@@ -437,7 +450,8 @@ describe('B 组 贴图缺失回退（MapRenderer.ts:693 三重守卫 ＋ :775 se
     expect(t.visible).toBe(true);
     expect(t.alpha).toBe(0.7);
     expect(buildingsGfx(scene).fillStyle).toHaveBeenCalled();
-    expect(buildingsGfx(scene).fillPoints).toHaveBeenCalledTimes(1);
+    expect(buildingsGfx(scene).fillPoints).toHaveBeenCalledTimes(4); // 占位＋施工底座三面，无台阶
+    expect(buildingsGfx(scene).strokePoints).toHaveBeenCalledTimes(1);
   });
 
   it('B-9 未知 defId 被跳过：既不建沙印也不画菱形（回退路径的前置门槛）', () => {
@@ -457,18 +471,14 @@ describe('B 组 贴图缺失回退（MapRenderer.ts:693 三重守卫 ＋ :775 se
 describe('C 组 锚点自证（漂移留痕用，逐字钉住两处表达式的形状）', () => {
   it('C-1 卷宗引用的两条读数原文仍在盘上（表达式级别，不靠行号）', () => {
     const src = readFileSync(resolve(__dirname, '..', 'MapRenderer.ts'), 'utf8');
-    expect(src).toContain('const fontPx = Math.max(12, Math.floor(Math.min(isoW, ISO_TILE_H * (wT + hT)) * 0.4));');
+    expect(src).toContain('const fallbackFontPx = Math.max(12, Math.floor(Math.min(isoW, ISO_TILE_H * (wT + hT)) * 0.4));');
     expect(src).toContain("const hasSprite = !!textures && typeof textures.exists === 'function' && textures.exists(def.assetKey);");
-    expect(src).toContain('t.setVisible(!hasSprite);');
+    expect(src).toContain('t.setVisible(!hasSprite || phase !== null);');
     // 漂移留痕：卷宗写 :738/:772；c927-46 落钉时磁盘为 :745/:691/:773；c930-08（b5cbfe2）在
     // 漂移链：c930-08 前置插入 +2 ⇒ :747/:693/:775；c1007-03（646fa63）H 段接线头部 import +1、体内净 +3 ⇒ 现值 :751/:697/:779。
-    const lines = src.split('\n');
-    const fontLine = lines.findIndex(l => l.includes('const fontPx = Math.max(12')) + 1;
-    const spriteLine = lines.findIndex(l => l.includes('const hasSprite =')) + 1;
-    const visibleLine = lines.findIndex(l => l.includes('t.setVisible(!hasSprite);')) + 1;
-    expect(fontLine).toBe(751);
-    expect(spriteLine).toBe(697);
-    expect(visibleLine).toBe(779);
+    // Compare semantic ordering, not absolute line offsets shifted by unrelated render layers.
+    expect(src.indexOf('const hasSprite =')).toBeLessThan(src.indexOf('const fallbackFontPx = Math.max(12'));
+    expect(src.indexOf('const fallbackFontPx = Math.max(12')).toBeLessThan(src.indexOf('t.setVisible(!hasSprite || phase !== null);'));
   });
 
   it('C-2 getBuildingDef 替身只覆盖合成 id，在册 id 全部透传（本件的 mock 不外溢）', () => {

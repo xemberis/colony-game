@@ -1,6 +1,6 @@
 {
   "name": "colony-game",
-  "version": "0.10.0",
+  "version": "1.0.0",
   "description": "邦国录 — 春秋战国小邦国经营游戏",
   "author": "Colony Dev",
   "main": "./dist/main/index.js",
@@ -14,7 +14,13 @@
     "gen-icon": "node scripts/gen-icon.mjs",
     "type-check": "tsc -p tsconfig.renderer.json --noEmit && tsc -p tsconfig.test.json --noEmit && tsc -p tsconfig.main.json --noEmit",
     "art:exists-check": "tsx scripts/art-exists-check.mts",
+    "art:check": "npm run art:exists-check && tsx scripts/art-coverage-reconcile.mts --check",
+    "art:source-check": "tsx scripts/art-source-check.mts",
     "test": "vitest run",
+    "test:onboarding": "node scripts/smoke-onboarding.mjs",
+    "test:continuity": "tsx scripts/check-economy-continuity.mts",
+    "test:freight": "tsx scripts/check-freight-continuity.mts",
+    "test:save-cost": "tsx scripts/check-save-cost.mts",
     "test:perf": "vitest run --config vitest.perf.config.ts",
     "verify": "npm run type-check && npm run test && npm run test:perf"
   },

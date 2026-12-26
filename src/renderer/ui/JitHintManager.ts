@@ -27,7 +27,7 @@ export class JitHintManager {
     const hint = JIT_HINTS[trigger];
     if (!hint) return;
     const toast = registryGet(this.scene.registry, REGISTRY_KEYS.toast);
-    toast?.show(hint.text, 'info', 5200);
+    toast?.show(hint.text, 'info', 4200, 'world');
   }
 
   private onPlaced = (): void => this.fire('first_build');

@@ -2,7 +2,7 @@ import Phaser from 'phaser';
 import { validateStaticData } from '@/data';
 import { REGISTRY_KEYS, registryGet } from '../ui/registry';
 
-import { EVENT_ART, TERRAIN_ART, SCATTER_ART, AUDIO_BOOT_LIST, getBootLoadList, eventArtUrl } from '../data/artManifest';
+import { DECISION_PAPER_ART, EVENT_ART, TERRAIN_ART, SCATTER_ART, AUDIO_BOOT_LIST, getBootLoadList, eventArtUrl } from '../data/artManifest';
 
 /**
  * BootScene：
@@ -68,6 +68,7 @@ export class BootScene extends Phaser.Scene {
       const name = asset.key.startsWith('evt_art_') ? asset.key.slice('evt_art_'.length) : asset.key;
       this.load.image(asset.key, eventArtUrl(name));
     }
+    this.load.image(DECISION_PAPER_ART.key, DECISION_PAPER_ART.path);
 
     // Phase4 音频：试加载 BGM + 音效。同 sprite——缺文件 loaderror 静默，
     // AudioManager 通过 cache.audio.exists(key) 自动静音降级。资产（Mureka 生成的 mp3）

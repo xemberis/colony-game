@@ -58,15 +58,19 @@ export function fulfillmentFactor(metRatio: number): number {
   return 0.5 + 0.5 * r;
 }
 
-export function computeClassNeedState(
+function workingBuildings(buildings: readonly BuildingInstance[]): ReadonlySet<string> {
+  const workingIds = new Set<string>();
+  for (const b of buildings) if (b.status === 'working') workingIds.add(b.defId);
+  if (workingIds.has('bld_tile_house') || workingIds.has('bld_manor')) workingIds.add('bld_house');
+  return workingIds;
+}
+
+function evaluateNeeds(
   classId: PopulationClass,
-  buildings: readonly BuildingInstance[],
+  workingIds: ReadonlySet<string>,
   resources: Readonly<Partial<Record<ResourceId, number>>>,
 ): ClassNeedState {
   const needs = CLASS_NEEDS[classId];
-  const workingIds = new Set(
-    buildings.filter(b => b.status === 'working').map(b => b.defId),
-  );
   const unmet: string[] = [];
   for (const need of needs) {
     const buildingOk = need.buildingDefId === undefined || workingIds.has(need.buildingDefId);
@@ -79,18 +83,41 @@ export function computeClassNeedState(
   return { metRatio, factor: fulfillmentFactor(metRatio), unmet };
 }
 
+export function computeClassNeedState(
+  classId: PopulationClass,
+  buildings: readonly BuildingInstance[],
+  resources: Readonly<Partial<Record<ResourceId, number>>>,
+): ClassNeedState {
+  return evaluateNeeds(classId, workingBuildings(buildings), resources);
+}
+
+/** 每次预演或结算只扫一遍在役建筑。建筑与库存会原地改变，快照仅在本次计算内使用。 */
+export function classNeedsSnapshot(
+  buildings: readonly BuildingInstance[],
+  resources: Readonly<Partial<Record<ResourceId, number>>>,
+): Record<PopulationClass, ClassNeedState> {
+  const working = workingBuildings(buildings);
+  const snapshot = {} as Record<PopulationClass, ClassNeedState>;
+  for (const cls of POPULATION_CLASSES) snapshot[cls] = evaluateNeeds(cls, working, resources);
+  return snapshot;
+}
+
 /** 按各阶层人数加权平均的全国民足系数（无人时 = 1，不给开局惩罚）。 */
 export function populationFulfillment(
   pop: PopulationClasses,
   buildings: readonly BuildingInstance[],
   resources: Readonly<Partial<Record<ResourceId, number>>>,
 ): number {
+  return weightedFulfillment(pop, classNeedsSnapshot(buildings, resources));
+}
+
+export function weightedFulfillment(pop: PopulationClasses, snapshot: Record<PopulationClass, ClassNeedState>): number {
   let weight = 0;
   let sum = 0;
   for (const cls of POPULATION_CLASSES) {
     const n = pop[cls];
     if (n <= 0) continue;
-    sum += computeClassNeedState(cls, buildings, resources).factor * n;
+    sum += snapshot[cls].factor * n;
     weight += n;
   }
   return weight === 0 ? 1 : sum / weight;

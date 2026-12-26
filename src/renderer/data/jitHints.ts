@@ -31,7 +31,7 @@ export interface JitHint {
 }
 
 export const JIT_HINTS: Readonly<Record<JitTrigger, JitHint>> = {
-  game_start: { trigger: 'game_start', text: '先在左栏选建筑、点地图放下。建议：农田产粮、桑园产布、陶窑产钱。开局暂停中——放下第一座建筑后时间开始流动。顶栏资源数字可点开「每日出入」、国格徽章可点开「升格之途」，随时查。' },
+  game_start: { trigger: 'game_start', text: '先从左栏选农田，再点空地放下。放下第一座建筑后，时间开始流动。' },
   first_build: { trigger: 'first_build', text: '已落子动工。营建需时日，建好才出产。建议先建农田和桑园，确保粮与布的产出。' },
   first_complete: { trigger: 'first_complete', text: '建筑已成！点击它可查看详情和升级选项。相邻建筑有加成——农田贴水井多产粮，陶窑靠市集多产钱。' },
   first_policy: { trigger: 'first_policy', text: '国策已采纳。国策是永久效果，解锁新建筑或增强产出。注意有些建筑需先采纳对应国策才能建造。' },

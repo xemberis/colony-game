@@ -51,7 +51,7 @@ describe('UIScene 面板注册/销毁钉桩', () => {
     const keys = [
       'policyTreePanel', 'megaProjectPanel', 'militaryPanel', 'codexPanel', 'toast',
       'diplomacyPanel', 'populationPanel', 'productionPanel', 'gradePanel', 'scoreCardPanel',
-      'settingsPanel', 'saveLoadPanel', 'influencePanel', 'audioManager',
+      'settingsPanel', 'saveLoadPanel', 'influencePanel', 'tradeRoutePanel', 'audioManager',
     ] as const;
     for (const k of keys) {
       expect(registryStore.get(REGISTRY_KEYS[k]), `registry 缺 ${k}`).toBeDefined();
@@ -77,6 +77,16 @@ describe('UIScene 面板注册/销毁钉桩', () => {
     expect(registryStore.get(REGISTRY_KEYS.toast)).toBeDefined();
     for (const h of shutdownHandlers.splice(0)) h.cb.call(h.ctx);
     expect(registryStore.get(REGISTRY_KEYS.toast)).toBeUndefined();
+    expect(registryStore.get(REGISTRY_KEYS.tradeRoutePanel)).toBeUndefined();
+  });
+
+  it('商路遇袭在面板关闭时仍提示清剿、护航与斡旋入口', () => {
+    makeReadyScene();
+    const store = registryStore.get(REGISTRY_KEYS.store) as GameStore;
+    const toast = registryStore.get(REGISTRY_KEYS.toast) as { show: ReturnType<typeof vi.fn> };
+    const show = vi.spyOn(toast, 'show');
+    store.emit(STATE_EVENTS.TRADE_ROUTE_RAIDED, { id: 'r1', name: '矿邑补给线', cargo: { grain: 20 } });
+    expect(show).toHaveBeenCalledWith(expect.stringContaining('商路遇袭 · 矿邑补给线'), 'error', 5500);
   });
 
   it('P2-3 危机时刻：CRISIS_TRIGGERED 触发告急 toast.show＋playSfx(sfx_gong) 各≥1 次', () => {

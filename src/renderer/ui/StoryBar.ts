@@ -4,18 +4,20 @@ import type { GameStore } from '../state/gameStore';
 import { STATE_EVENTS } from '../state/gameStore';
 import { powerBand, resourceBand } from '../state/storyDriver';
 import { chapterAt } from '../data/storyChapters';
+import { daysUntilEventWindow } from '../state/eventTempo';
+import { MAX_CALENDAR_DAY } from '../state/calendar';
 
 /**
  * StoryBar（Phase2 故事模式顶栏差异化）—— 仅故事模式显示，置于主顶栏（48px）正下方。
  *
  * 展示：当前章节名 + 权力轴/生产资料轴的「半可视化倾向」（铁律：不显原始数值，只显倾向位置 + 档位词）
- * + 距下章天数。沙盒模式整条隐藏（getMode()!=='story'）。
+ * + 本章进度及最早可触发下一件朝议的时间。沙盒模式整条隐藏。
  *
  * 双轴呈现 = 一条刻度槽 + 一个游标（marker 位置由轴值映射），左右端标档位词——
  * 玩家"感觉得到趋势但摸不到后台数值"（设计稿 S.4 半可视化）。
  */
 
-const BAR_H = 34;
+const BAR_H = UI.storybarHeight;
 const TRACK_W = 120;
 const TRACK_H = 6;
 
@@ -36,6 +38,9 @@ export class StoryBar {
   private destroyed = false;
 
   private onRefresh = (): void => this.refresh();
+  // EVENT_RESOLVED fires synchronously before resolveEvent writes lastEventDay.
+  // Show the full interval immediately, even while the player remains paused.
+  private onResolved = (): void => this.refresh(this.store.getCurrentDay());
 
   constructor(scene: Phaser.Scene, store: GameStore) {
     this.scene = scene;
@@ -55,7 +60,7 @@ export class StoryBar {
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0, 0.5);
     this.resourceTrack = scene.add.graphics();
     this.distText = scene.add.text(0, 0, '', {
-      ...FONTS.small, fontSize: '14px', color: COLORS_HEX.ASH,
+      ...FONTS.small, fontSize: '14px', color: COLORS_HEX.PAPER_DIM,
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(1, 0.5);
 
     this.container.add([
@@ -64,8 +69,10 @@ export class StoryBar {
     ]);
 
     this.layout();
-    this.refresh();
 
+    store.on(STATE_EVENTS.EVENT_TRIGGERED, this.onRefresh);
+    store.on(STATE_EVENTS.EVENT_RESOLVED, this.onResolved);
+    store.on(STATE_EVENTS.STORY_ENDING, this.onRefresh);
     store.on(STATE_EVENTS.STORY_CHAPTER_CHANGED, this.onRefresh);
     store.on(STATE_EVENTS.STORY_NARRATION, this.onRefresh);
     store.on(STATE_EVENTS.STORY_UNIFIED, this.onRefresh);
@@ -76,7 +83,7 @@ export class StoryBar {
   layout(): void {
     if (this.destroyed) return;
     const w = this.scene.scale.width;
-    const y = UI.topbarHeight + UI.toolbarHeight; // 紧贴主功能工具栏下方（2026-06-19）
+    const y = UI.topbarHeight + UI.toolbarHeight + UI.settlementbarHeight; // 紧贴主功能工具栏下方（2026-06-19）
     this.container.setPosition(0, 0);
 
     this.bg.clear();
@@ -119,7 +126,7 @@ export class StoryBar {
     g.fillRect(mx - 2, top - 3, 4, TRACK_H + 6);
   }
 
-  private refresh(): void {
+  private refresh(resolvedToday?: number): void {
     if (this.destroyed) return;
     const sf = this.store.getMode() === 'story' ? this.store.getStoryFlags() : null;
     if (!sf) { this.container.setVisible(false); return; }
@@ -134,7 +141,7 @@ export class StoryBar {
     const rBand = resourceBand(sf.resourceAxis);
     this.resourceLabel.setText(`资 ${rBand === 'private' ? '私有' : rBand === 'public' ? '公有' : '——'}`);
 
-    const cy = UI.topbarHeight + UI.toolbarHeight + Math.floor(BAR_H / 2);
+    const cy = UI.topbarHeight + UI.toolbarHeight + UI.settlementbarHeight + Math.floor(BAR_H / 2);
     this.paintTrack(this.powerTrack, this.powerTrackX, cy, sf.powerAxis);
     this.paintTrack(this.resourceTrack, this.resourceTrackX, cy, sf.resourceAxis);
 
@@ -148,9 +155,17 @@ export class StoryBar {
       const ids = def.advanceGoal.eventIds ?? [];
       const resolved = new Set(sf.storyEventsTriggered);
       const done = ids.filter(id => resolved.has(id)).length;
-      this.distText.setText(`本章 ${done}/${ids.length} 事`);
+      const day = this.store.getCurrentDay();
+      const wait = daysUntilEventWindow(day - (resolvedToday ?? this.store.getLastEventDay()));
+      let next: string;
+      if (this.store.getPendingEventId()) next = '有待处理的抉择';
+      else if (day >= MAX_CALENDAR_DAY) next = '日历已达上限';
+      else if (done === ids.length) next = sf.chapter === 7 ? '推进一日查看结局' : '推进一日进入下章';
+      else if (day + wait > MAX_CALENDAR_DAY) next = '日历剩余时间不足';
+      else next = wait > 0 ? `下一件朝议最早在 ${wait} 日后` : '推进日期等待朝议';
+      this.distText.setText(`本章 ${done}/${ids.length} 事 · ${next}`);
     } else {
-      const dwell = def.advanceAfterDays ?? 0;
+      const dwell = def.advanceGoal?.days ?? def.advanceAfterDays ?? 0;
       const left = Math.max(0, dwell - (this.store.getCurrentDay() - sf.chapterStartDay));
       this.distText.setText(`距下章 ${left} 日`);
     }
@@ -159,6 +174,9 @@ export class StoryBar {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.store.off(STATE_EVENTS.EVENT_TRIGGERED, this.onRefresh);
+    this.store.off(STATE_EVENTS.EVENT_RESOLVED, this.onResolved);
+    this.store.off(STATE_EVENTS.STORY_ENDING, this.onRefresh);
     this.store.off(STATE_EVENTS.STORY_CHAPTER_CHANGED, this.onRefresh);
     this.store.off(STATE_EVENTS.STORY_NARRATION, this.onRefresh);
     this.store.off(STATE_EVENTS.STORY_UNIFIED, this.onRefresh);

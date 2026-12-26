@@ -17,6 +17,52 @@ describe('BuildMode', () => {
   let bm: BuildMode;
   beforeEach(() => { bm = new BuildMode(); });
 
+  it('蓝图开关可先于选建筑，也可原地切回正常建造', () => {
+    bm.setBlueprint(true);
+    bm.select(farmDef);
+    expect(bm.isBlueprint()).toBe(true);
+    bm.select(wellDef);
+    const changed = vi.fn();
+    bm.onChange(changed);
+    bm.setBlueprint(false);
+    bm.setBlueprint(false);
+    expect(bm.isBlueprint()).toBe(false);
+    expect(bm.getSelected()).toBe(wellDef);
+    expect(changed.mock.calls).toEqual([[wellDef]]);
+  });
+
+  it('移建、拆除与放置互斥，零号建筑也可选中', () => {
+    bm.select(farmDef);
+    bm.setBlueprint(true);
+    bm.setContinuous(true);
+    bm.enterRelocate(0);
+    expect(bm.getRelocateIndex()).toBe(0);
+    expect(bm.isActive()).toBe(true);
+    expect(bm.isBlueprint()).toBe(false);
+    expect(bm.getSelected()).toBeNull();
+    expect(bm.isContinuous()).toBe(false);
+    bm.enterDemolish();
+    expect(bm.getRelocateIndex()).toBeNull();
+    bm.enterRelocate(1);
+    expect(bm.isDemolish()).toBe(false);
+    bm.select(wellDef);
+    expect(bm.getRelocateIndex()).toBeNull();
+  });
+
+  it('连续放置可开关，取消后清空蓝图与连续标志', () => {
+    bm.select(farmDef);
+    bm.setBlueprint(true);
+    bm.setContinuous(true);
+    expect(bm.isContinuous()).toBe(true);
+    bm.setContinuous(false);
+    expect(bm.getSelected()).toBe(farmDef);
+    bm.setContinuous(true);
+    bm.cancel();
+    expect(bm.isContinuous()).toBe(false);
+    expect(bm.isBlueprint()).toBe(false);
+    expect(bm.isActive()).toBe(false);
+  });
+
   it('starts inactive', () => {
     expect(bm.isActive()).toBe(false);
     expect(bm.getSelected()).toBeNull();
@@ -124,6 +170,7 @@ describe('checkBuildAt (thin wrapper over canPlace)', () => {
     const store = makeStore();
     store.addResource('wood', 100);
     store.addResource('people', 100);
+    store['state'].populationClasses.farmer = 100;
     const map = store.getWorldMap();
     const dim = map.getDimensions();
     let foundTile: { x: number; y: number } | null = null;
@@ -137,6 +184,31 @@ describe('checkBuildAt (thin wrapper over canPlace)', () => {
     if (!foundTile) throw new Error('no buildable tile in test map');
     const r = checkBuildAt(store, farmDef, foundTile.x, foundTile.y);
     expect(r.ok).toBe(true);
+  });
+
+  it('matches actual placement when idle labor is short or exactly enough on the same tile', () => {
+    const store = makeStore();
+    const map = store.getWorldMap();
+    const dim = map.getDimensions();
+    const tile = Array.from({ length: dim.width * dim.height }, (_, i) => ({
+      x: i % dim.width, y: Math.floor(i / dim.width),
+    })).find(({ x, y }) => map.isBuildable(x, y, farmDef.size.width, farmDef.size.height))!;
+    const required = farmDef.cost.people!;
+    expect(required).toBeGreaterThan(0);
+    store.addResource('wood', 100);
+    store.addResource('people', required - 1);
+    store['state'].populationClasses.farmer = required - 1;
+    const before = store.getState();
+    const reject = { ok: false, reason: 'insufficient_labor' };
+    expect(checkBuildAt(store, farmDef, tile.x, tile.y)).toEqual(reject);
+    expect(store.placeBuilding(farmDef, tile.x, tile.y, dim)).toEqual(reject);
+    expect(store.getState()).toEqual(before);
+    store.addResource('people', 1);
+    store['state'].populationClasses.farmer += 1;
+    expect(checkBuildAt(store, farmDef, tile.x, tile.y)).toEqual({ ok: true });
+    expect(store.getState().buildings).toHaveLength(0);
+    expect(store.placeBuilding(farmDef, tile.x, tile.y, dim)).toEqual({ ok: true });
+    expect(store.getState().buildings).toHaveLength(1);
   });
 
   it('handles NaN coords gracefully (out_of_bounds, no crash)', () => {
