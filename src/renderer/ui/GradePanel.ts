@@ -6,6 +6,7 @@ import { bindPanelBackdrop, centeredPanel, drawDecorativePanelFrame } from './pa
 import { panelRefresh } from './panelRefresh';
 import { GRADE_RESOURCES, meetsThreshold, meetsSignature } from '../state/countryGrade';
 import type { SignatureAchievement } from '../data/countryGrades';
+import { BUILDINGS } from '../data/buildings';
 import { getBuildingDef } from '../data/buildingRegistry';
 import { RESOURCE_LABEL } from './courtFormat';
 
@@ -22,7 +23,16 @@ import { RESOURCE_LABEL } from './courtFormat';
  */
 
 const PANEL_WIDTH = 560;
-const PANEL_HEIGHT = 420;
+const PANEL_HEIGHT = 440;
+
+function signatureUpgradeHint(defId: string): string | null {
+  const parents = BUILDINGS.filter(b => b.upgradesTo?.includes(defId)).map(b => b.name);
+  if (parents.length === 0) return null;
+  if (defId === 'bld_market') {
+    return '市集获取：先采纳「通市」国策，再点地图上已建的水井或陶窑即可升级。';
+  }
+  return `可在地图点击已建的${parents.join('或')}升级建成。`;
+}
 const PROGRESS_EVENTS = [
   STATE_EVENTS.DAY_TICK, STATE_EVENTS.BUILDING_COMPLETED, STATE_EVENTS.BUILDING_UPGRADED,
   STATE_EVENTS.BUILDING_REMOVED, STATE_EVENTS.BUILDING_RELOCATED,
@@ -298,11 +308,15 @@ export class GradePanel {
     } else if (!thresholdMet) {
       const missingHousing = input.population < next.threshold.population
         ? next.threshold.population - this.store.getHousingCap() : 0;
-      footer = missingHousing > 0 ? `居室还需容纳 ${missingHousing} 人才能达到目标，先建民居或升级住房。`
+      const base = missingHousing > 0 ? `居室还需容纳 ${missingHousing} 人才能达到目标，先建民居或升级住房。`
         : input.population < next.threshold.population ? '居室足够。查看人口与口粮，粮食不足时先安排备粮。'
         : '人口已够。核对王都收支和库存，外邑物资需先运回。';
+      const marketHint = !signatureMet && next.signature?.kind === 'building' && next.signature.id === 'bld_market'
+        ? signatureUpgradeHint(next.signature.id) : null;
+      footer = marketHint ? `${base}\n${marketHint}` : base;
     } else {
-      footer = '资财已足，唯欠标志一事。请完成表中所列目标。';
+      const sigHint = next.signature?.kind === 'building' ? signatureUpgradeHint(next.signature.id) : null;
+      footer = sigHint ? `资财已足，唯欠标志一事。${sigHint}` : '资财已足，唯欠标志一事。请完成表中所列目标。';
     }
     this.footerText.setText(footer);
   }

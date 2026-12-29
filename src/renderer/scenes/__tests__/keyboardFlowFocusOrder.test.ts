@@ -121,7 +121,7 @@ function bareGameScene(): KeyboardHandlers {
 }
 
 describe('① 键盘面普查：卷宗六个名词在盘上的真实落点', () => {
-  it('renderer 生产源的键盘绑定共 55 处，含过场翻页及原有键盘入口', () => {
+  it('renderer 生产源的键盘绑定共 57 处，含过场翻页、军务 ESC 及原有键盘入口', () => {
     const got = keydownBindings().map(b => `${b.file}#${b.ev}`);
     const unique = [...new Set(got)].sort();
     expect(unique).toEqual([
@@ -154,6 +154,7 @@ describe('① 键盘面普查：卷宗六个名词在盘上的真实落点', () 
       'ui/EventModal.ts#SIX',
       'ui/EventModal.ts#THREE',
       'ui/EventModal.ts#TWO',
+      'ui/MilitaryPanel.ts#ESC',
       'ui/PolicyTreePanel.ts#ESC',
       'ui/TradeRoutePanel.ts#ESC',
       'ui/TutorialModal.ts#ENTER',
@@ -162,7 +163,7 @@ describe('① 键盘面普查：卷宗六个名词在盘上的真实落点', () 
     // EventModal 的数字键 off 侧走运行值变量（h.ev）无字面串，ModeSelectScene/IntroScene 的
     // off 侧才是 1:1 字面串。真正的配对棘轮由 keyboardThreeEntries.test.ts 行为钉承责
     // （shutdown/关闭路径三例逐键断言 off 与 on 同函数）。
-    expect(got.length).toBe(55);
+    expect(got.length).toBe(57);
   });
 
   it('导航/确认键已入世（UP/DOWN/ENTER 三入口在世）；TAB 等切焦键与未接键名仍 0 命中', () => {

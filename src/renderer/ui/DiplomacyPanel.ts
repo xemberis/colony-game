@@ -330,7 +330,7 @@ export class DiplomacyPanel {
     // Every card quotes the same national treasury, independent of the town
     // selected on the map. Never clone the whole world for these two values.
     const treasury = this.store.getTreasuryResources();
-    const playerMP = this.store.getPlayerMilitaryPower();
+    const playerMP = this.store.computeCurrentMilitaryPower?.() ?? this.store.getPlayerMilitaryPower();
     const playerRenown = this.store.getPlayerRenown();
     for (const state of states) {
       const card = this.cards.get(state.id);

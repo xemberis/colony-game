@@ -232,4 +232,28 @@ describe('c930-16 立绘面收口（本地可控 textures）', () => {
     expect(label?.[3]).toMatchObject({ color: COLORS_HEX.PAPER });
     expect(stats?.[3]).toMatchObject({ color: COLORS_HEX.PAPER_DIM });
   });
+
+  it('按 ESC 关闭军务面板并释放时停，destroy 对称解绑；无兵时提示点顶栏「民」募兵', () => {
+    const { scene, store, panel } = makeRig();
+    const kbHandlers: Record<string, () => void> = {};
+    const kbOff = vi.fn((ev: string) => { delete kbHandlers[ev]; });
+    (scene as unknown as Record<string, unknown>).input = {
+      keyboard: {
+        on: vi.fn((ev: string, fn: () => void) => { kbHandlers[ev] = fn; }),
+        off: kbOff,
+      },
+    };
+    panel.destroy();
+    const p2 = new MilitaryPanel(scene as never, store);
+    p2.open();
+    expect(p2.isVisible()).toBe(true);
+    expect(store.isPaused()).toBe(true);
+    const bodyText = (p2 as unknown as { body: { text: string } }).body.text;
+    expect(bodyText).toContain('点顶栏「民」可募兵');
+    kbHandlers['keydown-ESC']?.();
+    expect(p2.isVisible()).toBe(false);
+    expect(store.isPaused()).toBe(false);
+    p2.destroy();
+    expect(kbOff).toHaveBeenCalledWith('keydown-ESC', expect.any(Function));
+  });
 });

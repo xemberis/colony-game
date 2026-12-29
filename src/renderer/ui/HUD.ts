@@ -707,7 +707,7 @@ export class HUD {
     const parts = INTERMEDIATE_RESOURCE_IDS.map((id) => `${RESOURCE_LABEL[id]}${r[id] ?? 0}`);
     const inf = r.influence ?? 0;
     const cap = this.store.getInfluenceCap();
-    this.craftText.setText(`影响${inf}/${cap}  ${parts.slice(0, 2).join('  ')}\n${parts.slice(2).join('  ')}`);
+    this.craftText.setText(`名望${inf}/${cap}  ${parts.slice(0, 2).join('  ')}\n${parts.slice(2).join('  ')}`);
   }
 
   /** A1：刷新 心/怨 双米（阈值处变红提示）；P2 通牒进行中在「怨」后追加倒计时。 */
@@ -735,16 +735,16 @@ export class HUD {
     const fontSize = isLarge ? 18 : 13;
 
     const x = token.txt.x;
-    const y = token.txt.y - 4;
+    const y = token.txt.y + 18;
     const t = this.scene.add.text(x, y, text, {
       fontFamily: '"Noto Sans SC", sans-serif',
       fontSize: `${fontSize}px`,
       color,
       fontStyle: 'bold',
-    }).setOrigin(0.5, 1).setScrollFactor(0).setDepth(1100);
+    }).setOrigin(0.5, 0).setScrollFactor(0).setDepth(1100);
     this.container.add(t);
 
-    const targetY = isPositive ? y - 22 : y + 18;
+    const targetY = isPositive ? y + 8 : y + 24;
     const tw = this.scene.tweens.add({
       targets: t,
       y: targetY,

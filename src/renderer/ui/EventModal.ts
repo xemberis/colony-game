@@ -6,6 +6,14 @@ import { STATE_EVENTS } from '../state/gameStore';
 import type { GameStateEventMap } from '../state/stateEvents';
 import type { CourtChoiceJournal } from './courtChoiceJournal';
 import type { CourtEvent, CourtEventChoice, CourtEventContext } from '../data/schema';
+import { describeEffects } from '../state/modifierDescriber';
+
+function formatChoiceLabel(ch: CourtEventChoice, showPlain: boolean): string {
+  const base = showPlain ? (ch.textPlain || ch.text) : (ch.text || ch.textPlain);
+  if (!showPlain || !ch.effects?.length || /[+\-−]\d/.test(base)) return base;
+  const parts = describeEffects(ch.effects).slice(0, 3);
+  return parts.length > 0 ? `${base}（${parts.join('、')}）` : base;
+}
 
 /**
  * EventModal：朝议事件对话框。
@@ -213,8 +221,7 @@ export class EventModal {
     }
     for (let i = 0; i < choices.length; i++) {
       const ch = choices[i]!;
-      const text = this.showPlain ? (ch.textPlain || ch.text) : (ch.text || ch.textPlain);
-      this.buttons.push(this.makeChoiceButton(i, text));
+      this.buttons.push(this.makeChoiceButton(i, formatChoiceLabel(ch, this.showPlain)));
     }
   }
 
@@ -305,8 +312,7 @@ export class EventModal {
     for (let i = 0; i < this.buttons.length; i++) {
       const ch = choices[i];
       if (!ch) continue;
-      const text = this.showPlain ? (ch.textPlain || ch.text) : (ch.text || ch.textPlain);
-      this.buttons[i]?.text.setText(text);
+      this.buttons[i]?.text.setText(formatChoiceLabel(ch, this.showPlain));
     }
   }
 

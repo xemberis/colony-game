@@ -226,4 +226,36 @@ describe('PopulationPanel', () => {
     expect(openPlan).toHaveBeenCalledOnce();
     expect(panel.isVisible()).toBe(false);
   });
+
+  it('阶层转职按钮：缺前置建筑时提示所需建筑，满足条件后点击触发转职并显示在途队列', () => {
+    const startSpy = vi.spyOn(store, 'startConversion');
+    const s = store.getState();
+    store.replaceState({
+      ...s,
+      resources: { ...s.resources, people: 20 },
+      populationClasses: { farmer: 20, worker: 0, soldier: 0, scholar: 0 },
+    });
+    panel.open();
+    const btns = (panel as unknown as {
+      conversionButtons: { def: { to: string }; button: { text: string; handlers: Record<string, () => void> } }[];
+      conversionText: { text: string };
+    });
+    const soldierBtn = btns.conversionButtons.find(b => b.def.to === 'soldier')!.button;
+    expect(soldierBtn.text).toBe('需兵营');
+    soldierBtn.handlers.pointerdown!();
+    soldierBtn.handlers.pointerup!();
+    expect(startSpy).not.toHaveBeenCalled();
+
+    // 建好兵营后可募兵
+    const s2 = structuredClone(store.getState());
+    s2.buildings.push({ defId: 'bld_barracks', position: { x: 2, y: 2 }, status: 'working', tier: 2, constructionProgress: 100, modifiers: [] });
+    s2.settlements[0]!.buildings = s2.buildings;
+    store.replaceState(s2);
+    expect(soldierBtn.text).toBe('募兵 +1');
+    soldierBtn.handlers.pointerdown!();
+    soldierBtn.handlers.pointerup!();
+    expect(startSpy).toHaveBeenCalledWith('farmer', 'soldier', 1);
+    expect(btns.conversionText.text).toContain('转职在途');
+    expect(btns.conversionText.text).toContain('农→兵 1人');
+  });
 });

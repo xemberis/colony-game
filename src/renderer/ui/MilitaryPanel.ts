@@ -50,6 +50,7 @@ export class MilitaryPanel {
   private static readonly PAUSE_HOLDER = 'military';
 
   private onRefresh = (): void => { if (this.isOpen) this.refresh(); };
+  private onEsc = (): void => { if (this.isOpen) this.close(); };
 
   constructor(scene: Phaser.Scene, store: GameStore) {
     this.scene = scene;
@@ -78,6 +79,7 @@ export class MilitaryPanel {
     store.on(STATE_EVENTS.DEFENSE_ALERT, this.onRefresh);
     store.on(STATE_EVENTS.RESOURCES_CHANGED, this.onRefresh);
     store.on(STATE_EVENTS.DAY_TICK, this.onRefresh);
+    scene.input?.keyboard?.on('keydown-ESC', this.onEsc);
   }
 
   toggle(): void { this.isOpen ? this.close() : this.open(); }
@@ -158,7 +160,8 @@ export class MilitaryPanel {
     const alerts = this.store.getDefenseAlerts();
 
     // 顶部：军力概览（body 只放这两行，简短不挤）
-    this.body.setText(`常备军力 ${power}　·　可调遣兵 ${deployable}\n已解锁兵种：${unitNames}`);
+    const deployText = deployable > 0 ? `${deployable}` : '0（点顶栏「民」可募兵）';
+    this.body.setText(`常备军力 ${power}　·　可调遣兵 ${deployText}\n已解锁兵种：${unitNames}`);
     this.body.setPosition(px + 24, py + 58);
 
     // ── 麾下将领：立绘画廊（图 + 名 + 指挥/忠诚） ──
@@ -307,6 +310,7 @@ export class MilitaryPanel {
     this.store.off(STATE_EVENTS.DEFENSE_ALERT, this.onRefresh);
     this.store.off(STATE_EVENTS.RESOURCES_CHANGED, this.onRefresh);
     this.store.off(STATE_EVENTS.DAY_TICK, this.onRefresh);
+    this.scene.input?.keyboard?.off('keydown-ESC', this.onEsc);
     if (this.holdsPause) { this.store.releasePause(MilitaryPanel.PAUSE_HOLDER); this.holdsPause = false; }
     this.clearDynBtns();
     this.container.destroy(true);

@@ -237,6 +237,7 @@ describe('DiplomacyPanel', () => {
     panel.open();
     expect(subText()).toContain('列国漠然');
     expect(subText()).not.toContain('同仇敌忾');
+    expect(subText()).toContain(`军力 ${store.computeCurrentMilitaryPower()}`);
 
     // 状态 B：≥70 触发列国合纵（视为强档威胁）——close+open 强制 refresh 走内层
     inner.state.worldWariness = WARINESS_COALITION_THRESHOLD;

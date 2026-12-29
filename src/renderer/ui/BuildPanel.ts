@@ -379,7 +379,9 @@ export class BuildPanel {
     lines.push(`造价：${this.formatCost(def)}`);
     const unlock = this.store.getBuildingUnlockInfo(def);
     if (unlock.state === 'grade_locked') {
-      lines.push(unlock.reason);
+      const parents = BUILDINGS.filter(b => b.upgradesTo?.includes(def.id)).map(b => b.name);
+      const via = parents.length > 0 ? `（也可在地图点已建${parents.join('或')}提前升级）` : '';
+      lines.push(`${unlock.reason}${via}`);
     } else if (unlock.state === 'buildable') {
       const gaps: string[] = [];
       const local: BuildingDef['cost'] = {};
@@ -721,8 +723,10 @@ export class BuildPanel {
     // 仅差国格的建筑不可选建，点了给提示（别让玩家以为没反应）。
     const info = this.store.getBuildingUnlockInfo(def);
     if (info.state === 'grade_locked') {
+      const parents = BUILDINGS.filter(b => b.upgradesTo?.includes(def.id)).map(b => b.name);
+      const via = parents.length > 0 ? `，或点已建${parents.join('或')}升级` : '';
       registryGet(this.scene.registry, REGISTRY_KEYS.toast)
-        ?.show?.(`${def.name}：${info.reason}方可营建`, 'info');
+        ?.show?.(`${def.name}：${info.reason}方可直建${via}`, 'info');
       return;
     }
     if (this.buildMode.getSelected() === def) {

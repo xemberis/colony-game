@@ -3,7 +3,8 @@ import { panelRefresh } from './panelRefresh';
 import { bindPanelClick } from './panelClick';
 import { COLORS, COLORS_HEX, FONTS } from './palette';
 import { isValidResourceId, RESOURCE_LABEL } from '../data/resourceRegistry';
-import { DEFAULT_STARVATION } from '../data/populationClass';
+import { CONVERSION_REQUIRES, DEFAULT_STARVATION, type PopulationClass } from '../data/populationClass';
+import { getBuildingDef } from '../data/buildingRegistry';
 import type { GameStore } from '../state/gameStore';
 import { STATE_EVENTS } from '../state/gameStore';
 import { applyStarvation } from '../state/populationClassSystem';
@@ -23,7 +24,25 @@ import { bindPanelBackdrop, centeredPanel, drawDecorativePanelFrame } from './pa
  */
 
 const PANEL_WIDTH = 560;
-const PANEL_HEIGHT = 464;
+const PANEL_HEIGHT = 496;
+
+interface ConversionActionDef {
+  rowIndex: number;
+  from: PopulationClass;
+  to: PopulationClass;
+  label: string;
+  srcLabel: string;
+}
+
+const CONVERSION_ACTIONS: readonly ConversionActionDef[] = [
+  { rowIndex: 1, from: 'farmer', to: 'worker', label: '转工 +1', srcLabel: '农' },
+  { rowIndex: 2, from: 'farmer', to: 'soldier', label: '募兵 +1', srcLabel: '农' },
+  { rowIndex: 3, from: 'worker', to: 'scholar', label: '举士 +1', srcLabel: '工' },
+];
+
+const CLASS_SHORT: Record<PopulationClass, string> = {
+  farmer: '农', worker: '工', soldier: '兵', scholar: '士',
+};
 
 function shortageWarning(s: ReturnType<GameStore['getPopulationStatus']>): string {
   if (!s.shortageDays) return '王都空仓，若明日口粮不足将开始计缺粮日数';
@@ -63,6 +82,8 @@ export class PopulationPanel {
   private readonly trendText: Phaser.GameObjects.Text;
   private readonly tableHeader: Phaser.GameObjects.Text;
   private readonly rowTexts: Phaser.GameObjects.Text[] = [];
+  private readonly conversionButtons: { def: ConversionActionDef; button: Phaser.GameObjects.Text; cancel: () => void; enabled: boolean }[] = [];
+  private readonly conversionText: Phaser.GameObjects.Text;
   private readonly footerText: Phaser.GameObjects.Text;
   private readonly eleganceText: Phaser.GameObjects.Text;
   private readonly housingText: Phaser.GameObjects.Text;
@@ -109,6 +130,9 @@ export class PopulationPanel {
     this.tableHeader = scene.add.text(0, 0, '阶层　　人数　　在岗 · 闲', {
       ...FONTS.small, color: '#C9A84C',
     } as Phaser.Types.GameObjects.Text.TextStyle);
+    this.conversionText = scene.add.text(0, 0, '', {
+      ...FONTS.small, color: COLORS_HEX.GOLD,
+    } as Phaser.Types.GameObjects.Text.TextStyle);
     this.footerText = scene.add.text(0, 0, '', {
       ...FONTS.body, color: '#E6DCC3',
     } as Phaser.Types.GameObjects.Text.TextStyle);
@@ -127,7 +151,7 @@ export class PopulationPanel {
         this.refresh();
       }
     });
-    this.container.add([this.titleText, this.summaryText, this.trendText, this.tableHeader, this.footerText,
+    this.container.add([this.titleText, this.summaryText, this.trendText, this.tableHeader, this.conversionText, this.footerText,
       this.eleganceText, this.housingText, this.upgradeLabel, this.upgradeZone]);
 
     for (let i = 0; i < CLASS_ROWS.length; i++) {
@@ -136,6 +160,19 @@ export class PopulationPanel {
       } as Phaser.Types.GameObjects.Text.TextStyle);
       this.rowTexts.push(t);
       this.container.add(t);
+    }
+
+    for (const def of CONVERSION_ACTIONS) {
+      const button = scene.add.text(0, 0, def.label, {
+        ...FONTS.small, color: COLORS_HEX.GOLD, backgroundColor: '#5D4037', padding: { x: 8, y: 3 },
+      } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(1, 0.5).setInteractive({ useHandCursor: true });
+      const entry = { def, button, cancel: () => {}, enabled: false };
+      entry.cancel = bindPanelClick(button, () => {
+        if (!this.isOpen || this.destroyed || !entry.enabled) return;
+        if (this.store.startConversion(def.from, def.to, 1)) this.refresh();
+      });
+      this.conversionButtons.push(entry);
+      this.container.add(button);
     }
 
     // 关闭按钮
@@ -194,6 +231,7 @@ export class PopulationPanel {
     if (!this.isOpen) return;
     this.isOpen = false;
     this.cancelSupplyPress?.();
+    for (const entry of this.conversionButtons) entry.cancel();
     this.schedule.cancel();
     this.container.setVisible(false);
   }
@@ -234,15 +272,20 @@ export class PopulationPanel {
     this.closeBg.strokeRect(closeX, closeY, closeSize, closeSize);
     this.closeLabel.setPosition(closeX + closeSize / 2, closeY + closeSize / 2);
 
-    let cy = y + 62;
-    this.summaryText.setPosition(x + 20, cy); cy += 32;
-    this.trendText.setPosition(x + 20, cy); cy += 38;
+    let cy = y + 60;
+    this.summaryText.setPosition(x + 20, cy); cy += 30;
+    this.trendText.setPosition(x + 20, cy); cy += 34;
     this.tableHeader.setPosition(x + 20, cy); cy += 28;
-    for (const t of this.rowTexts) { t.setPosition(x + 24, cy); cy += 30; }
-    cy += 10;
+    const rowStartY = cy;
+    for (const t of this.rowTexts) { t.setPosition(x + 24, cy); cy += 32; }
+    for (const entry of this.conversionButtons) {
+      entry.button.setPosition(x + w - 20, rowStartY + entry.def.rowIndex * 32 + 10);
+    }
+    this.conversionText.setPosition(x + 20, cy + 2);
+    cy += 26;
     this.footerText.setPosition(x + 20, cy);
-    this.eleganceText.setPosition(x + 20, cy + 32);
-    this.housingText.setPosition(x + 20, cy + 62);
+    this.eleganceText.setPosition(x + 20, cy + 30);
+    this.housingText.setPosition(x + 20, cy + 58);
     const buttonY = y + h - 38;
     const upgradeX = x + w / 2 + (this.onFarmPlan ? 100 : 0);
     this.upgradeZone.setPosition(upgradeX, buttonY);
@@ -303,8 +346,38 @@ export class PopulationPanel {
       const gapText = gaps.length > 0 ? `　缺：${gaps.join('·')}` : '';
       const jobs = occ > total ? `岗位 ${occ} · 缺工 ${occ - total}` : `${row.verb} ${occ} · 闲 ${idle}`;
       this.rowTexts[i]!.setText(
-        `${row.name}　　${String(total).padStart(3, ' ')}　　${jobs}${gapText}`,
+        `${row.name}　${String(total).padStart(3, ' ')}　${jobs}${gapText}`,
       );
+    }
+
+    const settlements = this.store.getSettlements();
+    for (const entry of this.conversionButtons) {
+      const { def, button } = entry;
+      const req = CONVERSION_REQUIRES[`${def.from}->${def.to}`];
+      const hasReq = !req || settlements.some(t => t.buildings.some(b => b.defId === req && b.status === 'working'));
+      const srcIdle = (s.classes[def.from] ?? 0) - (s.occupation[def.from] ?? 0);
+      if (!hasReq) {
+        entry.enabled = false;
+        const reqName = (req && getBuildingDef(req)?.name) || '前置';
+        button.setText(`需${reqName}`).setColor(COLORS_HEX.PAPER_DIM);
+        button.setBackgroundColor?.(COLORS_HEX.INK);
+      } else if (srcIdle < 1) {
+        entry.enabled = false;
+        button.setText(`${def.srcLabel}闲不足`).setColor(COLORS_HEX.PAPER_DIM);
+        button.setBackgroundColor?.(COLORS_HEX.INK);
+      } else {
+        entry.enabled = true;
+        button.setText(def.label).setColor(COLORS_HEX.GOLD);
+        button.setBackgroundColor?.('#5D4037');
+      }
+    }
+
+    const queue = this.store.getConversionQueue();
+    if (queue.length > 0) {
+      const parts = queue.slice(0, 3).map(o => `${CLASS_SHORT[o.from]}→${CLASS_SHORT[o.to]} ${o.count}人(余${o.daysRemaining}日)`);
+      this.conversionText.setText(`转职在途：${parts.join('　')}${queue.length > 3 ? ' …' : ''}`);
+    } else {
+      this.conversionText.setText('');
     }
 
     const room = s.cap - s.total;
@@ -341,6 +414,8 @@ export class PopulationPanel {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.cancelSupplyPress?.();
+    for (const entry of this.conversionButtons) entry.cancel();
     this.schedule.cancel();
     this.store.off(STATE_EVENTS.RESOURCES_CHANGED, this.schedule.onResources);
     this.store.off(STATE_EVENTS.DAY_TICK, this.schedule.afterSettlement);

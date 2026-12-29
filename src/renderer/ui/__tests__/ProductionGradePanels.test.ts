@@ -349,6 +349,7 @@ describe('GradePanel — 升格目标面板', () => {
     panel.open();
     expect(ui.itemTexts.slice(0, 3).map(t => t.gap.text)).toEqual(['还差 10', '还差 40', '需建成运作']);
     expect(ui.footerText.text).toContain('还需容纳 4 人');
+    expect(ui.footerText.text).toContain('水井或陶窑');
     ui.overlayZone.handlers.pointerdown!(null, 680, 380);
     expect(panel.isVisible()).toBe(true);
     ui.peopleAction.handlers.pointerdown!();

@@ -83,10 +83,20 @@ describe('StoryBar characterization（c920-06）', () => {
     expect(containerVisible).toBe(false);
   });
 
-  it('故事模式：refresh 出章节名与序章文案', () => {
+  it('故事模式：refresh 出章节名与序章文案（带真实信誉/邻邦时展示统一进度）', () => {
     const { setTexts } = makeBar('story', { chapter: 0 });
     expect(setTexts.some(t => t.includes('序章 · 统一天下'))).toBe(true);
-    expect(setTexts.some(t => t.includes('序章'))).toBe(true);
+    expect(setTexts.some(t => t.includes('权 中立'))).toBe(true);
+    expect(setTexts.some(t => t.includes('资 均衡'))).toBe(true);
+
+    const { store, ons, setTexts: texts2 } = makeBar('story', { chapter: 0 });
+    store.getPlayerRenown = () => 65;
+    store.getNpcCountries = () => [
+      { stance: 70 }, { stance: 60 }, { stance: 10 }, { stance: -10 }, { stance: 0 },
+    ];
+    ons.find(([name]) => name === STATE_EVENTS.DAY_TICK)![1]();
+    expect(texts2.at(-1)).toContain('信誉 65/120');
+    expect(texts2.at(-1)).toContain('归附 2/3 邦');
   });
 
   it('朝议在暂停时提交也会即时刷新，下一件按真实结算起点倒计时', () => {

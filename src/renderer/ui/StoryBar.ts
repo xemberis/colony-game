@@ -2,7 +2,7 @@ import Phaser from 'phaser';
 import { COLORS, COLORS_HEX, FONTS, UI } from './palette';
 import type { GameStore } from '../state/gameStore';
 import { STATE_EVENTS } from '../state/gameStore';
-import { powerBand, resourceBand } from '../state/storyDriver';
+import { powerBand, resourceBand, UNIFY_RENOWN_THRESHOLD, ALLY_STANCE_THRESHOLD } from '../state/storyDriver';
 import { chapterAt } from '../data/storyChapters';
 import { daysUntilEventWindow } from '../state/eventTempo';
 import { MAX_CALENDAR_DAY } from '../state/calendar';
@@ -137,9 +137,9 @@ export class StoryBar {
 
     // 半可视化：只显档位词 + 游标，不显原始数值
     const pBand = powerBand(sf.powerAxis);
-    this.powerLabel.setText(`权 ${pBand === 'centralize' ? '集权' : pBand === 'devolve' ? '还权' : '——'}`);
+    this.powerLabel.setText(`权 ${pBand === 'centralize' ? '集权' : pBand === 'devolve' ? '还权' : '中立'}`);
     const rBand = resourceBand(sf.resourceAxis);
-    this.resourceLabel.setText(`资 ${rBand === 'private' ? '私有' : rBand === 'public' ? '公有' : '——'}`);
+    this.resourceLabel.setText(`资 ${rBand === 'private' ? '私有' : rBand === 'public' ? '公有' : '均衡'}`);
 
     const cy = UI.topbarHeight + UI.toolbarHeight + UI.settlementbarHeight + Math.floor(BAR_H / 2);
     this.paintTrack(this.powerTrack, this.powerTrackX, cy, sf.powerAxis);
@@ -150,7 +150,15 @@ export class StoryBar {
     if (sf.ending !== null) {
       this.distText.setText('终局已定');
     } else if (sf.chapter === 0) {
-      this.distText.setText('序章 · 统一天下');
+      const renown = this.store.getPlayerRenown?.();
+      const npcs = this.store.getNpcCountries?.();
+      if (typeof renown === 'number' && Array.isArray(npcs) && npcs.length > 0) {
+        const need = Math.ceil(npcs.length * 0.6);
+        const allied = npcs.filter(n => n.stance >= ALLY_STANCE_THRESHOLD).length;
+        this.distText.setText(`序章 · 统一：信誉 ${Math.floor(renown)}/${UNIFY_RENOWN_THRESHOLD} · 归附 ${allied}/${need} 邦（或全服列国）`);
+      } else {
+        this.distText.setText('序章 · 统一天下');
+      }
     } else if (def.advanceGoal?.kind === 'story_events') {
       const ids = def.advanceGoal.eventIds ?? [];
       const resolved = new Set(sf.storyEventsTriggered);

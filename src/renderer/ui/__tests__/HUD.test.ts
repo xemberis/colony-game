@@ -80,10 +80,12 @@ describe('HUD', () => {
     expect(hud).toBeDefined();
   });
 
-  it('工具栏从空库存开始显示醪，并跟随库存变化更新', () => {
+  it('工具栏从空库存开始显示名望与醪，并跟随库存变化更新', () => {
     const texts: { text: string }[] = scene.add.text.mock.results.map((result: { value: { text: string } }) => result.value);
     const craft = texts.find(text => text.text.includes('醪0'));
     expect(craft).toBeDefined();
+    expect(craft!.text).toContain('名望');
+    expect(craft!.text).not.toContain('影响');
     store.addResource('wine', 7);
     expect(craft!.text).toContain('醪7');
   });

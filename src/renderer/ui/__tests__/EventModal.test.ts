@@ -638,4 +638,34 @@ describe('EventModal', () => {
     expect(t.bodyText.setPosition).toHaveBeenLastCalledWith(463, 559); // 57+20+166+300+16
     expect(t.countdownText.setPosition).toHaveBeenLastCalledWith(463, 599); // 559 + bodyHEff(36) + 4
   });
+
+  it('白话选项未手写数值时自动追加效果摘要，切换古文时保持原古文', () => {
+    const EVT_FX: CourtEvent = {
+      id: 'evt_test_fx',
+      tags: ['抉择'],
+      triggers: [],
+      contexts: [{ condition: 'default', title: '修堤', desc: '河水暴涨。', descPlain: '大水来了。' }],
+      choices: [
+        {
+          text: '竭力修堤',
+          textPlain: '全力修堤坝。',
+          effects: [
+            { target: 'country_wood_output', op: 'add', value: -30 },
+            { target: 'country_morale', op: 'add', value: 8 },
+          ],
+          removeEffects: [],
+        },
+      ],
+      defaultTimeoutDays: 5,
+    };
+    const st = makeStore([EVT_FX]);
+    const mo = new EventModal(makeFakeScene(), st);
+    triggerEvent(st, mo, EVT_FX.id);
+    const btn = buttonsOf(mo)[0]!;
+    expect(btn.text.text).toContain('全力修堤坝。');
+    expect(btn.text.text).toContain('−30');
+    expect(btn.text.text).toContain('+8');
+    (mo as unknown as { toggleLanguage: () => void }).toggleLanguage();
+    expect(btn.text.text).toBe('竭力修堤');
+  });
 });

@@ -118,7 +118,7 @@ export class ModeSelectScene extends Phaser.Scene {
       '循《天下人书记》七卷，从春秋一路走到撤去龙椅的长线叙事。\n'
       + '玩法：经营同沙盒，另有剧情事件、推荐目标、三条结局路线。你的每个决策影响最终走向。',
       true,
-      '序章可玩',
+      '七卷·三结局',
     );
 
     this.footerText = this.add.text(0, 0, '↑ / ↓ 选择 · 回车进入，也可以直接点击卡片', {

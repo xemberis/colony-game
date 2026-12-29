@@ -161,7 +161,7 @@ export class PolicyTreePanel {
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0.5);
     this.closeZone = scene.add.zone(0, 0, 36, 36).setOrigin(0, 0).setInteractive({ useHandCursor: true });
     this.closeZone.on('pointerup', () => this.close());
-    this.hintText = scene.add.text(0, 0, '滚轮缩放 · 拖拽平移 · 点节点采纳 · 悬停看效果 · ESC 关闭', {
+    this.hintText = scene.add.text(0, 0, '拖拽看全 6 支 · 滚轮缩放 · 悬停看效果 · ESC 关闭', {
       ...FONTS.small, color: COLORS_HEX.PAPER_DIM,
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(1, 0.5);
     this.container.add([
@@ -350,7 +350,7 @@ export class PolicyTreePanel {
       // 国策树很宽（6 列横排）：fit-to-width 会把字缩到看不清。改为"可读下限 0.8、最多 1.0"，
       // 竖直方向一般一屏可见，横向溢出靠平移（HOI4 式：默认看到左侧若干列，拖动看其余）。
       const fitW = areaW / contentW;
-      this.zoom = Math.max(0.8, Math.min(1.0, fitW));
+      this.zoom = Math.max(0.62, Math.min(1.0, fitW));
       const scaledW = contentW * this.zoom;
       // 内容比可视窄→居中；否则左对齐（从农桑开始，向右拖）。
       this.panX = scaledW <= areaW
