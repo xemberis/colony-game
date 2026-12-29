@@ -1,6 +1,7 @@
 import Phaser from 'phaser';
 import { DECISION_PAPER_ART } from '../data/artManifest';
 import { COLORS, FONTS, UI } from './palette';
+import { REGISTRY_KEYS, registryGet } from './registry';
 import type { GameStore } from '../state/gameStore';
 import { STATE_EVENTS } from '../state/gameStore';
 import type { GameStateEventMap } from '../state/stateEvents';
@@ -180,10 +181,23 @@ export class EventModal {
     if (store.getPendingEventId() !== null) this.handleTriggered();
   }
 
-  /** 当一个新事件被触发时，搭模态、暂停游戏 */
+  /** 当一个新事件被触发时，搭模态、暂停游戏；纯氛围轻提示事件直接走顶部 Toast 且不强停 */
   private handleTriggered(): void {
     const evt = this.store.getPendingEvent();
     if (!evt) return;
+    if (evt.presentation === 'toast' && (!evt.choices || evt.choices.length === 0)) {
+      const ctx = this.store.pickEventContext(evt);
+      const toast = registryGet(this.scene.registry, REGISTRY_KEYS.toast);
+      const body = ctx ? (ctx.descPlain || ctx.desc) : '';
+      toast?.show?.(
+        ctx ? `【${ctx.title}】${body}` : evt.id,
+        evt.tags.includes('负') ? 'error' : 'info',
+        4500,
+        'foreground',
+      );
+      this.store.resolveEvent(0);
+      return;
+    }
     this.currentEvent = evt;
     this.activeContext = this.store.pickEventContext(evt); // 按当前状态选文本变体
     this.showPlain = true;

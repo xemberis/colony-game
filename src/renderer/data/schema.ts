@@ -242,6 +242,8 @@ export interface CourtEvent {
   illustrationLayout?: 'wide';
   /** Vertical cover alignment for wide art: 0 top, 1 bottom. */
   illustrationCropY?: number;
+  /** 事件呈现方式：默认 'modal'（弹朝议模态）；'toast' 用于无选项的 C 级纯氛围事件（顶部轻提示且不强停） */
+  presentation?: 'modal' | 'toast';
 }
 
 // ============== Royal Decree (朝令) =====================================

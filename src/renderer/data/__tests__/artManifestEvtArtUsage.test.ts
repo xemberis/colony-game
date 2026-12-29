@@ -98,8 +98,8 @@ describe('c922-10 evt_art 键用量对账', () => {
     const fromData = EVENTS
       .map(e => e.illustrationKey)
       .filter((k): k is string => typeof k === 'string' && k.length > 0);
-    expect(fromData).toHaveLength(44);            // 钉死 44 处，防「全量扫」退化成扫空气
-    expect(new Set(fromData).size).toBe(44);      // 剧情决堤与沙盒水灾使用独立插画
+    expect(fromData).toHaveLength(73);            // 35 故事独占 + 38 沙盒主要/抉择事件均带配图
+    expect(new Set(fromData).size).toBe(47);      // 35 故事独占 + 12 非故事事件图（原 3 张零引用图已全部接活）
     for (const k of fromData) expect(MANIFEST_KEYS).toContain(k);
     // 数据轨等式原样保留：data 层里的 'evt_art_*' 字面量 == 数据表挂出的键。
     // 多一个＝有人绕过数据层硬写；少一个＝扫描轨空转（路径写错/降噪过头把真引用也滤了）。
@@ -353,9 +353,9 @@ describe('c922-10 evt_art 键用量对账', () => {
       ...Object.keys(ENDING_NARRATION).map(s => `evt_art_ending_${s}`),
     ]);
     const zeroRef = MANIFEST_KEYS.filter(k => !referenced.has(k)).sort();
-    // unification 已接进 GameScene 的过场面 ⇒ 此处只保留已解释的旧图；第二章专属图接线后，旧 rebellion 暂无消费者：
-    // 谁往清单里加一张不接线的图，它就漂进这一面并当场变红（比 c922-10 的三键版更强）。
-    expect(zeroRef).toEqual(['evt_art_coronation', 'evt_art_feast', 'evt_art_rebellion']);
+    // Batch 3 已将原零引用三图（coronation / feast / rebellion）分别接活至对应沙盒事件，
+    // 全库 51 张事件图现已零死图；谁往清单里加一张不接线的图，会立刻漂进 zeroRef 并变红。
+    expect(zeroRef).toEqual([]);
     // 有图有清单纯没消费者：退役判定要区分「资产缺失」与「资产在而引用缺」
     for (const k of zeroRef) {
       const entry = EVENT_ART.find(a => a.key === k)!;
@@ -366,15 +366,15 @@ describe('c922-10 evt_art 键用量对账', () => {
     expect(new Set([...EVENT_FACE, ...SCENE_FACE, ...DYNAMIC_FACE, ...zeroRef]).size).toBe(51);
   });
 
-  it('⑤ 用量对账合计：51 键 = 事件面 44 + 过场面 1 + 动态后缀面 3 + 零引用 3（四面互斥无遗漏）', () => {
+  it('⑤ 用量对账合计：51 键 = 事件面 47 + 过场面 1 + 动态后缀面 3 + 零引用 0（四面互斥无遗漏）', () => {
     const eventUnion = new Set(EVENT_FACE);
     const sceneUnion = new Set(SCENE_FACE);
     const dynamicUnion = new Set(DYNAMIC_FACE);
     const zeroRef = MANIFEST_KEYS.filter(
       k => !eventUnion.has(k) && !sceneUnion.has(k) && !dynamicUnion.has(k),
     );
-    // c922-10 的三面 [4,3,3] 在此升为四面；unification 从"零引用"搬到"过场面"，总数恒为 10。
-    expect([eventUnion.size, sceneUnion.size, dynamicUnion.size, zeroRef.length]).toEqual([44, 1, 3, 3]);
+    // Batch 3 接活最后 3 张零引用图后，四面分布为 [47, 1, 3, 0]，总数恒为 51。
+    expect([eventUnion.size, sceneUnion.size, dynamicUnion.size, zeroRef.length]).toEqual([47, 1, 3, 0]);
     expect(eventUnion.size + sceneUnion.size + dynamicUnion.size + zeroRef.length).toBe(MANIFEST_KEYS.length);
     // 并集大小 == 各面之和 ⇒ 任一键跨面重复即漂红（互斥性不靠减法白拿）
     expect(new Set([...eventUnion, ...sceneUnion, ...dynamicUnion, ...zeroRef]).size).toBe(51);

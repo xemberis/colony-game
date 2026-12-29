@@ -32,7 +32,13 @@ export class JitHintManager {
 
   private onPlaced = (): void => this.fire('first_build');
   private onCompleted = (): void => this.fire('first_complete');
-  private onEvent = (): void => this.fire('first_event');
+  private onEvent = (): void => {
+    if (typeof this.store.getPendingEvent === 'function') {
+      const evt = this.store.getPendingEvent();
+      if (!evt || evt.presentation === 'toast') return;
+    }
+    this.fire('first_event');
+  };
   private onCrisis = (): void => this.fire('first_crisis');
   private onNpcAction = (): void => this.fire('first_diplomacy');
   private onPolicy = (): void => this.fire('first_policy');

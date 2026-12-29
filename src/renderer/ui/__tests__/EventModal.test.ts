@@ -668,4 +668,49 @@ describe('EventModal', () => {
     (mo as unknown as { toggleLanguage: () => void }).toggleLanguage();
     expect(btn.text.text).toBe('竭力修堤');
   });
+
+  it('presentation=toast 且无选项的氛围事件：走顶部 Toast、不弹模态、不强停且自动结算', () => {
+    const toastShow = vi.fn();
+    const sc = makeFakeScene() as unknown as { registry: { get: ReturnType<typeof vi.fn> } };
+    sc.registry.get = vi.fn((k: string) => (k === 'toast' ? { show: toastShow } : undefined));
+
+    const EVT_TOAST_POS: CourtEvent = {
+      id: 'evt_c_test_pos',
+      presentation: 'toast',
+      tags: ['正'],
+      triggers: [],
+      contexts: [{ condition: 'default', title: '风调雨顺', desc: '禾苗茁壮。', descPlain: '今年春天风调雨顺。' }],
+      defaultTimeoutDays: 1,
+    };
+    const EVT_TOAST_NEG: CourtEvent = {
+      id: 'evt_c_test_neg',
+      presentation: 'toast',
+      tags: ['负'],
+      triggers: [],
+      contexts: [{ condition: 'default', title: '大雪封路', desc: '道路不通。', descPlain: '连日大雪封路。' }],
+      defaultTimeoutDays: 1,
+    };
+
+    const st = makeStore([EVT_TOAST_POS, EVT_TOAST_NEG]);
+    const mo = new EventModal(sc as never, st);
+
+    const raw = (st as unknown as { state: { pendingEventId: string | null; pendingEventDayStart: number | null } }).state;
+    raw.pendingEventId = EVT_TOAST_POS.id;
+    raw.pendingEventDayStart = 0;
+    st['emitter'].emit(STATE_EVENTS.EVENT_TRIGGERED, { eventId: EVT_TOAST_POS.id });
+
+    expect(mo.isVisible()).toBe(false);
+    expect(st.isPaused()).toBe(false);
+    expect(st.getPendingEventId()).toBeNull();
+    expect(eventHistoryOf(st)).toContain(EVT_TOAST_POS.id);
+    expect(toastShow).toHaveBeenCalledWith('【风调雨顺】今年春天风调雨顺。', 'info', 4500, 'foreground');
+
+    raw.pendingEventId = EVT_TOAST_NEG.id;
+    raw.pendingEventDayStart = 1;
+    st['emitter'].emit(STATE_EVENTS.EVENT_TRIGGERED, { eventId: EVT_TOAST_NEG.id });
+    expect(toastShow).toHaveBeenLastCalledWith('【大雪封路】连日大雪封路。', 'error', 4500, 'foreground');
+    expect(mo.isVisible()).toBe(false);
+    expect(st.isPaused()).toBe(false);
+    mo.destroy();
+  });
 });

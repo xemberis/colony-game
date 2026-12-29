@@ -12,6 +12,7 @@ export const A_LEVEL_EXTRA: CourtEvent[] = [
   // --- 8 新增 A 级事件（补 B-5 roadmap 要求的丰富度） ---
   {
     id: 'evt_a_flood_relief',
+    illustrationKey: 'evt_art_flood',
     tags: ['抉择', '负'],
     triggers: [{ condition: 'random', value: 0.07 }, { condition: 'season == summer' }],
     contexts: [{
@@ -53,6 +54,7 @@ export const A_LEVEL_EXTRA: CourtEvent[] = [
   },
   {
     id: 'evt_a_foreign_envoy',
+    illustrationKey: 'evt_art_diplomacy',
     tags: ['抉择', '正'],
     triggers: [{ condition: 'random', value: 0.07 }, { condition: 'grade >= 3' }],
     contexts: [{
@@ -94,6 +96,7 @@ export const A_LEVEL_EXTRA: CourtEvent[] = [
   },
   {
     id: 'evt_a_rebel_leader',
+    illustrationKey: 'evt_art_rebellion',
     tags: ['抉择', '负'],
     triggers: [{ condition: 'random', value: 0.06 }, { condition: 'grade >= 2' }],
     contexts: [{
@@ -135,6 +138,9 @@ export const A_LEVEL_EXTRA: CourtEvent[] = [
   },
   {
     id: 'evt_a_iron_technique',
+    illustrationKey: 'evt_art_ordinary_artisan_offer',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.5,
     tags: ['抉择', '正'],
     triggers: [{ condition: 'random', value: 0.06 }, { condition: 'grade >= 3' }],
     contexts: [{
@@ -176,6 +182,7 @@ export const A_LEVEL_EXTRA: CourtEvent[] = [
   },
   {
     id: 'evt_a_heir_dispute',
+    illustrationKey: 'evt_art_coronation',
     tags: ['抉择'],
     triggers: [{ condition: 'random', value: 0.05 }, { condition: 'grade >= 4' }],
     contexts: [{
@@ -217,6 +224,7 @@ export const A_LEVEL_EXTRA: CourtEvent[] = [
   },
   {
     id: 'evt_a_drought_prayer',
+    illustrationKey: 'evt_art_feast',
     tags: ['抉择', '负'],
     triggers: [{ condition: 'random', value: 0.08 }, { condition: 'season == summer' }],
     contexts: [{
@@ -258,6 +266,7 @@ export const A_LEVEL_EXTRA: CourtEvent[] = [
   },
   {
     id: 'evt_a_scholar_sect',
+    illustrationKey: 'evt_art_coronation',
     tags: ['抉择', '正'],
     triggers: [{ condition: 'random', value: 0.06 }, { condition: 'grade >= 3' }],
     contexts: [{
@@ -298,6 +307,7 @@ export const A_LEVEL_EXTRA: CourtEvent[] = [
   },
   {
     id: 'evt_a_general_defect',
+    illustrationKey: 'evt_art_battle',
     tags: ['抉择', '负'],
     triggers: [{ condition: 'random', value: 0.05 }, { condition: 'grade >= 3' }],
     contexts: [{
@@ -340,6 +350,9 @@ export const A_LEVEL_EXTRA: CourtEvent[] = [
   // --- 原有 2 个 A 级补充 ---
   {
     id: 'evt_bronze_vein',
+    illustrationKey: 'evt_art_ordinary_artisan_offer',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.5,
     tags: ['抉择'],
     triggers: [{ condition: 'random', value: 0.08 }, { condition: 'grade >= 3' }],
     contexts: [{
@@ -381,6 +394,9 @@ export const A_LEVEL_EXTRA: CourtEvent[] = [
   },
   {
     id: 'evt_plague_cattle',
+    illustrationKey: 'evt_art_ordinary_harvest_bumper',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.5,
     tags: ['抉择', '负'],
     triggers: [{ condition: 'random', value: 0.10 }, { condition: 'season == spring' }],
     contexts: [{
@@ -456,6 +472,9 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_b_mine_collapse',
+    illustrationKey: 'evt_art_ordinary_granary_fire',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.5,
     tags: ['负'],
     triggers: [{ condition: 'random', value: 0.08 }],
     contexts: [{ condition: 'default', title: '矿坑塌方', desc: '石料场坍塌，死伤数人。', descPlain: '矿难事故。' }],
@@ -495,6 +514,7 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_b_tax_dispute',
+    illustrationKey: 'evt_art_rebellion',
     tags: ['抉择'],
     triggers: [{ condition: 'random', value: 0.09 }, { condition: 'grade >= 2' }],
     contexts: [{ condition: 'default', title: '征税争议', desc: '民间对今年赋税多有怨言。', descPlain: '百姓抱怨税重。' }],
@@ -522,6 +542,7 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   // --- 外交 (5) ---
   {
     id: 'evt_b_refugee_influx',
+    illustrationKey: 'evt_art_rebellion',
     tags: ['抉择'],
     triggers: [{ condition: 'random', value: 0.09 }],
     contexts: [{ condition: 'default', title: '流民涌入', desc: '邻邦战乱，流民来投。', descPlain: '难民想来我们这。' }],
@@ -533,6 +554,7 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_b_tribute_demand',
+    illustrationKey: 'evt_art_diplomacy',
     tags: ['负'],
     triggers: [{ condition: 'random', value: 0.08 }, { condition: 'grade >= 2' }],
     contexts: [{ condition: 'default', title: '邻邦索贡', desc: '强邻遣使索要岁贡。', descPlain: '邻国要我们进贡。' }],
@@ -544,6 +566,7 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_b_border_skirmish',
+    illustrationKey: 'evt_art_battle',
     tags: ['负'],
     triggers: [{ condition: 'random', value: 0.10 }],
     contexts: [{ condition: 'default', title: '边境冲突', desc: '边民与邻邦牧民因水源起争端。', descPlain: '边境小冲突。' }],
@@ -555,6 +578,7 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_b_hostage_exchange',
+    illustrationKey: 'evt_art_diplomacy',
     tags: ['抉择'],
     triggers: [{ condition: 'random', value: 0.06 }, { condition: 'grade >= 3' }],
     contexts: [{ condition: 'default', title: '质子互换', desc: '邻邦提议互换宗室子弟为质，以示信约。', descPlain: '交换人质表示诚意。' }],
@@ -566,6 +590,7 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_b_spy_caught',
+    illustrationKey: 'evt_art_rebellion',
     tags: ['负'],
     triggers: [{ condition: 'random', value: 0.07 }, { condition: 'grade >= 2' }],
     contexts: [{ condition: 'default', title: '捉获细作', desc: '巡夜卫士拿获邻邦密探。', descPlain: '抓到间谍了。' }],
@@ -579,6 +604,7 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   // --- 内政 (4) ---
   {
     id: 'evt_b_talent_exam',
+    illustrationKey: 'evt_art_coronation',
     tags: ['正'],
     triggers: [{ condition: 'random', value: 0.08 }, { condition: 'grade >= 3' }],
     contexts: [{ condition: 'default', title: '野有遗贤', desc: '有乡间才俊毛遂自荐，请求为官。', descPlain: '有人才出现。' }],
@@ -590,6 +616,7 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_b_festival',
+    illustrationKey: 'evt_art_feast',
     tags: ['正'],
     triggers: [{ condition: 'random', value: 0.10 }, { condition: 'season == spring' }],
     contexts: [{ condition: 'default', title: '春祭大典', desc: '百姓请举行春祭以祈丰年。', descPlain: '举行祭祀活动。' }],
@@ -601,6 +628,9 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_b_road_repair',
+    illustrationKey: 'evt_art_ordinary_trade_route',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.5,
     tags: ['抉择'],
     triggers: [{ condition: 'random', value: 0.08 }],
     contexts: [{ condition: 'default', title: '官道失修', desc: '道路破败，商旅绕行。', descPlain: '路坏了。' }],
@@ -612,6 +642,7 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_b_corruption',
+    illustrationKey: 'evt_art_coronation',
     tags: ['负'],
     triggers: [{ condition: 'random', value: 0.07 }, { condition: 'grade >= 3' }],
     contexts: [{ condition: 'default', title: '贪墨案', desc: '有司贪渎，库银短少。', descPlain: '官员贪污了。' }],
@@ -625,6 +656,7 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   // --- 军事 (2) ---
   {
     id: 'evt_b_deserters',
+    illustrationKey: 'evt_art_battle',
     tags: ['负'],
     triggers: [{ condition: 'random', value: 0.08 }],
     contexts: [{ condition: 'default', title: '士卒逃亡', desc: '营中有卒夜遁山林。', descPlain: '有士兵逃跑了。' }],
@@ -636,6 +668,7 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_b_weapon_cache',
+    illustrationKey: 'evt_art_battle',
     tags: ['正'],
     triggers: [{ condition: 'random', value: 0.06 }, { condition: 'grade >= 2' }],
     contexts: [{ condition: 'default', title: '古兵器出土', desc: '修路挖出前朝兵器库。', descPlain: '挖到一批古代武器。' }],
@@ -649,6 +682,7 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   // --- 奇事 (2) ---
   {
     id: 'evt_b_eclipse',
+    illustrationKey: 'evt_art_feast',
     tags: ['抉择'],
     triggers: [{ condition: 'random', value: 0.05 }],
     contexts: [{ condition: 'default', title: '日食', desc: '天狗食日，民心惶惶。', descPlain: '日食了，百姓害怕。' }],
@@ -660,6 +694,9 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_b_strange_beast',
+    illustrationKey: 'evt_art_ordinary_trade_route',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.5,
     tags: ['抉择'],
     triggers: [{ condition: 'random', value: 0.05 }],
     contexts: [{ condition: 'default', title: '异兽出没', desc: '山间有人目睹奇异大兽。', descPlain: '有人看到怪兽。' }],
@@ -676,6 +713,7 @@ export const B_LEVEL_EVENTS: CourtEvent[] = [
 export const C_LEVEL_EVENTS: CourtEvent[] = [
   {
     id: 'evt_c_good_weather',
+    presentation: 'toast',
     tags: ['正'],
     triggers: [{ condition: 'random', value: 0.12 }, { condition: 'season == spring' }],
     contexts: [{ condition: 'default', title: '风调雨顺', desc: '今春气候宜人，禾苗茁壮。', descPlain: '今年春天风调雨顺，田间禾苗长得格外齐整，乡里百姓都盼着好收成。' }],
@@ -683,6 +721,7 @@ export const C_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_c_minor_quake',
+    presentation: 'toast',
     tags: ['负'],
     triggers: [{ condition: 'random', value: 0.05 }],
     contexts: [{ condition: 'default', title: '轻微地动', desc: '地面微颤，有屋瓦坠落，幸无伤亡。', descPlain: '城中传来一阵轻微地动，几处老屋掉了些瓦片，好在百姓安然无恙。' }],
@@ -690,6 +729,7 @@ export const C_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_c_auspicious_cloud',
+    presentation: 'toast',
     tags: ['正'],
     triggers: [{ condition: 'random', value: 0.06 }],
     contexts: [{ condition: 'default', title: '瑞云呈祥', desc: '五彩祥云现于天际，民皆以为吉兆。', descPlain: '傍晚天边浮现五彩云霞，街坊百姓纷纷仰望，都说这是邦国兴旺的好兆头。' }],
@@ -697,6 +737,7 @@ export const C_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_c_wolf_sighting',
+    presentation: 'toast',
     tags: ['负'],
     triggers: [{ condition: 'random', value: 0.07 }, { condition: 'season == winter' }],
     contexts: [{ condition: 'default', title: '狼迹', desc: '冬日猎户报有狼群近邑，牧民有失。', descPlain: '入冬后山林缺食，猎户报称郊外出现狼群脚印，城外牧户损失了几头牲畜。' }],
@@ -704,6 +745,7 @@ export const C_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_c_folk_song',
+    presentation: 'toast',
     tags: ['正'],
     triggers: [{ condition: 'random', value: 0.08 }],
     contexts: [{ condition: 'default', title: '民歌传唱', desc: '田间新歌传唱我主贤德。', descPlain: '近来田埂与市井间流传起一首新歌谣，百姓边干活边传唱，夸赞本邦安稳体恤民生。' }],
@@ -711,6 +753,7 @@ export const C_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_c_well_dried',
+    presentation: 'toast',
     tags: ['负'],
     triggers: [{ condition: 'random', value: 0.06 }, { condition: 'season == summer' }],
     contexts: [{ condition: 'default', title: '井涸', desc: '东坊三口井见底，民取水需远行。', descPlain: '盛夏少雨，东坊三口老井相继见底，附近住户只好挑桶到更远处打水。' }],
@@ -718,6 +761,7 @@ export const C_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_c_baby_boom',
+    presentation: 'toast',
     tags: ['正'],
     triggers: [{ condition: 'random', value: 0.08 }, { condition: 'season == autumn' }],
     contexts: [{ condition: 'default', title: '添丁之喜', desc: '今秋多产，村中添丁甚众。', descPlain: '今秋里巷喜事连连，各坊新生婴孩比往年多了不少，街坊间处处透着生气。' }],
@@ -725,6 +769,7 @@ export const C_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_c_shooting_star',
+    presentation: 'toast',
     tags: ['正'],
     triggers: [{ condition: 'random', value: 0.04 }],
     contexts: [{ condition: 'default', title: '流星划夜', desc: '深夜长星划过，老者言此乃变革之兆。', descPlain: '深夜一道长星划过城头夜空，坊间长者聚在门前议论，说天象变动往往预示世事将新。' }],
@@ -732,6 +777,7 @@ export const C_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_c_heavy_snow',
+    presentation: 'toast',
     tags: ['负'],
     triggers: [{ condition: 'random', value: 0.10 }, { condition: 'season == winter' }],
     contexts: [{ condition: 'default', title: '大雪封路', desc: '暴雪连日，道路不通，商旅断绝。', descPlain: '连日大雪封住了城外官道，来往商旅暂时断绝，各坊百姓也大多闭门避寒。' }],
@@ -739,6 +785,7 @@ export const C_LEVEL_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_c_wild_bloom',
+    presentation: 'toast',
     tags: ['正'],
     triggers: [{ condition: 'random', value: 0.08 }, { condition: 'season == spring' }],
     contexts: [{ condition: 'default', title: '野花遍野', desc: '春风一过，满山野花竞放。', descPlain: '春风吹过山坡与河岸，满野青草间开遍杂色山花，孩童结伴在城郊嬉戏。' }],

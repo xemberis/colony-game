@@ -8,6 +8,9 @@ import { ALL_EXPANDED_EVENTS } from './eventsExpanded';
 const BASE_EVENTS: CourtEvent[] = [
   {
     id: 'evt_locust',
+    illustrationKey: 'evt_art_ordinary_granary_fire',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.5,
     tags: ['负'],
     triggers: [
       { condition: 'random', value: 0.15 },
@@ -61,6 +64,9 @@ const BASE_EVENTS: CourtEvent[] = [
 
   {
     id: 'evt_drought_grain',
+    illustrationKey: 'evt_art_ordinary_granary_fire',
+    illustrationLayout: 'wide',
+    illustrationCropY: 0.5,
     tags: ['抉择', '负'],
     triggers: [{ condition: 'random', value: 0.10 }, { condition: 'season == summer' }],
     contexts: [
@@ -130,6 +136,7 @@ const BASE_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_neighbor_starve',
+    illustrationKey: 'evt_art_diplomacy',
     tags: ['抉择'],
     triggers: [{ condition: 'random', value: 0.06 }, { condition: 'year >= 2' }],
     contexts: [
@@ -166,6 +173,7 @@ const BASE_EVENTS: CourtEvent[] = [
   },
   {
     id: 'evt_old_scholar',
+    illustrationKey: 'evt_art_feast',
     tags: ['抉择', '正'],
     triggers: [{ condition: 'random', value: 0.05 }, { condition: 'country_morale > 50' }],
     contexts: [
