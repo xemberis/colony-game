@@ -152,6 +152,15 @@ interface IdentityButton {
   choice: IdentityChoice;
 }
 
+function parseSeedParam(): number | null {
+  if (typeof window === 'undefined' || !window.location?.search) return null;
+  const raw = new URLSearchParams(window.location.search).get('seed');
+  if (!raw || !/^\d+$/.test(raw)) return null;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 0x7fffffff) return null;
+  return parsed;
+}
+
 export class IntroScene extends Phaser.Scene {
   private bgGfx!: Phaser.GameObjects.Graphics;
   private landscape: Phaser.GameObjects.Image | null = null;
@@ -615,8 +624,10 @@ export class IntroScene extends Phaser.Scene {
         store.startStoryRosterNpcs(); // PLAN#2：story 固定 roster 阵容（8 国池全量，c1023-06）
       } else {
         store.setMode('sandbox');
-        // Phase1：每局随机刷 NPC 阵容（池中选 4，含 ≥1 蛮夷）——不同局不同邻邦（sandbox 保留种子随机）
-        store.startNewGameNpcs(Math.floor(Math.random() * 0x7fffffff));
+        // 沙盒每局随机生成地图与邻邦种子（支持 URL ?seed= 正整数复现）
+        const seed = parseSeedParam() ?? ((Math.floor(Math.random() * 0x7fffffff)) || 1);
+        store.reseedNewGameWorld(seed);
+        store.startNewGameNpcs(seed);
       }
     }
 

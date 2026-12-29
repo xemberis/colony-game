@@ -1281,6 +1281,25 @@ describe('Phase1 NPC 动态成长（集成）', () => {
     expect(roster).toHaveLength(4);
   });
 
+  it('reseedNewGameWorld：开局重置王都地图与古迹种子，推进或建城后拒绝覆盖', () => {
+    const storeA = new GameStore(makeEmitter(), { worldMap: allPlainMap() });
+    const storeB = new GameStore(makeEmitter(), { worldMap: allPlainMap() });
+    expect(storeA.reseedNewGameWorld(20261229)).toBe(true);
+    expect(storeB.reseedNewGameWorld(99887766)).toBe(true);
+    expect(storeA.getState().rngSeed).toBe(20261229);
+    expect(storeA.getWorldMap().toRaw().seed).toBe(20261229);
+    expect(storeB.getWorldMap().toRaw().seed).toBe(99887766);
+    const terrainA = storeA.getWorldMap().toRaw().tiles.map(t => t.terrain).join(',');
+    const terrainB = storeB.getWorldMap().toRaw().tiles.map(t => t.terrain).join(',');
+    expect(terrainA).not.toBe(terrainB);
+    expect(storeA.getState().relicSites.length).toBeGreaterThan(0);
+
+    // 推进 1 天后拒绝再重生成
+    storeA.tickDay();
+    expect(storeA.reseedNewGameWorld(777)).toBe(false);
+    expect(storeA.getState().rngSeed).toBe(20261229);
+  });
+
   it('NPC 军力随季成长（晋 martial 每 30 日 +4）', () => {
     const ee = makeEmitter();
     const store = new GameStore(ee, {

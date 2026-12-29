@@ -114,6 +114,7 @@ describe('IntroScene 立邦真实链路', () => {
     const storySpy = vi.spyOn(store, 'startStoryMode');
     const rosterSpy = vi.spyOn(store, 'startStoryRosterNpcs');
     const npcsSpy = vi.spyOn(store, 'startNewGameNpcs');
+    const reseedSpy = vi.spyOn(store, 'reseedNewGameWorld');
     const scene = makeReadyScene(store);
     (scene as unknown as { tryStart: () => void }).tryStart();
 
@@ -143,6 +144,7 @@ describe('IntroScene 立邦真实链路', () => {
     // ④ 接线次序：startStoryMode 先于 startStoryRosterNpcs（同一 tryStart 序列内）；story 分支不走种子随机
     expect(storySpy.mock.invocationCallOrder[0]!).toBeLessThan(rosterSpy.mock.invocationCallOrder[0]!);
     expect(npcsSpy).not.toHaveBeenCalled();
+    expect(reseedSpy).not.toHaveBeenCalled();
   });
 
   it.each(['sandbox', 'story'] as const)('%s 初始户籍与库存同步，首日不被空户籍覆盖', mode => {
@@ -165,6 +167,7 @@ describe('IntroScene 立邦真实链路', () => {
     const store = makeStore();
     const rosterSpy = vi.spyOn(store, 'startStoryRosterNpcs');
     const npcsSpy = vi.spyOn(store, 'startNewGameNpcs');
+    const reseedSpy = vi.spyOn(store, 'reseedNewGameWorld');
     const scene = makeReadyScene(store);
     registryStore.set(REGISTRY_KEYS.gameMode, 'sandbox'); // 在 makeReadyScene 预置 story 之后覆写为 sandbox
     (scene as unknown as { tryStart: () => void }).tryStart();
@@ -176,7 +179,9 @@ describe('IntroScene 立邦真实链路', () => {
     expect(npcs.every(n => poolIds.has(n.id))).toBe(true);
     const tribalIds = NPC_POOL.filter(d => d.archetype === 'tribal').map(d => d.id);
     expect(npcs.some(n => tribalIds.includes(n.id))).toBe(true);
+    expect(reseedSpy).toHaveBeenCalledTimes(1);
     expect(npcsSpy).toHaveBeenCalledTimes(1);
+    expect(reseedSpy.mock.calls[0]![0]).toBe(npcsSpy.mock.calls[0]![0]);
     expect(rosterSpy).not.toHaveBeenCalled();
     expect(sceneClassMock.sceneStart).toHaveBeenCalledWith('GameScene');
   });

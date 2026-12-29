@@ -2942,6 +2942,30 @@ export class GameStore implements IStateEventEmitter {
 
   // ============== Phase1：NPC 动态成长 ==============
 
+  /**
+   * 沙盒新局随机地图重生成（仅在开局第 0 日且尚未建任何建筑时生效）。
+   * 保持 makeDefaultState() 默认种子 12345 不变以守护单测确定性；真正进入沙盒新局时由此方法
+   * 同步更新 rngSeed、王都地图、worldMapAccessor、古迹点与古迹事件。
+   */
+  reseedNewGameWorld(seed: number): boolean {
+    if (this.state.currentDay > 0 || this.state.buildings.length > 0) return false;
+    const normalized = Number.isFinite(seed) ? ((Math.floor(Math.abs(seed)) >>> 0) || 1) : 1;
+    const { width, height } = this.state.worldMap;
+    const freshMap = generateMap({ width, height, seed: normalized });
+    this.state.rngSeed = normalized;
+    this.state.worldMap = freshMap;
+    this.active.worldMap = freshMap;
+    const capital = this.state.settlements.find(t => t.id === 'capital');
+    if (capital) {
+      capital.worldMap = freshMap;
+      this.fields.set(capital, {});
+    }
+    this.worldMapAccessor = new WorldMapAccessor(freshMap);
+    this.state.relicSites = generateRelicSites(normalized, width, height);
+    this.events = [...this.baseEvents, ...this.buildRelicEvents()];
+    return true;
+  }
+
   /** 新局重置 NPC 阵容（用随机种子从池中选 4，含 ≥1 蛮夷）。IntroScene 立国时调，使每局不同。 */
   startNewGameNpcs(seed: number): void {
     this.state.npcCountries = selectNpcsForGame(seed);
