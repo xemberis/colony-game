@@ -990,9 +990,12 @@ describe('MapRenderer M1 spatial feedback', () => {
     expect(road.setOrigin).toHaveBeenLastCalledWith(0.493, 0.800);
     expect(field.setOrigin).toHaveBeenLastCalledWith(0.501, 0.819);
     expect(g.fillPoints).not.toHaveBeenCalled();
-    expect(g.fillEllipse).toHaveBeenCalledTimes(2); // road only, not the painted farm
+    expect(g.fillEllipse).not.toHaveBeenCalled(); // both finished surfaces are already painted
     renderer.rerenderBuildings([building('bld_post_road', 2, 2, 'blueprint')]);
     expect(g.fillPoints).toHaveBeenCalledOnce();
+    expect(g.fillEllipse).not.toHaveBeenCalled(); // blueprint uses a diamond, not contact ovals
+    renderer.rerenderBuildings([building('bld_post_road', 2, 2, 'constructing')]);
+    expect(g.fillEllipse).toHaveBeenCalledTimes(2);
     renderer.destroy();
   });
 
@@ -1010,12 +1013,12 @@ describe('MapRenderer M1 spatial feedback', () => {
 
   it('does not draw an extra shadow under the finished painted market and water mill', () => {
     const scene = makeFakeScene(1366, 800, key =>
-      key === 'bld_market' || key === 'bld_water_mill' || key === 'bld_house');
+      key === 'bld_market' || key === 'bld_water_mill');
     const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap(16, 16)));
     const g = (renderer as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
     renderer.rerenderBuildings([building('bld_market', 2, 2), building('bld_water_mill', 6, 2)]);
     expect(g.fillEllipse).not.toHaveBeenCalled();
-    renderer.rerenderBuildings([building('bld_market', 2, 2, 'constructing'), building('bld_house', 6, 2)]);
+    renderer.rerenderBuildings([building('bld_market', 2, 2, 'constructing'), building('bld_post_road', 6, 2)]);
     expect(g.fillEllipse).toHaveBeenCalledTimes(4);
     renderer.destroy();
   });
@@ -1040,15 +1043,15 @@ describe('MapRenderer M1 spatial feedback', () => {
     renderer.destroy();
   });
 
-  it('uses the painted contacts for finished upgraded homes, plaza, and ward arch only', () => {
+  it('uses the painted contacts for finished upgraded homes, plaza, and ward arch (with a missing-art road control)', () => {
     const keys = ['bld_tile_house', 'bld_manor', 'bld_stone_plaza', 'bld_ward_arch'];
-    const scene = makeFakeScene(1366, 800, key => keys.includes(key) || key === 'bld_house');
+    const scene = makeFakeScene(1366, 800, key => keys.includes(key));
     const renderer = new MapRenderer(scene, new WorldMapAccessor(makeMap(16, 16)));
     const g = (renderer as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
     renderer.rerenderBuildings(keys.map((key, i) => building(key, 2 + i * 3, 2)));
     expect(g.fillEllipse).not.toHaveBeenCalled();
     renderer.rerenderBuildings([
-      building('bld_house', 2, 2), building('bld_manor', 5, 2, 'constructing'),
+      building('bld_post_road', 2, 2), building('bld_manor', 5, 2, 'constructing'),
       building('bld_ward_arch', 8, 2, 'blueprint'),
     ]);
     expect(g.fillEllipse).toHaveBeenCalledTimes(4);
@@ -1072,6 +1075,199 @@ describe('MapRenderer M1 spatial feedback', () => {
     missing.rerenderBuildings(keys.map((key, i) => building(key, 2 + i * 4, 2)));
     const fallback = (missing as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
     expect(fallback.fillEllipse).toHaveBeenCalledTimes(8);
+    missing.destroy();
+    renderer.destroy();
+  });
+
+  it('omits the extra ovals for finished painted workshops, not their construction or fallback', () => {
+    const keys = ['bld_pottery_kiln', 'bld_loom_house', 'bld_charcoal_kiln'];
+    const world = new WorldMapAccessor(makeMap(20, 20));
+    const scene = makeFakeScene(1366, 800, key => keys.includes(key));
+    const renderer = new MapRenderer(scene, world);
+    const g = (renderer as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    const completed = keys.map((key, i) => building(key, 2 + i * 4, 2));
+    renderer.rerenderBuildings(completed);
+    expect(g.fillEllipse).not.toHaveBeenCalled();
+    renderer.rerenderBuildings([
+      building('bld_pottery_kiln', 2, 2, 'constructing'),
+      building('bld_charcoal_kiln', 6, 2, 'blueprint'),
+    ]);
+    expect(g.fillEllipse).toHaveBeenCalledTimes(2);
+    const missing = new MapRenderer(makeFakeScene(1366, 800, () => false), world);
+    missing.rerenderBuildings(completed);
+    const fallback = (missing as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    expect(fallback.fillEllipse).toHaveBeenCalledTimes(6);
+    missing.destroy();
+    renderer.destroy();
+  });
+
+  it('omits the extra ovals for finished painted civic landmarks, not their construction or fallback', () => {
+    const keys = ['bld_censor', 'bld_observatory', 'bld_nine_cauldrons'];
+    const world = new WorldMapAccessor(makeMap(20, 20));
+    const scene = makeFakeScene(1366, 800, key => keys.includes(key));
+    const renderer = new MapRenderer(scene, world);
+    const g = (renderer as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    const completed = keys.map((key, i) => building(key, 2 + i * 4, 2));
+    renderer.rerenderBuildings(completed);
+    expect(g.fillEllipse).not.toHaveBeenCalled();
+    renderer.rerenderBuildings([
+      building('bld_censor', 2, 2, 'constructing'),
+      building('bld_nine_cauldrons', 6, 2, 'blueprint'),
+    ]);
+    expect(g.fillEllipse).toHaveBeenCalledTimes(2);
+    const missing = new MapRenderer(makeFakeScene(1366, 800, () => false), world);
+    missing.rerenderBuildings(completed);
+    const fallback = (missing as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    expect(fallback.fillEllipse).toHaveBeenCalledTimes(6);
+    missing.destroy();
+    renderer.destroy();
+  });
+
+  it('omits the extra ovals for finished painted palace, temple and stable, not their construction or fallback', () => {
+    const keys = ['bld_palace', 'bld_grand_temple', 'bld_stable'];
+    const world = new WorldMapAccessor(makeMap(20, 20));
+    const scene = makeFakeScene(1366, 800, key => keys.includes(key));
+    const renderer = new MapRenderer(scene, world);
+    const g = (renderer as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    const completed = keys.map((key, i) => building(key, 2 + i * 4, 2));
+    renderer.rerenderBuildings(completed);
+    expect(g.fillEllipse).not.toHaveBeenCalled();
+    renderer.rerenderBuildings([
+      building('bld_palace', 2, 2, 'constructing'),
+      building('bld_stable', 6, 2, 'blueprint'),
+    ]);
+    expect(g.fillEllipse).toHaveBeenCalledTimes(2);
+    const missing = new MapRenderer(makeFakeScene(1366, 800, () => false), world);
+    missing.rerenderBuildings(completed);
+    const fallback = (missing as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    expect(fallback.fillEllipse).toHaveBeenCalledTimes(6);
+    missing.destroy();
+    renderer.destroy();
+  });
+
+  it('omits the extra ovals for finished painted woodcutter, quarry and tin mine, not their construction or fallback', () => {
+    const keys = ['bld_woodcutter', 'bld_quarry', 'bld_tin_mine'];
+    const world = new WorldMapAccessor(makeMap(20, 20));
+    const scene = makeFakeScene(1366, 800, key => keys.includes(key));
+    const renderer = new MapRenderer(scene, world);
+    const g = (renderer as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    const completed = keys.map((key, i) => building(key, 2 + i * 4, 2));
+    renderer.rerenderBuildings(completed);
+    expect(g.fillEllipse).not.toHaveBeenCalled();
+    renderer.rerenderBuildings([
+      building('bld_woodcutter', 2, 2, 'constructing'),
+      building('bld_tin_mine', 6, 2, 'blueprint'),
+    ]);
+    expect(g.fillEllipse).toHaveBeenCalledTimes(2);
+    const missing = new MapRenderer(makeFakeScene(1366, 800, () => false), world);
+    missing.rerenderBuildings(completed);
+    const fallback = (missing as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    expect(fallback.fillEllipse).toHaveBeenCalledTimes(6);
+    missing.destroy();
+    renderer.destroy();
+  });
+
+  it('omits the extra ovals for finished painted village school, envoy lodge and granary, not their construction or fallback', () => {
+    const keys = ['bld_village_school', 'bld_envoy_lodge', 'bld_granary'];
+    const world = new WorldMapAccessor(makeMap(20, 20));
+    const scene = makeFakeScene(1366, 800, key => keys.includes(key));
+    const renderer = new MapRenderer(scene, world);
+    const g = (renderer as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    const completed = keys.map((key, i) => building(key, 2 + i * 4, 2));
+    renderer.rerenderBuildings(completed);
+    expect(g.fillEllipse).not.toHaveBeenCalled();
+    renderer.rerenderBuildings([
+      building('bld_village_school', 2, 2, 'constructing'),
+      building('bld_granary', 6, 2, 'blueprint'),
+    ]);
+    expect(g.fillEllipse).toHaveBeenCalledTimes(2);
+    const missing = new MapRenderer(makeFakeScene(1366, 800, () => false), world);
+    missing.rerenderBuildings(completed);
+    const fallback = (missing as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    expect(fallback.fillEllipse).toHaveBeenCalledTimes(6);
+    missing.destroy();
+    renderer.destroy();
+  });
+
+  it('omits the extra ovals for finished painted beacon tower, watchtower and imperial guard courtyard, not their construction or fallback', () => {
+    const keys = ['bld_beacon_tower', 'bld_watchtower', 'bld_imperial_guard'];
+    const world = new WorldMapAccessor(makeMap(20, 20));
+    const scene = makeFakeScene(1366, 800, key => keys.includes(key));
+    const renderer = new MapRenderer(scene, world);
+    const g = (renderer as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    const completed = keys.map((key, i) => building(key, 2 + i * 4, 2));
+    renderer.rerenderBuildings(completed);
+    expect(g.fillEllipse).not.toHaveBeenCalled();
+    renderer.rerenderBuildings([
+      building('bld_beacon_tower', 2, 2, 'constructing'),
+      building('bld_imperial_guard', 6, 2, 'blueprint'),
+    ]);
+    expect(g.fillEllipse).toHaveBeenCalledTimes(2);
+    const missing = new MapRenderer(makeFakeScene(1366, 800, () => false), world);
+    missing.rerenderBuildings(completed);
+    const fallback = (missing as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    expect(fallback.fillEllipse).toHaveBeenCalledTimes(6);
+    missing.destroy();
+    renderer.destroy();
+  });
+
+  it('omits the extra ovals for finished painted house, relay station and barracks, not their construction or fallback', () => {
+    const keys = ['bld_house', 'bld_relay_station', 'bld_barracks'];
+    const world = new WorldMapAccessor(makeMap(20, 20));
+    const scene = makeFakeScene(1366, 800, key => keys.includes(key));
+    const renderer = new MapRenderer(scene, world);
+    const g = (renderer as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    const completed = keys.map((key, i) => building(key, 2 + i * 4, 2));
+    renderer.rerenderBuildings(completed);
+    expect(g.fillEllipse).not.toHaveBeenCalled();
+    renderer.rerenderBuildings([
+      building('bld_house', 2, 2, 'constructing'),
+      building('bld_barracks', 6, 2, 'blueprint'),
+    ]);
+    expect(g.fillEllipse).toHaveBeenCalledTimes(2);
+    const missing = new MapRenderer(makeFakeScene(1366, 800, () => false), world);
+    missing.rerenderBuildings(completed);
+    const fallback = (missing as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    expect(fallback.fillEllipse).toHaveBeenCalledTimes(6);
+    missing.destroy();
+    renderer.destroy();
+  });
+
+  it('omits the extra ovals for finished painted iron forge, training yard and chariot workshop, not their construction or fallback', () => {
+    const keys = ['bld_iron_forge', 'bld_training_ground', 'bld_chariot_works'];
+    const world = new WorldMapAccessor(makeMap(20, 20));
+    const scene = makeFakeScene(1366, 800, key => keys.includes(key));
+    const renderer = new MapRenderer(scene, world);
+    const g = (renderer as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    const completed = keys.map((key, i) => building(key, 2 + i * 4, 2));
+    renderer.rerenderBuildings(completed);
+    expect(g.fillEllipse).not.toHaveBeenCalled();
+    renderer.rerenderBuildings([
+      building('bld_iron_forge', 2, 2, 'constructing'),
+      building('bld_chariot_works', 6, 2, 'blueprint'),
+    ]);
+    expect(g.fillEllipse).toHaveBeenCalledTimes(2);
+    const missing = new MapRenderer(makeFakeScene(1366, 800, () => false), world);
+    missing.rerenderBuildings(completed);
+    const fallback = (missing as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    expect(fallback.fillEllipse).toHaveBeenCalledTimes(6);
+    missing.destroy();
+    renderer.destroy();
+  });
+
+  it('uses the copper forge painted yard for working contact but keeps construction and missing-art shadows', () => {
+    const world = new WorldMapAccessor(makeMap(16, 16));
+    const renderer = new MapRenderer(makeFakeScene(1366, 800, key => key === 'bld_smithy'), world);
+    const gfx = (r: MapRenderer) =>
+      (r as unknown as { buildingsGfx: ReturnType<typeof makeFakeGraphics> }).buildingsGfx;
+    const forge = building('bld_smithy', 2, 2);
+    renderer.rerenderBuildings([forge]);
+    expect(gfx(renderer).fillEllipse).not.toHaveBeenCalled();
+    renderer.rerenderBuildings([building('bld_smithy', 2, 2, 'constructing')]);
+    expect(gfx(renderer).fillEllipse).toHaveBeenCalledTimes(2);
+    const missing = new MapRenderer(makeFakeScene(1366, 800, () => false), world);
+    missing.rerenderBuildings([forge]);
+    expect(gfx(missing).fillEllipse).toHaveBeenCalledTimes(2);
     missing.destroy();
     renderer.destroy();
   });

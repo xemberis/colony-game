@@ -1,3 +1,4 @@
+import { requiredSitingHint } from '../ui/buildingSitingCopy';
 import Phaser from 'phaser';
 import { findUnlabeledTargets } from '../state/modifierDescriber';
 import { GameStore, STATE_EVENTS } from '../state/gameStore';
@@ -797,7 +798,7 @@ export class GameScene extends Phaser.Scene {
         bm.cancel();
       }
     } else {
-      this.toastFailure(result.reason);
+      this.toastFailure(result.reason, def.id);
     }
   }
 
@@ -816,7 +817,7 @@ export class GameScene extends Phaser.Scene {
     return null;
   }
 
-  private toastFailure(reason: string): void {
+  private toastFailure(reason: string, buildingId?: string): void {
     const toast = registryGet(this.registry, REGISTRY_KEYS.toast);
     if (!toast) return;
     const msg: Record<string, string> = {
@@ -826,7 +827,9 @@ export class GameScene extends Phaser.Scene {
       overlap: '此处已有建筑或道路',
       unbuildable_terrain: '此地形不可建造',
     };
-    toast.show(msg[reason] ?? '无法建造此处', 'error');
+    const generic = msg[reason] ?? '无法建造此处';
+    const siting = reason === 'unbuildable_terrain' && buildingId ? requiredSitingHint(buildingId) : undefined;
+    toast.show(siting ? `${generic}\n${siting.replace('\n', '')}` : generic, 'error');
     // P2-3 资源不足反馈（c919-03）：资源/劳力不足时警告音（其余失败保持静默，避免噪声化）。
     if (reason === 'insufficient_resources' || reason === 'insufficient_labor') {
       const audio = registryGet(this.registry, REGISTRY_KEYS.audioManager);

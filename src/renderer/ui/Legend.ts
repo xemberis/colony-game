@@ -71,14 +71,16 @@ export class Legend {
     this.container.add(this.bgGfx);
     this.container.add(this.rowsGfx);
 
-    this.titleText = scene.add.text(0, 0, '山川物产 ▾', {
+    this.titleText = scene.add.text(0, 0, '山川物产', {
       ...FONTS.panelHeading,
       fontSize: '16px',
       color: COLORS_HEX.GOLD,
     } as Phaser.Types.GameObjects.Text.TextStyle);
+    this.titleText.setOrigin(0, 0.5);
     this.container.add(this.titleText);
 
     this.toggleLabel = scene.add.text(0, 0, '', { ...FONTS.smallDim, color: COLORS_HEX.PAPER_DIM } as Phaser.Types.GameObjects.Text.TextStyle);
+    this.toggleLabel.setOrigin(1, 0.5);
     this.container.add(this.toggleLabel);
 
     this.toggleZone = scene.add.zone(0, 0, PANEL_W, TITLE_H + PAD).setOrigin(0, 0).setInteractive({ useHandCursor: true });
@@ -95,7 +97,6 @@ export class Legend {
   layout(): void {
     const cam = this.scene.cameras.main;
     if (!cam) return;
-    const W = cam.width;
     const H = cam.height;
     // 视口左下：跟随左面板折叠态。展开 256 + 8 padding；折叠 28 + 8 padding。
     const leftCollapsed = this.store.getPanelCollapsed('left');
@@ -111,17 +112,18 @@ export class Legend {
     drawDecorativePanelFrame(this.bgGfx, 0, 0, PANEL_W, panelH, 'left');
 
     // 标题
-    this.titleText.setPosition(PAD, PAD - 2);
-    this.titleText.setText(this.collapsed ? '山川物产 ▸' : '山川物产 ▾');
+    const headingH = this.collapsed ? COLLAPSED_H : TITLE_H + PAD;
+    this.titleText.setPosition(PAD, headingH / 2);
+    this.toggleLabel.setPosition(PANEL_W - PAD, headingH / 2);
+    this.toggleLabel.setText(this.collapsed ? '展开' : '收起');
 
-    // 折叠态只画标题；展开态画两节内容
-    this.toggleZone.setSize(PANEL_W, this.collapsed ? COLLAPSED_H : TITLE_H + PAD);
+    // The full heading is the same click target as the action label.
+    this.toggleZone.setSize(PANEL_W, headingH);
     this.toggleZone.setPosition(0, 0);
 
     this.rowsGfx.clear();
     // 复用 rowTexts 池：先全部隐藏，按需亮
     for (const t of this.rowTexts) t.setVisible(false);
-    this.toggleLabel.setVisible(false);
 
     if (this.collapsed) return;
 

@@ -70,6 +70,26 @@ function setup(grade = 0) {
 describe('GameScene 建造工具接线', () => {
   beforeEach(() => sceneClassMock.registryStore.clear());
 
+  it.each([
+    ['bld_water_mill', '占地须与河道共用一条边。'],
+    ['bld_tin_mine', '选址要求：占地含丘陵，或距有存量的石脉不超过2格。'],
+  ])('explains the terrain requirement when placing %s on unsuitable plain', (id, guidance) => {
+    const { scene, point, mode, store } = setup();
+    const show = vi.fn();
+    scene.registry.set(REGISTRY_KEYS.toast, { show });
+    mode.select(getBuildingDef(id)!);
+    mode.setBlueprint(true);
+    point('pointerdown', 5);
+    expect(show).toHaveBeenLastCalledWith(expect.stringContaining(guidance), 'error');
+    expect(store.getBuildings()).toHaveLength(1);
+
+    // On unsuitable terrain the site check comes before occupancy; use a farm for the control.
+    mode.select(farm);
+    point('pointerdown', 0);
+    expect(show).toHaveBeenLastCalledWith('此处已有建筑或道路', 'error');
+    expect(store.getBuildings()).toHaveLength(1);
+  });
+
   it('道路报价与光标同步，撤回快捷键避开遮罩、拖动和普通浏览', () => {
     const { scene, keyboard, point, mode, store } = setup();
     const panel = { undoRoad: vi.fn(), setRoadPreview: vi.fn() };

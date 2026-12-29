@@ -503,9 +503,13 @@ describe('⑤ 建造侧（Build/HUD 抽屉）交互在暂停态同样可达', ()
     store.setPaused(true);
     const first = internals(scene).rows[0];
     expect(first, '建造列表空表，本桩需同步').toBeDefined();
-    expect(firePointer(chain(first!.zone)), '行闭包没注册到 pointerdown，本桩需同步').toBe(true);
+    const zone = chain(first!.zone);
+    expect(firePointer(zone, 'pointerdown')).toBe(true);
+    expect(buildMode.getSelected()).toBeNull();
+    expect(firePointer(zone, 'pointerup')).toBe(true);
     expect(buildMode.getSelected()).toBe(first!.def);
-    firePointer(chain(first!.zone)); // 再点同一行＝取消（同样可达）
+    firePointer(zone, 'pointerdown');
+    firePointer(zone, 'pointerup');
     expect(buildMode.getSelected()).toBeNull();
     store.setPaused(false);
   });

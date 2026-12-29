@@ -1,3 +1,4 @@
+import { requiredSitingHint } from './buildingSitingCopy';
 import { MASK_FILL_WHITE } from '../../shared/visualConstants';
 import Phaser from 'phaser';
 import { COLORS, COLORS_HEX, FONTS, UI } from './palette';
@@ -31,6 +32,7 @@ interface ButtonRow {
   def: BuildingDef;
   materials: BuildingDef['cost'];
   inViewport: boolean;
+  cancelPress: () => void;
   appearance?: 'locked' | 'selected' | 'available' | 'short';
   bg: Phaser.GameObjects.Graphics;
   nameLabel: Phaser.GameObjects.Text;
@@ -42,6 +44,12 @@ interface ButtonRow {
 const TOOLTIP_WIDTH = 280;
 const TOOLTIP_PADDING = 12;
 const TOOLTIP_GAP_FROM_PANEL = 8;
+
+// Player-facing summary of terrainOutput rules; never used to decide placement.
+const SITING_BONUS_HINTS: Readonly<Record<string, string>> = {
+  bld_woodcutter: '选址加成：占地含林地，\n或覆盖、紧邻有存量的林木点。',
+  bld_quarry: '选址加成：占地含丘陵，\n或覆盖、紧邻有存量的石脉。',
+};
 
 export class BuildPanel {
   private readonly scene: Phaser.Scene;
@@ -330,12 +338,13 @@ export class BuildPanel {
         color: '#E6DCC3',
       } as Phaser.Types.GameObjects.Text.TextStyle);
       const zone = this.scene.add.zone(0, 0, UI.buildPanelWidth - 16, 44).setOrigin(0, 0).setInteractive({ useHandCursor: true });
-      zone.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
-        if (!(pointer?.button > 0)) this.onRowClick(def);
-      });
+      const cancelPress = bindPanelClick(zone, () => this.onRowClick(def));
       // J-1 缺陷 #7：hover 进入显示 tooltip，pointerout 隐藏
       zone.on('pointerover', () => this.showTooltip(def, zone));
-      zone.on('pointerout', () => this.hideTooltip(def));
+      zone.on('pointerout', () => {
+        cancelPress();
+        this.hideTooltip(def);
+      });
       // 建筑缩略图（纪元式图标）：有贴图才建；缺图则 null（行只显文字）
       let thumb: Phaser.GameObjects.Image | null = null;
       if (this.scene.textures.exists(def.assetKey)) {
@@ -352,7 +361,7 @@ export class BuildPanel {
       }
       const materials = { ...def.cost };
       delete materials.people;
-      this.rows.push({ def, materials, inViewport: false, bg, nameLabel, costLabel, zone, thumb });
+      this.rows.push({ def, materials, inViewport: false, cancelPress, bg, nameLabel, costLabel, zone, thumb });
     }
   }
 
@@ -364,6 +373,8 @@ export class BuildPanel {
     this.tooltipNameText.setText(`${def.name}　·　${stageLabel}　·　${def.category}`);
     const lines: string[] = [];
     lines.push(def.descPlain);
+    const siting = SITING_BONUS_HINTS[def.id] ?? requiredSitingHint(def.id);
+    if (siting) lines.push(siting);
     lines.push('');
     lines.push(`造价：${this.formatCost(def)}`);
     const unlock = this.store.getBuildingUnlockInfo(def);
@@ -649,6 +660,7 @@ export class BuildPanel {
     for (const row of this.rows) {
       // 分阶段：前置未满足的建筑隐藏且不占位；"仅差国格"的会灰显（见 refreshAffordance）。
       if (collapsed || availability.get(row.def)!.state === 'prereq_locked') {
+        row.cancelPress();
         row.inViewport = false;
         row.bg.setVisible(false);
         row.nameLabel.setVisible(false);
@@ -673,7 +685,11 @@ export class BuildPanel {
         // Graphics masks do not clip input: trim each zone to the rows viewport.
         const hitTop = Math.max(cursorY, rowsAreaTop);
         const hitBottom = Math.min(cursorY + rowH, rowsAreaBottom);
-        row.zone.setPosition(x + 8, hitTop).setSize(w - 16, Math.max(0, hitBottom - hitTop));
+        const hitHeight = Math.max(0, hitBottom - hitTop);
+        if (!row.inViewport || row.zone.x !== x + 8 || row.zone.y !== hitTop || row.zone.width !== w - 16 || row.zone.height !== hitHeight) {
+          row.cancelPress();
+        }
+        row.zone.setPosition(x + 8, hitTop).setSize(w - 16, hitHeight);
         row.nameLabel.setPosition(textX, cursorY + 6);
         row.costLabel.setPosition(textX, cursorY + 24);
         row.zone.setVisible(row.inViewport);

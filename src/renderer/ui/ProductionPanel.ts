@@ -153,8 +153,9 @@ export class ProductionPanel {
         ...FONTS.small, color: '#E6DCC3',
       } as Phaser.Types.GameObjects.Text.TextStyle);
       this.hintTexts.push(t);
-      t.on('pointerdown', (_p: unknown, _x: number, _y: number, e?: Phaser.Types.Input.EventData) => {
+      t.on('pointerdown', (pointer: Phaser.Input.Pointer, _x: number, _y: number, e?: Phaser.Types.Input.EventData) => {
         e?.stopPropagation();
+        if (pointer?.button > 0) return;
         const def = this.hintDefs.get(i);
         if (!this.isOpen || this.view === 'chains' || !def) return;
         this.close();
@@ -169,8 +170,9 @@ export class ProductionPanel {
       ...FONTS.panelHeading, color: '#F5ECD7', fontStyle: 'bold',
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0.5);
     this.closeZone = scene.add.zone(0, 0, 28, 28).setOrigin(0, 0).setInteractive({ useHandCursor: true });
-    this.closeZone.on('pointerdown', (_p: Phaser.Input.Pointer, _x: number, _y: number, e: Phaser.Types.Input.EventData) => {
+    this.closeZone.on('pointerdown', (pointer: Phaser.Input.Pointer, _x: number, _y: number, e: Phaser.Types.Input.EventData) => {
       e.stopPropagation();
+      if (pointer?.button > 0) return;
       this.close();
     });
     this.container.add([this.closeBg, this.closeLabel, this.closeZone]);
@@ -178,8 +180,9 @@ export class ProductionPanel {
     for (const [index, label] of TAB_LABELS.entries()) {
       const tab = scene.add.text(0, 0, label, { ...FONTS.body, color: COLORS_HEX.GOLD } as Phaser.Types.GameObjects.Text.TextStyle)
         .setInteractive({ useHandCursor: true });
-      tab.on('pointerdown', (_p: Phaser.Input.Pointer, _x: number, _y: number, e?: Phaser.Types.Input.EventData) => {
+      tab.on('pointerdown', (pointer: Phaser.Input.Pointer, _x: number, _y: number, e?: Phaser.Types.Input.EventData) => {
         e?.stopPropagation();
+        if (pointer?.button > 0) return;
         this.view = VIEWS[index]!;
         this.refresh();
       });
@@ -191,8 +194,9 @@ export class ProductionPanel {
       const text = scene.add.text(0, 0, '', { ...FONTS.small, color: '#F5ECD7' } as Phaser.Types.GameObjects.Text.TextStyle);
       const action = scene.add.text(0, 0, '', { ...FONTS.small, color: '#C9A84C' } as Phaser.Types.GameObjects.Text.TextStyle);
       const index = this.chainActions.length;
-      action.on('pointerdown', (_p: Phaser.Input.Pointer, _x: number, _y: number, e?: Phaser.Types.Input.EventData) => {
+      action.on('pointerdown', (pointer: Phaser.Input.Pointer, _x: number, _y: number, e?: Phaser.Types.Input.EventData) => {
         e?.stopPropagation();
+        if (pointer?.button > 0) return;
         const def = this.suggestedDefs.get(index);
         if (this.isOpen && this.view === 'chains' && def) { this.close(); this.onBuildSuggested?.(def); }
       });

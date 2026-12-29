@@ -24,9 +24,11 @@ function makeZoomControl(renderer: any) {
   const captured: Record<string, () => void> = {};
   const gestures: Record<string, Record<string, (...args: any[]) => void>> = {};
   let label = '';
+  const initialLabels: string[] = [];
   const scene: AnyRec = {};
   scene.add = new Proxy({}, {
-    get: (_t, p) => (..._a: unknown[]) => {
+    get: (_t, p) => (...args: unknown[]) => {
+      if (p === 'text' && typeof args[2] === 'string') initialLabels.push(args[2]);
       const el: AnyRec = { add: vi.fn(), destroy: vi.fn(), setVisible: vi.fn(), clear: vi.fn(), fillStyle: vi.fn(), fillRect: vi.fn(), lineStyle: vi.fn(), strokeRect: vi.fn(), setPosition: vi.fn() };
       el.setDepth = () => el;
       el.setOrigin = () => el;
@@ -57,7 +59,7 @@ function makeZoomControl(renderer: any) {
   const store = { on: vi.fn(), off: vi.fn() };
   const getRenderer = vi.fn(() => renderer);
   const control = new ZoomControl(scene as never, store as never, getRenderer);
-  return { captured, gestures, getRenderer, scene, control, label: () => label };
+  return { captured, gestures, getRenderer, scene, control, initialLabels, label: () => label };
 }
 
 describe('ZoomControl characterization（c920-05）', () => {
@@ -83,6 +85,11 @@ describe('ZoomControl characterization（c920-05）', () => {
     captured.btnReset!();
     expect(renderer.resetView).toHaveBeenCalledTimes(1);
     expect(renderer.setMapZoom).not.toHaveBeenCalled();
+  });
+
+  it('names the reset action instead of relying on an unexplained target symbol', () => {
+    const { initialLabels } = makeZoomControl(null);
+    expect(initialLabels[3]).toBe('复位');
   });
 
   it('ignores releases from map drags, right clicks and canceled presses', () => {

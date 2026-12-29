@@ -69,6 +69,15 @@ describe('Legend', () => {
     expect(legend.getMapBounds()).toEqual(expanded);
   });
 
+  it('labels the map legend control with the action available in each state', () => {
+    const action = (legend as unknown as { toggleLabel: { setText: ReturnType<typeof vi.fn> } }).toggleLabel;
+    expect(action.setText).toHaveBeenLastCalledWith('收起');
+    legendGesture(legend).click();
+    expect(action.setText).toHaveBeenLastCalledWith('展开');
+    legendGesture(legend).click();
+    expect(action.setText).toHaveBeenLastCalledWith('收起');
+  });
+
   it('requires a fresh primary press on the legend heading before toggling', () => {
     const { down, up, leave, click } = legendGesture(legend);
     const bounds = legend.getMapBounds();

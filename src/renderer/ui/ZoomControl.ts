@@ -68,12 +68,12 @@ export class ZoomControl {
       r.setMapZoom(r.getMapZoom() / MAP_ZOOM_STEP_FACTOR);
       this.refreshZoomText();
     });
-    this.btnReset = this.createBtn('⊙', () => {
+    this.btnReset = this.createBtn('复位', () => {
       const r = this.getRenderer();
       if (!r) return;
       r.resetView();
       this.refreshZoomText();
-    });
+    }, '13px');
 
     store.on(STATE_EVENTS.PANEL_COLLAPSED_CHANGED, this.onPanelCollapsed);
     this.layout();
@@ -85,13 +85,13 @@ export class ZoomControl {
     });
   }
 
-  private createBtn(label: string, onClick: () => void): Btn {
+  private createBtn(label: string, onClick: () => void, fontSize = '20px'): Btn {
     const bg = this.scene.add.graphics();
     const t = this.scene.add.text(0, 0, label, {
       ...FONTS.body,
       color: COLORS_HEX.GOLD,
       fontStyle: 'bold',
-      fontSize: '20px',
+      fontSize,
     } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0.5, 0.5);
     const z = this.scene.add.zone(0, 0, BTN_SIZE, BTN_SIZE).setOrigin(0, 0)
       .setInteractive({ useHandCursor: true });
@@ -137,8 +137,6 @@ export class ZoomControl {
     this.drawBtnBg(this.btnZoomOut, outX, btnY);
     this.drawBtnBg(this.btnZoomIn, inX, btnY);
     this.drawBtnBg(this.btnReset, resetX, btnY);
-    // 注：UI 上 + 在左、− 在中间、⊙ 在右；按钮文字本身是 inX 显示 +、outX 显示 −、resetX 显示 ⊙
-    // 这里把按钮顺序与位置对齐：inX 位置画 +（btnZoomIn），outX 画 −，resetX 画 ⊙
 
     this.zoomText.setPosition(PANEL_W / 2, PAD + BTN_SIZE + 2);
     this.refreshZoomText();

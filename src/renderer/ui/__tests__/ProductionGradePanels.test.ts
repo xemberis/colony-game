@@ -41,6 +41,25 @@ function makeStore(): GameStore {
 }
 
 describe('ProductionPanel — 供需速率面板', () => {
+  it('keeps the production tab and panel open on secondary press', () => {
+    const panel = new ProductionPanel(makeFakeScene() as never, makeStore());
+    const props = panel as unknown as { tabs: ReturnType<typeof makeFakeText>[]; closeZone: FakeZone };
+    const event = { stopPropagation: vi.fn() };
+    const right = { button: 2 };
+    const left = { button: 0 };
+    panel.openOverview();
+    props.tabs[1]!.handlers.pointerdown!(right, 0, 0, event);
+    expect(panel['view']).toBe('overview');
+    props.closeZone.handlers.pointerdown!(right, 0, 0, event);
+    expect(panel.isVisible()).toBe(true);
+    expect(event.stopPropagation).toHaveBeenCalledTimes(2);
+    props.tabs[1]!.handlers.pointerdown!(left, 0, 0, event);
+    expect(panel['view']).toBe('chains');
+    props.closeZone.handlers.pointerdown!(left, 0, 0, event);
+    expect(panel.isVisible()).toBe(false);
+    panel.destroy();
+  });
+
   it('uses a shape as well as color for the active production tab', () => {
     const panel = new ProductionPanel(makeFakeScene() as never, makeStore());
     const tabs = panel['tabs'] as unknown as ReturnType<typeof makeFakeText>[];
@@ -475,6 +494,9 @@ describe('ProductionPanel — 产链配比', () => {
     expect(internals.chainTexts.some(t => t.text.includes('炭窑 1栋 · 供货0% / 日产配比0%') && t.text.includes('日需12'))).toBe(true);
     const action = internals.chainActions.find(t => t.text.includes('补建伐木场'))!;
     expect(action).toBeDefined();
+    action.handlers.pointerdown!({ button: 2 });
+    expect(select).not.toHaveBeenCalled();
+    expect(panel.isVisible()).toBe(true);
     action.handlers.pointerdown!();
     expect(select).toHaveBeenCalledWith(getBuildingDef('bld_woodcutter'));
     expect(panel.isVisible()).toBe(false);

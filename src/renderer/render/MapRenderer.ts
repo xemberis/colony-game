@@ -63,6 +63,15 @@ const FINISHED_PAINTED_CONTACT_IDS = new Set([
   'bld_bamboo_garden', 'bld_willow_pavilion', 'bld_brewery',
   'bld_tile_house', 'bld_manor', 'bld_stone_plaza', 'bld_ward_arch',
   'bld_well', 'bld_academy', 'bld_ancestor_shrine', 'bld_stele_yard',
+  'bld_pottery_kiln', 'bld_loom_house', 'bld_charcoal_kiln',
+  'bld_censor', 'bld_observatory', 'bld_nine_cauldrons',
+  'bld_palace', 'bld_grand_temple', 'bld_stable',
+  'bld_woodcutter', 'bld_quarry', 'bld_tin_mine',
+  'bld_village_school', 'bld_envoy_lodge', 'bld_granary',
+  'bld_beacon_tower', 'bld_watchtower', 'bld_imperial_guard',
+  'bld_house', 'bld_relay_station', 'bld_barracks',
+  'bld_iron_forge', 'bld_training_ground', 'bld_chariot_works',
+  'bld_smithy', 'bld_post_road',
 ]);
 
 /** 折叠态查询接口；MapRenderer 不直接耦合 GameStore，由 GameScene 注入 */

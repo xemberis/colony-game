@@ -123,6 +123,20 @@ function makePanel(targetCount = 5): Panel {
   return makeRig(targetCount).panel;
 }
 
+it('distinguishes optional terrain yield bonuses from mandatory placement conditions', () => {
+  const panel = new BuildPanel(makeBuildPanelScene() as never, makeStore(), makeBuildModeStub() as never) as Panel;
+  const hint = (id: string) => {
+    panel.showTooltip(getBuildingDef(id), { y: 260 });
+    return panel.tooltipDescText.text as string;
+  };
+  expect(hint('bld_woodcutter')).toContain('选址加成：占地含林地，\n或覆盖、紧邻有存量的林木点');
+  expect(hint('bld_quarry')).toContain('选址加成：占地含丘陵，\n或覆盖、紧邻有存量的石脉');
+  expect(hint('bld_tin_mine')).toContain('选址要求：占地含丘陵，\n或距有存量的石脉不超过2格');
+  expect(hint('bld_water_mill')).toContain('选址要求：占地须与河道共用一条边');
+  expect(hint('bld_house')).not.toMatch(/选址[加要]/);
+  panel.destroy();
+});
+
 describe('BuildPanel characterization（c920-04）', () => {
   let panel: Panel;
   const pointer = { x: 100, y: 50 };
@@ -340,12 +354,19 @@ describe('c930-17 真路径五面接线', () => {
     void scene;
   });
 
-  it('面2 行 zone 点击与 hover：pointerdown 选中、pointerover 记 hoveredDef/tooltip 文、pointerout 清 hovered', () => {
+  it('面2 行 zone 点击与 hover：pointerup 选中、pointerover 记 hoveredDef/tooltip 文、pointerout 清 hovered', () => {
     const { panel } = makeReal();
     const rows = (panel as unknown as { rows: Array<{ def: any; zone: { handlers: Record<string, () => void> } }> }).rows;
     const row = rows[0]!;
+    const { select } = (panel as unknown as { buildMode: { select: ReturnType<typeof vi.fn> } }).buildMode;
     row.zone.handlers['pointerdown']!();
-    expect((panel as unknown as { buildMode: { select: ReturnType<typeof vi.fn> } }).buildMode.select).toHaveBeenCalledWith(row.def);
+    expect(select).not.toHaveBeenCalled();
+    row.zone.handlers['pointerout']!();
+    row.zone.handlers['pointerup']!();
+    expect(select).not.toHaveBeenCalled();
+    row.zone.handlers['pointerdown']!();
+    row.zone.handlers['pointerup']!();
+    expect(select).toHaveBeenCalledExactlyOnceWith(row.def);
     row.zone.handlers['pointerover']!();
     expect((panel as unknown as { hoveredDef: unknown }).hoveredDef).toBe(row.def);
     expect((panel as unknown as { tooltipNameText: { setText: ReturnType<typeof vi.fn> } }).tooltipNameText.setText).toHaveBeenCalled();
