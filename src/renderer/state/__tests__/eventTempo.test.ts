@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import {
   assessNationState,
+  daysUntilStoryEventWindow,
+  STORY_EVENT_MIN_INTERVAL,
   shouldSampleEvent,
   filterEventsByState,
   DEFAULT_TEMPO_CONFIG,
@@ -197,5 +199,13 @@ describe('c930-25 eventTempo 防连击与状态节奏', () => {
   it('状态节奏窗口：tense@[15,25] 30 日必 met；peaceful@[35,50] 30 日必 waiting', () => {
     expect(shouldSampleEvent(30, 'tense', 0)).toEqual({ shouldSample: true, reason: 'interval_met' });
     expect(shouldSampleEvent(30, 'peaceful', 0)).toEqual({ shouldSample: false, reason: 'waiting' });
+  });
+
+  it('故事模式间隔：每章首件沿用 8 日防连击，后续事件守 15 日节奏窗口', () => {
+    expect(daysUntilStoryEventWindow(0, 0)).toBe(DEFAULT_TEMPO_CONFIG.antiComboDays);
+    expect(daysUntilStoryEventWindow(3, 0)).toBe(DEFAULT_TEMPO_CONFIG.antiComboDays - 3);
+    expect(daysUntilStoryEventWindow(0, 1)).toBe(STORY_EVENT_MIN_INTERVAL);
+    expect(daysUntilStoryEventWindow(10, 2)).toBe(STORY_EVENT_MIN_INTERVAL - 10);
+    expect(daysUntilStoryEventWindow(15, 2)).toBe(0);
   });
 });

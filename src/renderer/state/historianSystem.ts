@@ -41,7 +41,7 @@ export const HISTORIAN_ADVICES: HistorianAdvice[] = [
   },
   {
     id: 'hist_03_gold_empty',
-    text: '库银空矣。市集能带来收入，但需先有驿道通商。',
+    text: '库银空矣。采纳「通市」国策后，点已建水井或陶窑升级市集，可稳定进钱。',
     check: ctx => ctx.gold === 0 && ctx.hasGoldCostBuilding,
   },
   {

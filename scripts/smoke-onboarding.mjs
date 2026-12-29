@@ -691,9 +691,9 @@ async function verify(page) {
   await press('1');
   assert.equal((await storyProgress())[2], 0);
   await press('Enter');
-  assert.deepEqual(await storyProgress(), [9, true, 1, '本章 1/5 事 · 下一件朝议最早在 8 日后']);
+  assert.deepEqual(await storyProgress(), [9, true, 1, '本章 1/5 事 · 下一件朝议最早在 15 日后']);
   await page.evaluate(() => qa.store.tickDay());
-  assert.deepEqual(await storyProgress(), [10, true, 1, '本章 1/5 事 · 下一件朝议最早在 7 日后']);
+  assert.deepEqual(await storyProgress(), [10, true, 1, '本章 1/5 事 · 下一件朝议最早在 14 日后']);
   await verifyFreight(page, { press, click, frame });
   await verifyTreasuryRefresh(page, { press, click, frame });
   await verifyGrainSupply(page, { press, click, frame });

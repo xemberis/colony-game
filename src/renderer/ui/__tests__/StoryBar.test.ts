@@ -1,6 +1,7 @@
 // StoryBar 订阅与解绑、沙盒模式隐藏、章节目标及朝议间隔。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { STATE_EVENTS } from '../../state/gameStore';
+import { UNIFY_RENOWN_THRESHOLD } from '../../state/storyDriver';
 import { StoryBar } from '../StoryBar';
 
 type AnyRec = Record<string, any>;
@@ -95,7 +96,7 @@ describe('StoryBar characterization（c920-06）', () => {
       { stance: 70 }, { stance: 60 }, { stance: 10 }, { stance: -10 }, { stance: 0 },
     ];
     ons.find(([name]) => name === STATE_EVENTS.DAY_TICK)![1]();
-    expect(texts2.at(-1)).toContain('信誉 65/120');
+    expect(texts2.at(-1)).toContain(`信誉 65/${UNIFY_RENOWN_THRESHOLD}`);
     expect(texts2.at(-1)).toContain('归附 2/3 邦');
   });
 
@@ -110,11 +111,11 @@ describe('StoryBar characterization（c920-06）', () => {
     store.getPendingEventId = () => null;
     flags.storyEventsTriggered.push('ev1');
     fire(STATE_EVENTS.EVENT_RESOLVED);
-    expect(setTexts.at(-1)).toBe('本章 1/2 事 · 下一件朝议最早在 8 日后');
+    expect(setTexts.at(-1)).toBe('本章 1/2 事 · 下一件朝议最早在 15 日后');
     store.getLastEventDay = () => 10;
     store.getCurrentDay = () => 11;
     fire(STATE_EVENTS.DAY_TICK);
-    expect(setTexts.at(-1)).toContain('最早在 7 日后');
+    expect(setTexts.at(-1)).toContain('最早在 14 日后');
     flags.storyEventsTriggered.push('ev2');
     fire(STATE_EVENTS.EVENT_RESOLVED);
     expect(setTexts.at(-1)).toContain('推进一日进入下章');

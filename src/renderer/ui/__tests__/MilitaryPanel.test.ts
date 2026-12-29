@@ -256,4 +256,27 @@ describe('c930-16 立绘面收口（本地可控 textures）', () => {
     p2.destroy();
     expect(kbOff).toHaveBeenCalledWith('keydown-ESC', expect.any(Function));
   });
+
+  it('出征目标区渲染预估战力与胜算（无兵提示募兵，有兵显示预估出征战力、胜算词及军粮约需）', () => {
+    const { scene, store, panel } = makeRig();
+    store.startNewGameNpcs(7);
+    const addText = (scene.add as unknown as { text: ReturnType<typeof vi.fn> }).text;
+
+    panel.open();
+    const textsEmpty = addText.mock.calls.map(c => String(c[2] ?? ''));
+    expect(textsEmpty.some(t => t.includes('需先募兵'))).toBe(true);
+
+    // 注入可调遣兵力后刷新，确认展示预估出征战力、胜算判断与军粮预估
+    addText.mockClear();
+    const st = store.getState();
+    store.replaceState({
+      ...st,
+      populationClasses: { ...st.populationClasses, soldier: 25 },
+    });
+    panel.close();
+    panel.open();
+    const textsArmed = addText.mock.calls.map(c => String(c[2] ?? ''));
+    expect(textsArmed.some(t => t.includes('预估出征战力') && /(胜算较高|势均力敌|敌强我弱)/.test(t))).toBe(true);
+    expect(textsArmed.some(t => t.includes('军粮约需'))).toBe(true);
+  });
 });

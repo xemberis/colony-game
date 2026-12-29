@@ -28,7 +28,7 @@ import type { StoryFlags } from '../gameStore';
 import type { CourtEvent } from '../../data/schema';
 import type { CountryMetrics } from '../dslEval';
 import { sampleEventTrigger, applyEventChoice, checkEventTimeout } from '../eventEngine';
-import { assessNationState, daysUntilEventWindow, shouldSampleEvent, filterEventsByState, DEFAULT_TEMPO_CONFIG, type NationStateInput } from '../eventTempo';
+import { assessNationState, daysUntilEventWindow, daysUntilStoryEventWindow, shouldSampleEvent, filterEventsByState, DEFAULT_TEMPO_CONFIG, type NationStateInput } from '../eventTempo';
 
 export interface NpcDynamicsInput {
   npcCountries: NpcCountryState[];
@@ -395,17 +395,19 @@ export function eventTickStep(input: EventTickInput, io: EventTickIo): void {
   // Fast path: skip state assessment during anti-combo window (unless force-trigger)
   if (daysUntilEventWindow(daysSinceLast) > 0) return;
 
-  // P2 修正：故事模式剧情事件「无挂起即触发」（设计 §storyEvents 注释原意）——
-  // 只守 8 日防连击底线，不受沙盒 25-50 日状态节奏拖累；否则每章 5 事件要 200+ 天才凑齐，
-  // 七卷合计近 2000 天，故事节奏被沙盒节拍拖垮（无头试玩实测暴露）。
+  // P2 修正 + Batch 2 节奏校准：故事模式剧情事件每章首件守 8 日防连击底线，
+  // 同章第 2–5 件改为 15 日间隔（daysUntilStoryEventWindow），拉开各卷呼吸感又不被沙盒节拍拖垮。
   if (input.storyFlags && input.storyFlags.chapter >= 1 && input.storyFlags.ending === null) {
     const chapter = input.storyFlags.chapter;
-    const nextStory = input.events.find(ev =>
+    const chapterStoryEvents = input.events.filter(ev =>
       ev.tags.includes('故事')
-      && ev.triggers.some(t => t.condition === `story_chapter == ${chapter}`)
-      && !input.storyFlags!.storyEventsTriggered.includes(ev.id)
+      && ev.triggers.some(t => t.condition === `story_chapter == ${chapter}`),
     );
+    const triggeredSet = new Set(input.storyFlags.storyEventsTriggered);
+    const chapterDone = chapterStoryEvents.filter(ev => triggeredSet.has(ev.id)).length;
+    const nextStory = chapterStoryEvents.find(ev => !triggeredSet.has(ev.id));
     if (nextStory) {
+      if (daysUntilStoryEventWindow(daysSinceLast, chapterDone) > 0) return;
       io.setPending(nextStory.id, input.currentDay);
       io.emitTriggered({ eventId: nextStory.id });
       return;

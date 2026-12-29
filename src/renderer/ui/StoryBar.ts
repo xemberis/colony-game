@@ -4,7 +4,7 @@ import type { GameStore } from '../state/gameStore';
 import { STATE_EVENTS } from '../state/gameStore';
 import { powerBand, resourceBand, UNIFY_RENOWN_THRESHOLD, ALLY_STANCE_THRESHOLD } from '../state/storyDriver';
 import { chapterAt } from '../data/storyChapters';
-import { daysUntilEventWindow } from '../state/eventTempo';
+import { daysUntilStoryEventWindow } from '../state/eventTempo';
 import { MAX_CALENDAR_DAY } from '../state/calendar';
 
 /**
@@ -164,7 +164,7 @@ export class StoryBar {
       const resolved = new Set(sf.storyEventsTriggered);
       const done = ids.filter(id => resolved.has(id)).length;
       const day = this.store.getCurrentDay();
-      const wait = daysUntilEventWindow(day - (resolvedToday ?? this.store.getLastEventDay()));
+      const wait = daysUntilStoryEventWindow(day - (resolvedToday ?? this.store.getLastEventDay()), done);
       let next: string;
       if (this.store.getPendingEventId()) next = '有待处理的抉择';
       else if (day >= MAX_CALENDAR_DAY) next = '日历已达上限';

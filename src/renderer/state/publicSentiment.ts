@@ -25,7 +25,7 @@ export const WRATH_CRISIS_DELTA: Record<CrisisKind, number> = {
 };
 
 /** 诉求被拒/接受时的怨愤变化 */
-export const WRATH_DEMAND_REJECTED = 12;
+export const WRATH_DEMAND_REJECTED = 18;
 export const WRATH_DEMAND_ACCEPTED = -10;
 
 export function clampSentiment(value: number): number {

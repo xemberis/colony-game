@@ -104,8 +104,9 @@ describe('住宅、酿坊与造景', () => {
     const byId = (id: string) => BUILDINGS.find(b => b.id === id)!;
     expect(byId('bld_brewery')).toMatchObject({
       tier: 2, classType: 'worker', cost: { people: 3 }, size: { width: 2, height: 2 },
-      consumes: { grain: 3 }, output: [{ resource: 'wine', perDay: 2 }],
+      consumes: { grain: 3 }, output: [{ resource: 'wine', perDay: 2 }, { resource: 'gold', perDay: 3 }],
     });
+    expect(byId('bld_relay_station').output).toEqual([{ resource: 'gold', perDay: 2 }]);
     expect(byId('bld_house').upgradesTo).toEqual(expect.arrayContaining(['bld_tile_house', 'bld_palace']));
     expect(byId('bld_tile_house')).toMatchObject({
       tier: 2, housingCapacity: 14, upgradesTo: ['bld_manor'], output: [{ resource: 'gold', perDay: 2 }],

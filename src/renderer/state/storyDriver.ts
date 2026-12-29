@@ -15,9 +15,9 @@ export function clampAxis(v: number): number {
 /** 武途：NPC 军力被打到此值及以下视为"被打服/吞并" */
 export const SUBJUGATE_MP_THRESHOLD = 20;
 /** 文途：会盟感召所需玩家信誉阈值 */
-export const UNIFY_RENOWN_THRESHOLD = 120;
+export const UNIFY_RENOWN_THRESHOLD = 80;
 /** 文途：归附所需 NPC stance（盟友档） */
-export const ALLY_STANCE_THRESHOLD = 60;
+export const ALLY_STANCE_THRESHOLD = 50;
 
 export interface UnificationNpc {
   militaryPower: number;

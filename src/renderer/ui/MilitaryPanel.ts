@@ -5,8 +5,8 @@ import { drawDecorativePanelFrame } from './panelDecoration';
 import type { GameStore } from '../state/gameStore';
 import { STATE_EVENTS } from '../state/gameStore';
 import { getNpcDef } from '../data/npcCountries';
-import { UNIT_DEFS, EXPEDITION_DAYS, type UnitType, type ExpeditionTarget } from '../data/military';
-import { computeGrainCost } from '../state/militarySystem';
+import { UNIT_DEFS, EXPEDITION_DAYS, MORALE_CONFIG, type UnitType, type ExpeditionTarget } from '../data/military';
+import { computeArmyStrength, computeGrainCost } from '../state/militarySystem';
 import { getGeneralDef } from '../state/generalSystem';
 
 /**
@@ -261,6 +261,41 @@ export class MilitaryPanel {
       this.container.add(tBtn);
       this.dynBtns.push({ bg: this.scene.add.graphics(), txt: tBtn, zone: this.scene.add.zone(0, 0, 1, 1) });
 
+      // 预估出征战力与胜算提示（同 launch() 口径，置于目标选择行右侧空白区）
+      const bestUnit: UnitType = unitTypes.length
+        ? unitTypes.reduce((a, b) => (UNIT_DEFS[b].attack > UNIT_DEFS[a].attack ? b : a))
+        : 'militia';
+      const availGens = generals.filter(g => !g.deployed);
+      const bestGen = availGens.length
+        ? availGens.reduce((a, b) => ((getGeneralDef(b.id)?.command ?? 0) > (getGeneralDef(a.id)?.command ?? 0) ? b : a))
+        : null;
+      const previewUnits = { [bestUnit]: deployable } as Partial<Record<UnitType, number>>;
+      let oddsLabel = '需先募兵（点顶栏「民」→ 募兵）';
+      let oddsColor: string = COLORS_HEX.PAPER_DIM;
+      if (deployable > 0) {
+        const estStrength = Math.round(computeArmyStrength(
+          previewUnits,
+          MORALE_CONFIG.initial,
+          bestGen ? getGeneralDef(bestGen.id)?.command : undefined,
+        ));
+        const ratio = estStrength / Math.max(1, estStrength + target.militaryPower);
+        if (ratio > 0.6) {
+          oddsLabel = `预估出征战力 ${estStrength} · 胜算较高`;
+          oddsColor = COLORS_HEX.STONE_GREEN;
+        } else if (ratio > 0.4) {
+          oddsLabel = `预估出征战力 ${estStrength} · 势均力敌`;
+          oddsColor = COLORS_HEX.GOLD;
+        } else {
+          oddsLabel = `预估出征战力 ${estStrength} · 敌强我弱`;
+          oddsColor = COLORS_HEX.CINNABAR;
+        }
+      }
+      const oddsText = this.scene.add.text(px + 296, by + 17, oddsLabel, {
+        ...FONTS.small, color: oddsColor, wordWrap: { width: PANEL_W - 316 },
+      } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0, 0.5);
+      this.container.add(oddsText);
+      this.extras.push(oddsText);
+
       by += 40;
       bx = px + 24;
       const canDeploy = deployable > 0 && unitTypes.length > 0; // 有可调兵且有已解锁兵种（民兵为基础兵种，常驻 unitTypes）
@@ -268,6 +303,15 @@ export class MilitaryPanel {
         this.addBtn(bx, by, 110, 36, et.label, canDeploy ? COLORS.CINNABAR : COLORS.ASH,
           canDeploy ? () => this.launch(target.id, et.t) : null);
         bx += 118;
+      }
+      if (deployable > 0) {
+        const raidGrain = computeGrainCost(previewUnits, EXPEDITION_DAYS.raid.max);
+        const siegeGrain = computeGrainCost(previewUnits, EXPEDITION_DAYS.siege.max);
+        const grainHint = this.scene.add.text(px + 384, by + 18, `军粮约需 ${raidGrain}–${siegeGrain}`, {
+          ...FONTS.small, color: COLORS_HEX.PAPER_DIM,
+        } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0, 0.5);
+        this.container.add(grainHint);
+        this.extras.push(grainHint);
       }
     }
   }

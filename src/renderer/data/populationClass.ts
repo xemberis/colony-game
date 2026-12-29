@@ -39,7 +39,7 @@ export const CLASS_CONSUMPTION: Record<PopulationClass, ClassConsumption> = {
   farmer: { grain: 0.8 },
   worker: { grain: 1.5, cloth: 0.2 },
   soldier: { grain: 2, bronze: 0.3 },
-  scholar: { grain: 2, gold: 1 },
+  scholar: { grain: 2, gold: 0.5 },
 };
 
 export const CONVERSION_DAYS = 4;

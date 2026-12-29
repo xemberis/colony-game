@@ -89,7 +89,7 @@ describe('populationClassSystem pure functions', () => {
     expect(c.totalGrain).toBeCloseTo(10 * 0.8 + 5 * 1.5 + 3 * 2 + 2 * 2); // 8+7.5+6+4=25.5
     expect(c.totalCloth).toBeCloseTo(5 * 0.2); // 1
     expect(c.totalBronze).toBeCloseTo(3 * 0.3); // 0.9
-    expect(c.totalGold).toBeCloseTo(2 * 1); // 2
+    expect(c.totalGold).toBeCloseTo(2 * 0.5); // 1
   });
 
   it('applyStarvation: no loss within grace period', () => {

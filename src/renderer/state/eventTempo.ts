@@ -70,6 +70,19 @@ export function daysUntilEventWindow(daysSinceLast: number, config = DEFAULT_TEM
   return Math.max(0, Math.min(config.antiComboDays, config.forceMaxDays) - daysSinceLast);
 }
 
+/** 故事模式同章后续剧情事件的最小间隔日数（首件沿用 antiComboDays=8，后续拉开呼吸感） */
+export const STORY_EVENT_MIN_INTERVAL = 15;
+
+/** 故事模式第 1–7 卷下一件剧情事件的最短等待日数。 */
+export function daysUntilStoryEventWindow(
+  daysSinceLast: number,
+  chapterEventsDone: number,
+  config: EventTempoConfig = DEFAULT_TEMPO_CONFIG,
+): number {
+  const gap = chapterEventsDone > 0 ? STORY_EVENT_MIN_INTERVAL : config.antiComboDays;
+  return Math.max(0, Math.min(gap, config.forceMaxDays) - daysSinceLast);
+}
+
 /**
  * 决定今天是否应该尝试采样事件。
  *
