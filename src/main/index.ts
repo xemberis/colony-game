@@ -9,9 +9,9 @@ import type { SaveWriteResult } from '../shared/saveMeta';
 import { readFounding, type SaveMeta } from '../shared/saveMeta';
 import type { SaveExportResult } from '../shared/saveExportResult';
 import type { SaveImportResult } from '../shared/saveImportResult';
-import { readValidatedSave, rotateSaveBackup } from './saveRotation';
+import { rotateSaveBackup } from './saveRotation';
 import { writeSaveExport } from './saveExport';
-import { importSlotOccupied, publishSaveImport, readSaveImport } from './saveImport';
+import { importSlotOccupied, publishSaveImport, readTransferableSave } from './saveImport';
 
 // c1006-04（案 b，主班 2026-10-06 拍板）：加用户命名空间层——多 Windows 账号
 // 各自独立存档，互不串档。配方单源：colony-userdata-3path-verdict-20261006.md。
@@ -308,14 +308,17 @@ ipcMain.handle('save-meta', async (_event, slot: unknown): Promise<SaveMeta | nu
 
 ipcMain.handle('export-save', async (_event, slot: unknown): Promise<SaveExportResult> => {
   if (typeof slot !== 'string' || !VALID_SLOT_RE.test(slot)) throw new Error('无效的存档槽');
-  // Use the last completed generation available when export starts, without holding the
-  // save queue open while the player chooses a destination.
-  await pendingSlotWrites.get(slot)?.catch(() => {});
   const savesDir = join(app.getPath('userData'), 'saves');
   const source = join(savesDir, `${slot}.json`);
-  const primary = await readValidatedSave(source, MAX_SAVE_BYTES);
-  const bytes = primary ?? await readValidatedSave(`${source}.bak`, MAX_SAVE_BYTES);
-  if (bytes === null) return 'unavailable';
+  // Windows may deny a replacement while the source is open. Only capture the
+  // bytes in the slot queue, then release it before opening the native picker.
+  const snapshot = await withSlotAccess(slot, async () => {
+    const primary = await readTransferableSave(source, MAX_SAVE_BYTES);
+    if (primary !== null) return { bytes: primary, generation: 'primary' as const };
+    const backup = await readTransferableSave(`${source}.bak`, MAX_SAVE_BYTES);
+    return backup === null ? null : { bytes: backup, generation: 'backup' as const };
+  });
+  if (snapshot === null) return 'unavailable';
 
   const options: SaveDialogOptions = {
     title: '导出存档',
@@ -326,8 +329,8 @@ ipcMain.handle('export-save', async (_event, slot: unknown): Promise<SaveExportR
     ? await dialog.showSaveDialog(mainWindow, options)
     : await dialog.showSaveDialog(options);
   if (result.canceled || !result.filePath) return 'cancelled';
-  await writeSaveExport(result.filePath, bytes, savesDir);
-  return primary === null ? 'backup' : 'primary';
+  await writeSaveExport(result.filePath, snapshot.bytes, savesDir);
+  return snapshot.generation;
 });
 
 ipcMain.handle('import-save', async (_event, slot: unknown): Promise<SaveImportResult> => {
@@ -347,7 +350,7 @@ ipcMain.handle('import-save', async (_event, slot: unknown): Promise<SaveImportR
     : await dialog.showOpenDialog(options);
   const source = filePaths[0];
   if (canceled || source === undefined) return 'cancelled';
-  const bytes = await readSaveImport(source, MAX_SAVE_BYTES);
+  const bytes = await readTransferableSave(source, MAX_SAVE_BYTES);
   if (bytes === null) return 'incompatible';
   return withSlotAccess(slot, () =>
     withSavePublication(primary, () => publishSaveImport(primary, bytes)));

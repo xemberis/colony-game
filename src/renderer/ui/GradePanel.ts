@@ -65,9 +65,15 @@ export class GradePanel {
   private readonly closeZone: Phaser.GameObjects.Zone;
   private isOpen = false;
   private destroyed = false;
+  private lastRenderKey = '';
+  private lastFastSnap?: {
+    progress: ReturnType<GameStore['getGradeProgress']>;
+    atLimit: boolean;
+    housingCap: number;
+  };
 
   private readonly schedule = panelRefresh(() => this.isOpen, () => this.refresh());
-  private onReplaced = (): void => { if (this.isOpen) this.refresh(); };
+  private onReplaced = (): void => { this.lastRenderKey = ''; this.lastFastSnap = undefined; if (this.isOpen) this.refresh(); };
 
   constructor(scene: Phaser.Scene, store: GameStore, actions?: { people(): void; rates(): void }) {
     this.scene = scene;
@@ -236,14 +242,22 @@ export class GradePanel {
     this.schedule.cancel();
     if (this.destroyed) return;
     const progress = this.store.getGradeProgress();
+    const atLimit = this.store.isAtCalendarLimit();
+    const housingCap = this.store.getHousingCap();
+    const snap = this.lastFastSnap;
+    if (snap && snap.progress === progress && snap.atLimit === atLimit && snap.housingCap === housingCap) {
+      return;
+    }
+    this.lastFastSnap = { progress, atLimit, housingCap };
     const cur = progress.current;
     const next = progress.next;
     const input = progress.input;
 
-    this.currentText.setText('当前：' + cur.name + (cur.level > 0 ? '（第 ' + cur.level + ' 格）' : '')
-      + (next ? '　按全国人口和王都库存核算' : ''));
-
     if (!next) {
+      const key = `max|${cur.level}`;
+      if (key === this.lastRenderKey) return;
+      this.lastRenderKey = key;
+      this.currentText.setText('当前：' + cur.name + (cur.level > 0 ? '（第 ' + cur.level + ' 格）' : ''));
       // 已是天下共主：圆满 + 终局提示
       this.nextTitleText.setText('已至「天下共主」，山河任君纵横');
       this.nextBlurbText.setText(cur.ascendBlurb);
@@ -255,12 +269,26 @@ export class GradePanel {
       return;
     }
 
+    const res = input.resources;
+    const signatureMet = meetsSignature(next.signature, input);
+    const sigName = next.signature ? this.signatureName(next.signature) : '';
+    let resKey = '';
+    for (let i = 0; i < GRADE_RESOURCES.length; i++) {
+      const rid = GRADE_RESOURCES[i]!;
+      if (next.threshold[rid] !== undefined) resKey += `${Math.floor(res[rid] ?? 0)},`;
+    }
+    const key = `${cur.level}|${next.level}|${Math.floor(input.population)}|${resKey}|${signatureMet ? 1 : 0}|${sigName}|${progress.recoveryDaysLeft}|${atLimit ? 1 : 0}|${housingCap}`;
+    if (key === this.lastRenderKey) return;
+    this.lastRenderKey = key;
+
+    this.currentText.setText('当前：' + cur.name + (cur.level > 0 ? '（第 ' + cur.level + ' 格）' : '')
+      + '　按全国人口和王都库存核算');
+
     this.nextTitleText.setText('下一格 · ' + next.name);
     this.nextBlurbText.setText(next.ascendBlurb);
 
     // 逐项：人口 / 资源门槛 / 标志成就
     const items: { label: string; met: boolean; value: string; gap: string }[] = [];
-    const res = input.resources;
     const addTarget = (label: string, have: number, need: number) => {
       items.push({ label, met: have >= need, value: Math.floor(have) + ' / ' + need,
         gap: have >= need ? '' : '还差 ' + Math.ceil(need - have) });
@@ -270,14 +298,12 @@ export class GradePanel {
       const need = next.threshold[rid];
       if (need !== undefined) addTarget(RESOURCE_LABEL[rid] ?? rid, res[rid] ?? 0, need);
     }
-    const signatureMet = meetsSignature(next.signature, input);
     if (next.signature) {
-      const name = this.signatureName(next.signature);
       items.push({
         label: '标志 · ' + next.signature.label,
         met: signatureMet,
         gap: signatureMet ? '' : next.signature.kind === 'building' ? '需建成运作' : '未达成',
-        value: name,
+        value: sigName,
       });
     }
 

@@ -69,6 +69,8 @@ export function evaluatePlayerStrength(input: PlayerStrengthInput): PlayerStreng
 /** 结盟评估结果：每个 npc id → 新盟友 id 列表（替换式）。 */
 export type AlliancePatch = Record<string, string[]>;
 
+export const EMPTY_ALLIANCE_PATCH: Readonly<AlliancePatch> = Object.freeze({});
+
 /**
  * 玩家 strong 时，敌对（stance<0）的非蛮夷 NPC 倾向合纵：两两结盟围攻。
  * tribal 永不入盟。返回需要更新 allyIds 的 patch（互相填对方）。
@@ -80,31 +82,44 @@ export function computeNpcAlliances(
   tier: PlayerStrengthTier,
   rng: () => number,
   actParams: ActNpcParams = DEFAULT_ACT_PARAMS,
-): AlliancePatch {
-  const patch: AlliancePatch = {};
+): Readonly<AlliancePatch> {
   if (tier !== 'strong') {
     // 非威胁阶段：解散现有联盟
-    for (const s of states) if (s.allyIds.length > 0) patch[s.id] = [];
-    return patch;
+    let patch: AlliancePatch | null = null;
+    for (let i = 0; i < states.length; i++) {
+      const s = states[i]!;
+      if (s.allyIds.length > 0) {
+        if (patch === null) patch = {};
+        patch[s.id] = [];
+      }
+    }
+    return patch ?? EMPTY_ALLIANCE_PATCH;
   }
   // 候选：非 tribal 且对玩家 stance<0
-  const candidates = states.filter(s => {
-    const d = defOf(s.id);
-    return d && d.archetype !== 'tribal' && s.stance < 0;
-  });
+  const candidates: NpcCountryState[] = [];
+  for (let i = 0; i < states.length; i++) {
+    const s = states[i]!;
+    if (s.stance < 0) {
+      const d = defOf(s.id);
+      if (d && d.archetype !== 'tribal') candidates.push(s);
+    }
+  }
+  if (candidates.length < 2) return EMPTY_ALLIANCE_PATCH;
   // 两两以概率结盟（确定性 rng；三幕时间轴 allianceBias 调节）
   const allyProb = clampProb(0.5 + actParams.allianceBias);
+  let patch: AlliancePatch | null = null;
   for (let i = 0; i < candidates.length; i++) {
     for (let j = i + 1; j < candidates.length; j++) {
       const a = candidates[i]!; const b = candidates[j]!;
       if (a.allyIds.includes(b.id)) continue;
       if (rng() < allyProb) {
+        if (patch === null) patch = {};
         patch[a.id] = [...(patch[a.id] ?? a.allyIds), b.id];
         patch[b.id] = [...(patch[b.id] ?? b.allyIds), a.id];
       }
     }
   }
-  return patch;
+  return patch ?? EMPTY_ALLIANCE_PATCH;
 }
 
 export type NpcActionKind = 'harass_player' | 'assault_player' | 'npc_vs_npc' | 'idle';
@@ -134,6 +149,8 @@ export interface NpcAction {
  * - 玩家 weak：强 NPC 攻伐弱 NPC（npc_vs_npc）。
  * - 其余：idle。
  */
+const EMPTY_NPC_ACTIONS: readonly NpcAction[] = Object.freeze([]);
+
 export function computeNpcActions(
   states: readonly NpcCountryState[],
   defOf: (id: string) => NpcCountryDef | undefined,
@@ -141,10 +158,11 @@ export function computeNpcActions(
   currentDay: number,
   rng: () => number,
   actParams: ActNpcParams = DEFAULT_ACT_PARAMS,
-): NpcAction[] {
-  const actions: NpcAction[] = [];
+): readonly NpcAction[] {
+  let actions: NpcAction[] | null = null;
   let hostileCount = 0; // 当日对玩家敌对行动计数（上限保护）
-  for (const s of states) {
+  for (let i = 0; i < states.length; i++) {
+    const s = states[i]!;
     const d = defOf(s.id);
     if (!d) continue;
     // 冷却节流
@@ -153,6 +171,7 @@ export function computeNpcActions(
 
     if (d.archetype === 'tribal') {
       if (hostileCount < MAX_PLAYER_HOSTILE_PER_DAY && rng() < clampProb((0.15 + aggr * 0.25) * actParams.tribalRaidMul)) {
+        if (actions === null) actions = [];
         actions.push({
           kind: 'harass_player', actorId: s.id,
           resourceRaid: { grain: -8, gold: -6 },
@@ -167,6 +186,7 @@ export function computeNpcActions(
 
     if (tier === 'strong' && s.allyIds.length > 0 && s.stance < 0) {
       if (hostileCount < MAX_PLAYER_HOSTILE_PER_DAY && rng() < clampProb((0.2 + aggr * 0.2) * actParams.assaultMul)) {
+        if (actions === null) actions = [];
         actions.push({
           kind: 'assault_player', actorId: s.id,
           playerMilitaryDelta: -10, playerMoraleDelta: -8,
@@ -181,9 +201,17 @@ export function computeNpcActions(
 
     if (tier === 'weak') {
       // 攻伐一个比自己弱的非 tribal NPC
-      const prey = states.find(t => t.id !== s.id && defOf(t.id)?.archetype !== 'tribal'
-        && t.militaryPower < s.militaryPower * 0.8);
+      const threshold = s.militaryPower * 0.8;
+      let prey: NpcCountryState | undefined;
+      for (let j = 0; j < states.length; j++) {
+        const t = states[j]!;
+        if (t.id !== s.id && t.militaryPower < threshold && defOf(t.id)?.archetype !== 'tribal') {
+          prey = t;
+          break;
+        }
+      }
       if (prey && rng() < 0.12 + aggr * 0.2) {
+        if (actions === null) actions = [];
         actions.push({
           kind: 'npc_vs_npc', actorId: s.id, targetId: prey.id,
           targetMilitaryDelta: -Math.round(prey.militaryPower * 0.2),
@@ -194,5 +222,5 @@ export function computeNpcActions(
     }
     // balanced 阶段大体安宁
   }
-  return actions;
+  return actions ?? EMPTY_NPC_ACTIONS;
 }

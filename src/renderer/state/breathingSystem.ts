@@ -22,7 +22,7 @@ export interface BreathingContext {
   season: 0 | 1 | 2 | 3;
   resources: Record<string, number>;
   populationRatio: number; // idle/total, 0-1
-  buildingDefIds: Set<string>;
+  buildingDefIds: ReadonlySet<string>;
   buildingProduced?: (defId: string, resource: ResourceId) => boolean;
   hasHostileNpc: boolean;
   hasFriendlyNpc: boolean;

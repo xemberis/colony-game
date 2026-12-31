@@ -5,6 +5,8 @@ import { GameStore } from '../gameStore';
 import type { GameState, IEventEmitter } from '../gameStore';
 import { generateMap } from '../mapGen';
 import { BUILDINGS } from '../../data/buildings';
+import type { CourtEvent } from '../../data/schema';
+import { MAX_CALENDAR_DAY } from '../calendar';
 import { canPlaceFootprint } from '../placementSystem';
 
 function makeGameState(): GameState {
@@ -648,6 +650,163 @@ describe('P0-2 旧存档全链迁移回归（v1/v2 fixture → v8）', () => {
     const blob = v1Fixture() as Record<string, unknown>;
     blob.schemaVersion = 0;
     expect(() => deserialize(blob)).toThrow(SaveLoadError);
+  });
+});
+
+describe('读档区分真实零人口和旧档缺失户籍', () => {
+  function defendedTown() {
+    const state = makeGameState();
+    state.resources.grain = 0;
+    state.resources.people = 1;
+    state.populationClasses.soldier = 1;
+    state.buildings = [{ defId: 'bld_woodcutter', position: { x: 3, y: 4 }, status: 'working', tier: 1,
+      constructionProgress: 100, modifiers: [] }];
+    state.defenseAlerts = [{ npcId: 'npc_jin', daysUntilAttack: 1, npcStrength: 100 }];
+    state.eventHistory = ['evt_completed'];
+    return state;
+  }
+
+  function continuation(store: GameStore) {
+    const { resources, populationClasses, currentDay, eventHistory, pendingEventId, npcCountries, defenseAlerts, storyFlags } = store.getState();
+    return { resources, populationClasses, currentDay, eventHistory, pendingEventId,
+      npcIds: npcCountries.map(npc => npc.id), defenseAlerts, ending: storyFlags?.ending };
+  }
+
+  it.each([
+    { schemaVersion: SAVE_SCHEMA_VERSION, atCalendarLimit: false },
+    { schemaVersion: SAVE_SCHEMA_VERSION, atCalendarLimit: true },
+    { schemaVersion: 9, atCalendarLimit: false },
+  ])('战损归零后读 v$schemaVersion（已到日历上限 $atCalendarLimit）保持同一局面', ({ schemaVersion, atCalendarLimit }) => {
+    const state = defendedTown();
+    if (atCalendarLimit) {
+      state.currentDay = MAX_CALENDAR_DAY - 1;
+      state.mode = 'story';
+      state.storyFlags = { chapter: 7, unifyPath: null, unified: false, powerAxis: 0, resourceAxis: 0,
+        storyEventsTriggered: ['evt_completed'], chapterStartDay: state.currentDay, ending: 'huo' };
+    }
+    const ongoing = makeStoreWithState(state);
+    ongoing.tickDay();
+    expect(ongoing.getSaveProgress().people).toBe(0);
+    expect(ongoing.getEmployedLabor()).toBe(2);
+    const snapshot = JSON.parse(ongoing.captureSaveJson(1200));
+    snapshot.schemaVersion = schemaVersion;
+    const loaded = makeStoreWithState(deserialize(snapshot));
+    expect(continuation(loaded)).toEqual(continuation(ongoing));
+    ongoing.tickDay();
+    loaded.tickDay();
+    expect(continuation(loaded)).toEqual(continuation(ongoing));
+  });
+
+  it.each([1, 9])('缺少户籍的 v%s 旧档仍修补被旧规则扣空的人口', schemaVersion => {
+    const state = defendedTown();
+    state.resources.people = 0;
+    state.populationClasses.soldier = 0;
+    state.defenseAlerts = [];
+    const snapshot = JSON.parse(JSON.stringify(serialize(state)));
+    snapshot.schemaVersion = schemaVersion;
+    delete snapshot.state.populationClasses;
+    const loaded = makeStoreWithState(deserialize(snapshot));
+    expect(loaded.getSaveProgress().people).toBe(2);
+    expect(loaded.getPopulationStatus().classes).toEqual({ farmer: 2, worker: 0, soldier: 0, scholar: 0 });
+    expect(loaded.getState().eventHistory).toEqual(['evt_completed']);
+  });
+
+  it('户籍只剩部分记录的旧档沿用原有补救并保留已登记的阶层', () => {
+    const state = defendedTown();
+    state.resources.people = 0;
+    const snapshot = JSON.parse(JSON.stringify(serialize(state)));
+    snapshot.schemaVersion = 9;
+    snapshot.state.populationClasses = { worker: 1 };
+    const loaded = makeStoreWithState(deserialize(snapshot));
+    expect(loaded.getPopulationStatus().classes).toEqual({ farmer: 1, worker: 1, soldier: 0, scholar: 0 });
+  });
+});
+
+describe('读档后继续处理事件', () => {
+  const nextEvent: CourtEvent = {
+    id: 'evt_next_story',
+    tags: ['故事'],
+    triggers: [{ condition: 'story_chapter == 1', value: 1 }],
+    contexts: [],
+    choices: [{ text: '继续', textPlain: '继续', effects: [], removeEffects: [] }],
+    defaultTimeoutDays: 2,
+  };
+
+  function eventSave() {
+    const state = makeGameState();
+    state.mode = 'story';
+    state.lastEventDay = 20;
+    state.eventHistory = ['evt_completed'];
+    state.storyFlags = {
+      chapter: 1, unifyPath: null, unified: false,
+      powerAxis: 0, resourceAxis: 0, storyEventsTriggered: ['evt_completed'],
+      chapterStartDay: state.currentDay, ending: null,
+    };
+    state.pendingEventId = nextEvent.id;
+    state.pendingEventDayStart = 41;
+    return serialize(state);
+  }
+
+  function loadEventSave(save: ReturnType<typeof serialize>): GameStore {
+    const store = new GameStore(new EventEmitter() as unknown as IEventEmitter, undefined, { events: [nextEvent] });
+    store.replaceState(deserialize(JSON.parse(JSON.stringify(save))));
+    return store;
+  }
+
+  it('旧档遗留的已删除事件释放挂起槽，下一条剧情继续并只记一次', () => {
+    const save = eventSave();
+    save.schemaVersion = 9;
+    save.state.pendingEventId = 'evt_removed';
+    const store = loadEventSave(save);
+    expect(store.getPendingEventId()).toBeNull();
+    expect(store.getPendingEventDayStart()).toBeNull();
+    expect(store.getState().lastEventDay).toBe(20);
+    store.tickDay();
+    expect(store.getPendingEvent()?.id).toBe(nextEvent.id);
+    store.resolveEvent(0);
+    store.resolveEvent(0);
+    expect(store.getState().eventHistory).toEqual(['evt_completed', nextEvent.id]);
+    expect(store.getState().storyFlags?.storyEventsTriggered).toEqual(['evt_completed', nextEvent.id]);
+  });
+
+  it.each([undefined, 1000])('恢复已知待处理事件，缺失或不可能的起始日 %s 从存档日计时', start => {
+    const save = eventSave();
+    if (start === undefined) {
+      save.schemaVersion = 9;
+      delete save.state.pendingEventDayStart;
+    } else {
+      save.state.pendingEventDayStart = start;
+    }
+    const store = loadEventSave(save);
+    expect(store.getPendingEvent()?.id).toBe(nextEvent.id);
+    expect(store.getPendingEventDayStart()).toBe(42);
+    store.tickDay();
+    expect(store.getPendingEventId()).toBe(nextEvent.id);
+    store.tickDay();
+    expect(store.getPendingEventId()).toBeNull();
+    expect(store.getState().eventHistory).toEqual(['evt_completed', nextEvent.id]);
+  });
+
+  it('完整待处理事件从原来的触发日继续倒计时', () => {
+    const store = loadEventSave(eventSave());
+    expect(store.getPendingEventDayStart()).toBe(41);
+    store.tickDay();
+    expect(store.getPendingEventId()).toBeNull();
+    expect(store.getState().storyFlags?.storyEventsTriggered).toEqual(['evt_completed', nextEvent.id]);
+  });
+
+  it('读档重建的古迹事件仍可继续抉择', () => {
+    const save = eventSave();
+    save.state.relicSites = [{
+      id: 'r0', chainId: 'ancient_mine', name: '古矿坑', position: { x: 3, y: 4 }, stage: 0, done: false,
+    }];
+    save.state.pendingEventId = 'relic_r0_s0';
+    const store = loadEventSave(save);
+    expect(store.getPendingEvent()?.id).toBe('relic_r0_s0');
+    expect(store.getPendingEventDayStart()).toBe(41);
+    store.resolveEvent(0);
+    expect(store.getState().relicSites[0]?.stage).toBe(1);
+    expect(store.getState().eventHistory).toEqual(['evt_completed', 'relic_r0_s0']);
   });
 });
 

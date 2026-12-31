@@ -18,6 +18,9 @@
  *   - 入口函数名与 target 形参位置都从 `../modifierAggregator.ts` 的**源码签名**现读，
  *     名字表与本文件各自双向钉桩 ⇒ 有人加第 5 个入口／改签名，本门禁先红。
  *
+ * 2027-01-01：ProductionSystem 改为一次批读8键，本门禁同时检查映射、实际消费及漏项变异。
+ * 原有注册表22键、读取15键与7个待定白名单保持。
+ *
  * 与在册邻居的分工（勿重复计账）：
  *   - `data/__tests__/storyEffectsTargets.test.ts:256-274` 钉的是**数据表消费面**（四表并集 22 键／
  *     未消费 5 键）；本文件钉的是**运行时读取面**（15 有／12 无）。两面口径不同、集合也不同。
@@ -27,7 +30,9 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import * as aggregator from '../modifierAggregator';
-import { MODIFIER_TARGETS } from '../../data/resourceRegistry';
+import { MODIFIER_TARGETS, type ResourceId, type ModifierTargetKey } from '../../data/resourceRegistry';
+import { computeProductionTick } from '../productionSystem';
+import type { BuildingDef, BuildingInstance, ModifierInstance } from '../../data/schema';
 
 const SRC_ROOT = resolve(__dirname, '../..'); // src/renderer
 const AGGREGATOR_FILE = join(SRC_ROOT, 'state', 'modifierAggregator.ts');
@@ -204,12 +209,33 @@ for (const file of INDIRECT_FILES) {
   PRODUCED_KEYS.set(file, [...new Set(produced)].sort());
 }
 
+/** The production batch reader replaced repeated aggregator calls without changing target semantics. */
+const PRODUCTION_FILE = join(SRC_ROOT, 'state', 'productionSystem.ts');
+const PRODUCTION_SRC = readFileSync(PRODUCTION_FILE, 'utf8');
+function productionBatchKeys(src: string): string[] {
+  // Count the mapping only when it is actually consulted by the effect loop.
+  if (!/const outRes = TARGET_TO_OUTPUT_RES\[e\.target\]/.test(src)
+    || !/if \(outRes\)/.test(src)
+    || !/modTable: computeProductionModifiers\(modifiers\)/.test(src)
+    || !/const modTable = computeProductionModifiers\(modifiers\)/.test(src)) return [];
+  const map = /const TARGET_TO_OUTPUT_RES[^=]*=\s*\{([^}]+)\}/.exec(src)?.[1] ?? '';
+  const mapped = [...map.matchAll(/([a-z_]+)\s*:\s*['"][a-z_]+['"]/g)].map(match => match[1]!);
+  const consumesGrain = /e\.target === ['"]country_grain_consumption['"]/.test(src);
+  return [...mapped, ...(consumesGrain ? ['country_grain_consumption'] : [])].filter(isKey).sort();
+}
+const BATCH_KEYS = productionBatchKeys(PRODUCTION_SRC);
+const EXPECTED_BATCH_KEYS = [
+  'country_bronze_output', 'country_cloth_output', 'country_gold_output', 'country_grain_consumption',
+  'country_grain_output', 'country_rite_output', 'country_stone_output', 'country_wood_output',
+];
+
 /** 读取口全集（两面并集）＋逐键证据行。 */
-const READ_KEYS = new Set<string>(LITERAL_KEYS);
+const READ_KEYS = new Set<string>([...LITERAL_KEYS, ...BATCH_KEYS]);
 for (const keys of PRODUCED_KEYS.values()) for (const k of keys) READ_KEYS.add(k);
 const EVIDENCE: string[] = [
   ...CALL_SITES.map((s) => `${rel(s.file)}:${s.line} ${s.fn}(${s.arg})`),
   ...PRODUCED_SITES,
+  ...BATCH_KEYS.map(key => `state/productionSystem.ts:batch → ${key}`),
 ];
 
 const WHITELIST = [...NO_READER_WHITELIST].sort();
@@ -254,8 +280,45 @@ describe('c924-09 修饰符「上架即校验有读取口」门禁（案 B：零
     expect(
       [...INDIRECT_FILES].map(rel).sort(),
       '间接传 target 的文件集（新增即须复核其 target 生产位）',
-    ).toEqual(['state/productionSystem.ts']);
-    expect([...PRODUCED_KEYS.values()].flat().length, 'target 生产位解析出的键数').toBe(8);
+    ).toEqual([]);
+    expect([...PRODUCED_KEYS.values()].flat().length, '旧间接API映射已由生产批读取替换').toBe(0);
+    expect(BATCH_KEYS, '批读取仍精确覆盖原有8键').toEqual(EXPECTED_BATCH_KEYS);
+  });
+
+  it('批读取的映射漏项或真实读取被删仍会红', () => {
+    const dropped = PRODUCTION_SRC.replace("country_wood_output: 'wood',", '');
+    expect(dropped).not.toBe(PRODUCTION_SRC);
+    expect(productionBatchKeys(dropped)).not.toContain('country_wood_output');
+    expect(productionBatchKeys(dropped)).not.toEqual(EXPECTED_BATCH_KEYS);
+    const disconnected = PRODUCTION_SRC.replace('const outRes = TARGET_TO_OUTPUT_RES[e.target]', 'const outRes = undefined');
+    expect(disconnected).not.toBe(PRODUCTION_SRC);
+    expect(productionBatchKeys(disconnected)).toEqual([]);
+    const consumptionDropped = PRODUCTION_SRC.replace("e.target === 'country_grain_consumption'", 'false');
+    expect(productionBatchKeys(consumptionDropped)).not.toContain('country_grain_consumption');
+  });
+
+  it('原有8个批读取键各自仍影响真实产出或粮耗（含add与mul）', () => {
+    for (const target of EXPECTED_BATCH_KEYS) {
+      const consumption = target === 'country_grain_consumption';
+      const resource = (consumption ? 'grain' : target.replace(/^country_|_output$/g, '')) as ResourceId;
+      const definition: BuildingDef = {
+        id: 'gate', name: 'gate', category: '民生', tier: 1, cost: {}, constructionTime: 1,
+        output: consumption ? [] : [{ resource, perDay: 10 }], upkeep: consumption ? { grain: 10 } : {},
+        size: { width: 1, height: 1 }, assetKey: 'gate', upgradeRequires: [], badgeRules: [], description: '', descPlain: '',
+      };
+      const instance: BuildingInstance = {
+        defId: 'gate', position: { x: 0, y: 0 }, status: 'working', tier: 1, constructionProgress: 100, modifiers: [],
+      };
+      const modifier: ModifierInstance = {
+        id: 'gate', name: 'gate', category: 'economy', stackable: true, visualBadge: null,
+        remainingDays: -1, description: '', descPlain: '', effects: [
+          { target: target as ModifierTargetKey, op: 'add', value: 2 },
+          { target: target as ModifierTargetKey, op: 'mul', value: 1.5 },
+        ],
+      };
+      const result = computeProductionTick([instance], () => definition, [modifier], {}, () => 1, { resources: { grain: 100 } });
+      expect(result.deltas[resource], target).toBe(consumption ? -17 : 17);
+    }
   });
 
   it('⑤ 计数钉子：注册表 22 键 ＝ 15 有读取口 ＋ 7 白名单例外（c1001-02 五键退役）', () => {

@@ -4,13 +4,12 @@ import Phaser from 'phaser';
 import { COLORS, COLORS_HEX, FONTS, UI } from './palette';
 import { REGISTRY_KEYS, registryGet } from './registry';
 import { RESOURCE_LABEL, formatCost as materialList } from './courtFormat';
-import type { GameStore } from '../state/gameStore';
-import { STATE_EVENTS } from '../state/gameStore';
+import { GameStore, STATE_EVENTS } from '../state/gameStore';
 import { formatRate } from '../state/productionSystem';
 import type { BuildMode } from '../state/buildMode';
 import { STONE_ROAD_COST, type RoadBatchPreview } from '../state/roadPlacement';
 import { BUILDINGS } from '../data/buildings';
-import { canAfford, RESOURCE_IDS } from '../data/resourceRegistry';
+import { RESOURCE_IDS, type ResourceId } from '../data/resourceRegistry';
 import type { BuildingDef } from '../data/schema';
 import { drawDecorativePanelFrame } from './panelDecoration';
 import { bindPanelClick } from './panelClick';
@@ -30,15 +29,33 @@ import { PANEL_COLLAPSED_WIDTH } from '../render/MapRenderer';
 
 interface ButtonRow {
   def: BuildingDef;
-  materials: BuildingDef['cost'];
+  materialEntries: ReadonlyArray<readonly [ResourceId, number]>;
+  materialsValid: boolean;
+  laborCost: number;
+  formattedCost: string;
   inViewport: boolean;
   cancelPress: () => void;
   appearance?: 'locked' | 'selected' | 'available' | 'short';
+  unlockInfo?: ReturnType<GameStore['getBuildingUnlockInfo']>;
+  thumbAlpha?: number;
   bg: Phaser.GameObjects.Graphics;
   nameLabel: Phaser.GameObjects.Text;
   costLabel: Phaser.GameObjects.Text;
   zone: Phaser.GameObjects.Zone;
   thumb: Phaser.GameObjects.Image | null; // 建筑缩略图（缺贴图时 null）
+}
+
+function canAffordEntries(
+  resources: Readonly<Partial<Record<ResourceId, number>>>,
+  entries: ReadonlyArray<readonly [ResourceId, number]>,
+  valid: boolean,
+): boolean {
+  if (!valid) return false;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    if ((resources[entry[0]] ?? 0) < entry[1]) return false;
+  }
+  return true;
 }
 
 const TOOLTIP_WIDTH = 280;
@@ -59,6 +76,17 @@ export class BuildPanel {
   private bgGfx: Phaser.GameObjects.Graphics;
   private titleText: Phaser.GameObjects.Text;
   private rows: ButtonRow[] = [];
+  private visibleRows: ButtonRow[] = [];
+  private unlockRev = 0;
+  private cachedUnlockRev = -1;
+  private cachedUnlockGrade = -1;
+  private cachedUnlockPolicies?: ReadonlySet<string>;
+  private cachedUnlockDecrees?: ReadonlySet<string>;
+  private cachedUnlockBuildingsLen = -1;
+  private lastAffordResources: Readonly<Partial<Record<ResourceId, number>>> | null = null;
+  private lastAffordSelected: BuildingDef | null = null;
+  private lastAffordBlueprint = false;
+  private lastAffordLabor = -1;
   private offBuildModeChange: () => void;
 
   // v0.9 折叠/展开（用户原话「如果非要重合，加折叠展开按钮」）
@@ -119,9 +147,13 @@ export class BuildPanel {
   };
   // 分阶段：建成建筑 / 采纳国策可能解锁新建筑 → 重排显示（layout 末尾会调 refreshAffordance）。
   private onUnlock = (): void => {
+    this.unlockRev++;
+    this.lastAffordResources = null;
     if (!this.store.committingBlueprints) this.layout();
   };
   private onReplaced = (): void => {
+    this.unlockRev++;
+    this.lastAffordResources = null;
     this.hideBatchPreview();
     if (this.hoveredDef) this.hideTooltip(this.hoveredDef);
     // 读档可能换了折叠态，重排
@@ -310,6 +342,7 @@ export class BuildPanel {
       r.nameLabel.setAlpha(0);
       r.costLabel.setAlpha(0);
       r.thumb?.setAlpha(0);
+      r.thumbAlpha = undefined;
     }
     this.rowsFadeTween = this.scene.tweens.add({
       targets: this.rows.flatMap(r => (r.thumb ? [r.bg, r.nameLabel, r.costLabel, r.thumb] : [r.bg, r.nameLabel, r.costLabel])),
@@ -319,6 +352,7 @@ export class BuildPanel {
       onComplete: () => {
         this.rowsFadeTween = null;
         // The fade raises every thumbnail to opacity 1. Restore dimmed rows.
+        for (const r of this.rows) r.thumbAlpha = undefined;
         this.refreshAffordance(true);
       },
     });
@@ -333,7 +367,8 @@ export class BuildPanel {
         color: '#F5ECD7',
         fontStyle: 'bold',
       } as Phaser.Types.GameObjects.Text.TextStyle);
-      const costLabel = this.scene.add.text(0, 0, this.formatCost(def), {
+      const formattedCost = this.formatCost(def);
+      const costLabel = this.scene.add.text(0, 0, formattedCost, {
         ...FONTS.small,
         color: '#E6DCC3',
       } as Phaser.Types.GameObjects.Text.TextStyle);
@@ -359,9 +394,31 @@ export class BuildPanel {
         nameLabel.setMask(this.rowsMask);
         costLabel.setMask(this.rowsMask);
       }
-      const materials = { ...def.cost };
-      delete materials.people;
-      this.rows.push({ def, materials, inViewport: false, cancelPress, bg, nameLabel, costLabel, zone, thumb });
+      const materialEntries: [ResourceId, number][] = [];
+      let materialsValid = true;
+      for (const id of RESOURCE_IDS) {
+        if (id === 'people') continue;
+        const required = def.cost[id] ?? 0;
+        if (!Number.isFinite(required) || required < 0) {
+          materialsValid = false;
+        } else if (required > 0) {
+          materialEntries.push([id, required]);
+        }
+      }
+      this.rows.push({
+        def,
+        materialEntries,
+        materialsValid,
+        laborCost: def.cost.people ?? 0,
+        formattedCost,
+        inViewport: false,
+        cancelPress,
+        bg,
+        nameLabel,
+        costLabel,
+        zone,
+        thumb,
+      });
     }
   }
 
@@ -658,10 +715,14 @@ export class BuildPanel {
     if (this.rowsScrollY < 0) this.rowsScrollY = 0;
 
     // 行：折叠时全部隐藏，展开时按 rowsScrollY 偏移
+    this.lastAffordResources = null;
+    this.visibleRows.length = 0;
     let cursorY = rowsAreaTop - this.rowsScrollY;
     for (const row of this.rows) {
+      const info = availability.get(row.def)!;
+      row.unlockInfo = info;
       // 分阶段：前置未满足的建筑隐藏且不占位；"仅差国格"的会灰显（见 refreshAffordance）。
-      if (collapsed || availability.get(row.def)!.state === 'prereq_locked') {
+      if (collapsed || info.state === 'prereq_locked') {
         row.cancelPress();
         row.inViewport = false;
         row.bg.setVisible(false);
@@ -673,6 +734,7 @@ export class BuildPanel {
         // Completely hidden rows have no drawable background or hit area.
         // The mask and clipped hit box still handle partially visible rows.
         row.inViewport = cursorY + rowH > rowsAreaTop && cursorY < rowsAreaBottom;
+        if (row.inViewport) this.visibleRows.push(row);
         const ICON = 34;
         const textX = row.thumb ? x + 12 + ICON + 6 : x + 16;
         if (row.thumb) {
@@ -716,7 +778,14 @@ export class BuildPanel {
       }
     }
 
-    if (!collapsed) this.refreshAffordance(true, availability);
+    if (!collapsed) {
+      this.cachedUnlockRev = this.unlockRev;
+      this.cachedUnlockGrade = this.store.getGrade();
+      this.cachedUnlockPolicies = this.store.getAdoptedPolicyIds();
+      this.cachedUnlockDecrees = this.store.getCompletedDecreeIdSet();
+      this.cachedUnlockBuildingsLen = this.store.getBuildings().length;
+      this.refreshAffordance(true, availability);
+    }
   }
 
   private onRowClick(def: BuildingDef): void {
@@ -837,18 +906,62 @@ export class BuildPanel {
     const selected = this.buildMode.getSelected();
     const blueprint = this.buildMode.isBlueprint();
     const labor = this.store.getIdleLabor();
-    const unlock = availability ? (def: BuildingDef) => availability.get(def)! : this.store.getBuildingUnlockSnapshot();
-    for (const row of this.rows) {
+
+    let unlock: ((def: BuildingDef) => ReturnType<GameStore['getBuildingUnlockInfo']>) | null = null;
+    if (availability) {
+      unlock = (def: BuildingDef) => availability.get(def)!;
+    } else {
+      const storeUntampered =
+        this.store.getBuildingUnlockInfo === GameStore.prototype.getBuildingUnlockInfo
+        && this.store.getBuildingUnlockSnapshot === GameStore.prototype.getBuildingUnlockSnapshot;
+      const grade = storeUntampered ? this.store.getGrade() : -1;
+      const policies = storeUntampered ? this.store.getAdoptedPolicyIds() : undefined;
+      const decrees = storeUntampered ? this.store.getCompletedDecreeIdSet() : undefined;
+      const buildingsLen = storeUntampered ? this.store.getBuildings().length : -1;
+      const cacheHit =
+        storeUntampered
+        && this.cachedUnlockRev === this.unlockRev
+        && this.cachedUnlockGrade === grade
+        && this.cachedUnlockPolicies === policies
+        && this.cachedUnlockDecrees === decrees
+        && this.cachedUnlockBuildingsLen === buildingsLen;
+      if (!cacheHit) {
+        unlock = this.store.getBuildingUnlockSnapshot();
+        if (storeUntampered) {
+          this.cachedUnlockRev = this.unlockRev;
+          this.cachedUnlockGrade = grade;
+          this.cachedUnlockPolicies = policies;
+          this.cachedUnlockDecrees = decrees;
+          this.cachedUnlockBuildingsLen = buildingsLen;
+        }
+      }
+    }
+
+    if (
+      !reposition
+      && !availability
+      && unlock === null
+      && this.lastAffordResources === resources
+      && this.lastAffordSelected === selected
+      && this.lastAffordBlueprint === blueprint
+      && this.lastAffordLabor === labor
+    ) {
+      return;
+    }
+
+    const rows = this.visibleRows;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]!;
       if (!row.inViewport) continue;
-      const info = unlock(row.def);
+      const info = unlock ? (row.unlockInfo = unlock(row.def)) : row.unlockInfo!;
       // 前置未满足：已在 layout 隐藏，跳过。
       if (info.state === 'prereq_locked') continue;
       // 仅差国格：灰显 + 显示"需晋X"，不可建（让玩家明白国策已生效、还差国格）。
       if (info.state === 'grade_locked') {
         if (row.costLabel.text !== info.reason) row.costLabel.setText(info.reason);
         if (row.appearance !== 'locked') {
-          row.nameLabel.setColor(COLORS_HEX.LACQUER_MUTED);
-          row.costLabel.setColor('#C9A84C');
+          if (row.nameLabel.style?.color !== COLORS_HEX.LACQUER_MUTED) row.nameLabel.setColor(COLORS_HEX.LACQUER_MUTED);
+          if (row.costLabel.style?.color !== '#C9A84C') row.costLabel.setColor('#C9A84C');
           row.appearance = 'locked';
         } else if (!reposition) continue;
         row.bg.clear();
@@ -856,19 +969,24 @@ export class BuildPanel {
         row.bg.fillRect(row.zone.x, row.zone.y, row.zone.width, row.zone.height);
         row.bg.lineStyle(1, COLORS.GOLD_DIM, 0.5);
         row.bg.strokeRect(row.zone.x, row.zone.y, row.zone.width, row.zone.height);
-        if (row.thumb) row.thumb.setAlpha(0.3);
+        if (row.thumb && row.thumbAlpha !== 0.3) {
+          row.thumb.setAlpha(0.3);
+          row.thumbAlpha = 0.3;
+        }
         continue;
       }
       // 占用制：可建 = 材料(除民)够 且 闲置劳力 ≥ 该建筑占用数。
-      const affordable = blueprint || (labor >= (row.def.cost.people ?? 0) && canAfford(resources, row.materials));
+      const affordable = blueprint || (labor >= row.laborCost && canAffordEntries(resources, row.materialEntries, row.materialsValid));
       const isSelected = selected === row.def;
       const appearance = isSelected ? 'selected' : affordable ? 'available' : 'short';
       // Phaser re-rasterizes a label even when setColor receives the same value.
       // Scrolling only needs new geometry, not new text textures.
       if (row.appearance !== appearance) {
-        row.nameLabel.setColor(isSelected ? '#1A1410' : (affordable ? '#F5ECD7' : '#E6DCC3'));
-        row.costLabel.setColor(isSelected ? '#1A1410' : (affordable ? '#E6DCC3' : COLORS_HEX.LACQUER_MUTED));
-        if (row.appearance === 'locked') row.costLabel.setText(this.formatCost(row.def));
+        const nameColor = isSelected ? '#1A1410' : (affordable ? '#F5ECD7' : '#E6DCC3');
+        const costColor = isSelected ? '#1A1410' : (affordable ? '#E6DCC3' : COLORS_HEX.LACQUER_MUTED);
+        if (row.nameLabel.style?.color !== nameColor) row.nameLabel.setColor(nameColor);
+        if (row.costLabel.style?.color !== costColor) row.costLabel.setColor(costColor);
+        if (row.appearance === 'locked' && row.costLabel.text !== row.formattedCost) row.costLabel.setText(row.formattedCost);
         row.appearance = appearance;
       } else if (!reposition) continue;
       row.bg.clear();
@@ -878,8 +996,18 @@ export class BuildPanel {
       row.bg.fillRect(row.zone.x, row.zone.y, row.zone.width, row.zone.height);
       row.bg.lineStyle(1, isSelected ? COLORS.GOLD : COLORS.GOLD_DIM, 1);
       row.bg.strokeRect(row.zone.x, row.zone.y, row.zone.width, row.zone.height);
-      if (row.thumb) row.thumb.setAlpha(isSelected || affordable ? 1 : 0.45); // 买不起的图标变暗
+      if (row.thumb) {
+        const nextAlpha = isSelected || affordable ? 1 : 0.45;
+        if (row.thumbAlpha !== nextAlpha) {
+          row.thumb.setAlpha(nextAlpha); // 买不起的图标变暗
+          row.thumbAlpha = nextAlpha;
+        }
+      }
     }
+    this.lastAffordResources = Object.isFrozen(resources) ? resources : null;
+    this.lastAffordSelected = selected;
+    this.lastAffordBlueprint = blueprint;
+    this.lastAffordLabor = labor;
   }
 
   destroy(): void {

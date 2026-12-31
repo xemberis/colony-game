@@ -71,6 +71,13 @@ export class MegaProjectPanel {
   private isOpen = false;
   private holdsPause = false;
   private destroyed = false;
+  private lastSw = -1;
+  private lastSh = -1;
+  private lastCardCount = -1;
+  private lastDataKey = '';
+  private lastProgsRef?: readonly unknown[];
+  private lastProgsLen = -1;
+  private lastPrereqMask = -1;
   private static readonly PAUSE_HOLDER = 'megaProject';
 
   private onRefresh = (): void => { if (this.isOpen) this.layout(); };
@@ -145,9 +152,13 @@ export class MegaProjectPanel {
     return `无法兴建「${def.name}」`;
   }
 
-  private hasPrereq(def: MegaProjectDef): boolean {
+  private hasPrereq(def: MegaProjectDef, buildings = this.store.getBuildings()): boolean {
     if (!def.prerequisiteBuilding) return true;
-    return this.store.getBuildings().some(b => b.defId === def.prerequisiteBuilding && b.status !== 'blueprint');
+    for (let i = 0; i < buildings.length; i++) {
+      const b = buildings[i]!;
+      if (b.defId === def.prerequisiteBuilding && b.status !== 'blueprint') return true;
+    }
+    return false;
   }
 
   toggle(): void { this.isOpen ? this.close() : this.open(); }
@@ -170,37 +181,82 @@ export class MegaProjectPanel {
     if (!this.isOpen) return;
     const sw = this.scene.scale.width;
     const sh = this.scene.scale.height;
-    const panelH = 80 + this.cards.length * (CARD_H + CARD_GAP);
+    const cardCount = this.cards.length;
+    const panelH = 80 + cardCount * (CARD_H + CARD_GAP);
     const px = Math.floor((sw - PANEL_W) / 2);
     const py = Math.floor((sh - panelH) / 2);
 
-    this.overlay.clear();
-    this.overlay.fillStyle(COLORS.BG_INK, 0.6);
-    this.overlay.fillRect(0, 0, sw, sh);
-    this.overlayZone.setPosition(0, 0).setSize(sw, sh);
+    const geomChanged = sw !== this.lastSw || sh !== this.lastSh || cardCount !== this.lastCardCount;
+    if (geomChanged) {
+      this.lastSw = sw;
+      this.lastSh = sh;
+      this.lastCardCount = cardCount;
+      this.lastDataKey = '';
+      this.lastProgsRef = undefined;
+      this.overlay.clear();
+      this.overlay.fillStyle(COLORS.BG_INK, 0.6);
+      this.overlay.fillRect(0, 0, sw, sh);
+      this.overlayZone.setPosition(0, 0).setSize(sw, sh);
 
-    this.panelBg.clear();
-    drawDecorativePanelFrame(this.panelBg, px, py, PANEL_W, panelH, 'left');
-    this.titleText.setPosition(px + 24, py + 20);
-    const closeX = px + PANEL_W - 44; const closeY = py + 16;
-    this.closeBg.clear();
-    this.closeBg.fillStyle(COLORS.CINNABAR, 0.85);
-    this.closeBg.fillRect(closeX, closeY, 32, 32);
-    this.closeText.setPosition(closeX + 16, closeY + 16);
-    this.closeZone.setPosition(closeX, closeY).setSize(32, 32);
+      this.panelBg.clear();
+      drawDecorativePanelFrame(this.panelBg, px, py, PANEL_W, panelH, 'left');
+      this.titleText.setPosition(px + 24, py + 20);
+      const closeX = px + PANEL_W - 44; const closeY = py + 16;
+      this.closeBg.clear();
+      this.closeBg.fillStyle(COLORS.CINNABAR, 0.85);
+      this.closeBg.fillRect(closeX, closeY, 32, 32);
+      this.closeText.setPosition(closeX + 16, closeY + 16);
+      this.closeZone.setPosition(closeX, closeY).setSize(32, 32);
+    }
 
     const progs = this.store.getMegaProjects();
+    const buildings = this.store.getBuildings();
+    let prereqMask = 0;
+    for (let i = 0; i < cardCount; i++) {
+      if (this.hasPrereq(this.cards[i]!.def, buildings)) prereqMask |= (1 << i);
+    }
+    if (
+      !geomChanged
+      && progs.length === 0
+      && this.lastProgsRef === progs
+      && this.lastProgsLen === 0
+      && this.lastPrereqMask === prereqMask
+    ) {
+      return;
+    }
+    this.lastProgsRef = progs;
+    this.lastProgsLen = progs.length;
+    this.lastPrereqMask = prereqMask;
+
+    let dataKey = '';
+    for (let i = 0; i < cardCount; i++) {
+      const def = this.cards[i]!.def;
+      const prog = progs.length > 0 ? progs.find(p => p.projectId === def.id) : undefined;
+      dataKey += prog
+        ? `${def.id}:${prog.completed ? 1 : 0}:${prog.currentPhase}:${prog.daysRemaining}|`
+        : `${def.id}:0:${(prereqMask & (1 << i)) ? 1 : 0}|`;
+    }
+    if (dataKey === this.lastDataKey) return;
+    this.lastDataKey = dataKey;
+
     let cy = py + 64;
     for (const card of this.cards) {
-      this.layoutCard(card, px + 20, cy, PANEL_W - 40, progs);
+      this.layoutCard(card, px + 20, cy, PANEL_W - 40, progs, buildings);
       cy += CARD_H + CARD_GAP;
     }
   }
 
-  private layoutCard(card: ProjectCard, x: number, y: number, w: number, progs: readonly { projectId: string; currentPhase: number; daysRemaining: number; completed: boolean }[]): void {
+  private layoutCard(
+    card: ProjectCard,
+    x: number,
+    y: number,
+    w: number,
+    progs: readonly { projectId: string; currentPhase: number; daysRemaining: number; completed: boolean }[],
+    buildings: ReturnType<GameStore['getBuildings']>,
+  ): void {
     const def = card.def;
-    const prog = progs.find(p => p.projectId === def.id);
-    const hasPrereq = this.hasPrereq(def);
+    const prog = progs.length > 0 ? progs.find(p => p.projectId === def.id) : undefined;
+    const hasPrereq = this.hasPrereq(def, buildings);
 
     card.bg.clear();
     card.bg.fillStyle(COLORS.PAPER_DIM, 0.85);

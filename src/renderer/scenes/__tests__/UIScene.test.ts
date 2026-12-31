@@ -17,6 +17,10 @@ import { GameStore, STATE_EVENTS } from '../../state/gameStore';
 import type { IEventEmitter } from '../../state/gameStore';
 import type { WorldMap } from '../../data/mapSchema';
 import { BuildMode } from '../../state/buildMode';
+import { chapterAt } from '../../data/storyChapters';
+import { deserialize, serialize } from '../../state/saveLoad';
+import { SPEED_MS_PER_DAY, TimeSystem } from '../../state/timeSystem';
+import { loadBestScore, ScoreCardPanel } from '../../ui/ScoreCardPanel';
 
 const { registryStore, shutdownHandlers } = sceneClassMock;
 
@@ -44,6 +48,67 @@ describe('UIScene 面板注册/销毁钉桩', () => {
   beforeEach(() => {
     registryStore.clear();
     shutdownHandlers.length = 0;
+  });
+
+  it.each([1, 2])('同日登顶与公天下结局只记录完整的 3308 分（单帧推进 %i 日）', frameDays => {
+    const store = makeStore();
+    store.startStoryMode();
+    const goal = chapterAt(7).advanceGoal;
+    if (goal?.kind !== 'story_events') throw new Error('终章缺少故事事件目标');
+    const { eventIds } = goal;
+    if (!eventIds?.length) throw new Error('终章故事事件目标至少需要一个事件编号');
+    store.replaceState({
+      ...store.getState(), rngSeed: 7, currentDay: 119, grade: 4, gradeReached: 4,
+      paused: false, speed: 1,
+      completedDecreeIds: ['decree_cast_ding'],
+      resources: { ...store.getState().resources, people: 400, gold: 2500, rite: 100, grain: 2500 },
+      populationClasses: { farmer: 400, worker: 0, soldier: 0, scholar: 0 },
+      storyFlags: {
+        ...store.getStoryFlags()!, chapter: 7, chapterStartDay: 0, unified: true,
+        powerAxis: 90, resourceAxis: 90, storyEventsTriggered: [...eventIds],
+      },
+    });
+    const scene = new UIScene();
+    // Exercise the real callbacks with only the score card attached to the scene stub.
+    const ui = scene as unknown as {
+      scoreCardPanel: ScoreCardPanel;
+      onTianxia: () => void;
+      onStoryEnding: (payload: { ending: string }) => void;
+    };
+    const panel = new ScoreCardPanel(scene, store);
+    const totalText = vi.mocked(scene.add.text).mock.results[2]!.value!;
+    ui.scoreCardPanel = panel;
+    store.on(STATE_EVENTS.TIANXIA_ACKNOWLEDGED, ui.onTianxia);
+    store.on(STATE_EVENTS.STORY_ENDING, ui.onStoryEnding);
+    const records = new Map<string, string>();
+    const storeBest = vi.fn((key: string, data: string) => records.set(key, data));
+    vi.stubGlobal('window', { localStorage: { getItem: (key: string) => records.get(key) ?? null, setItem: storeBest } });
+    const endings = vi.fn();
+    store.on(STATE_EVENTS.STORY_ENDING, endings);
+    try {
+      new TimeSystem(store).update(SPEED_MS_PER_DAY[1] * frameDays);
+      expect(store.getCurrentDay()).toBe(119 + frameDays);
+      expect(panel.isVisible()).toBe(true);
+      expect(totalText.setText).toHaveBeenNthCalledWith(1, '总分　3308');
+      expect(JSON.parse(storeBest.mock.calls[0]![1])).toEqual({ total: 3308, day: 120 });
+      expect(storeBest.mock.calls.filter(([, bytes]) => JSON.parse(bytes).day === 120)).toHaveLength(1);
+      expect(endings).toHaveBeenCalledExactlyOnceWith({ ending: 'gong' });
+
+      panel.close();
+      const best = loadBestScore();
+      const writes = storeBest.mock.calls.length;
+      store.replaceState(deserialize(serialize(store.getState())));
+      store.tickDay();
+      expect(panel.isVisible()).toBe(false);
+      expect(endings).toHaveBeenCalledOnce();
+      expect(storeBest).toHaveBeenCalledTimes(writes);
+      expect(loadBestScore()).toEqual(best);
+    } finally {
+      store.off(STATE_EVENTS.TIANXIA_ACKNOWLEDGED, ui.onTianxia);
+      store.off(STATE_EVENTS.STORY_ENDING, ui.onStoryEnding);
+      panel.destroy();
+      vi.unstubAllGlobals();
+    }
   });
 
   it('create：全套面板/管理器注册进 registry（策略树/军务/典册/邦交/人口/供需/升格/记分牌/设置/存读档/史官/toast/音频）', () => {

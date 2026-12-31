@@ -4,6 +4,7 @@ import { GameStore, STATE_EVENTS, type IEventEmitter } from '../gameStore';
 import type { ProductionTickResult } from '../productionSystem';
 import { computeProductionTick, applyDeltasToBag, computeDailyRates, formatRate } from '../productionSystem';
 import type { BuildingDef, BuildingInstance, ModifierInstance } from '../../data/schema';
+import { getBuildingDef } from '../../data/buildingRegistry';
 import type { ResourceId } from '../../data/resourceRegistry';
 
 function def(
@@ -457,4 +458,101 @@ it('GameStore.tickDay gates actual workshop output against live stock', () => {
   expect(results[1]!.buildingDetails[0]!.inputSupplyRatio).toBe(0.5);
   expect(results[1]!.buildingDetails[0]!.actualConsumption.hemp).toBe(1);
   expect(store.getState().resources.hemp).toBe(0);
+});
+
+it('GameStore.getDailyRates and getHousingUpgradeSummary cache stably and invalidate on mutations', () => {
+  const store = new GameStore(new EventEmitter() as unknown as IEventEmitter, {
+    worldMap: {
+      width: 12,
+      height: 12,
+      seed: 1,
+      resourceNodes: [],
+      tiles: Array.from({ length: 144 }, () => ({ terrain: 'plain' as const, buildable: true })),
+    },
+    buildings: [
+      { defId: 'bld_house', position: { x: 2, y: 2 }, status: 'working', tier: 1, constructionProgress: 100, modifiers: [] },
+      { defId: 'bld_loom_house', position: { x: 6, y: 2 }, status: 'working', tier: 1, constructionProgress: 100, modifiers: [] },
+    ],
+    resources: { hemp: 0, grain: 100, wood: 200, stone: 200, gold: 200, people: 40 },
+  });
+  // Stable cache hit on unchanged state
+  const r1 = store.getDailyRates();
+  const r2 = store.getDailyRates();
+  expect(r2).toBe(r1);
+  expect(r1.cloth?.produced ?? 0).toBe(0);
+
+  const h1 = store.getHousingUpgradeSummary();
+  const h2 = store.getHousingUpgradeSummary();
+  expect(h2).toBe(h1);
+  expect(h1.candidates).toBe(1);
+
+  // Resource mutation invalidates both caches immediately
+  store.addResource('hemp', 10);
+  const r3 = store.getDailyRates();
+  expect(r3).not.toBe(r1);
+  expect(r3.cloth!.produced).toBeGreaterThan(0);
+
+  store.addResource('wood', 10);
+  const h3 = store.getHousingUpgradeSummary();
+  expect(h3).not.toBe(h1);
+
+  // Modifier mutation invalidates dailyRates immediately
+  const beforeMod = store.getDailyRates().cloth!.produced;
+  store.addModifier({
+    id: 'test_cloth_boost',
+    name: '织坊增产',
+    category: 'economy',
+    stackable: false,
+    effects: [{ target: 'country_cloth_output', op: 'mul', value: 1.5 }],
+    visualBadge: null,
+    remainingDays: 5,
+    description: '测试增产',
+    descPlain: '测试增产',
+  });
+  const afterMod = store.getDailyRates();
+  expect(afterMod).not.toBe(r3);
+  expect(afterMod.cloth!.produced).toBeGreaterThan(beforeMod);
+
+  // Road placement invalidates both caches immediately
+  const beforeRoadRates = store.getDailyRates();
+  const beforeRoadHousing = store.getHousingUpgradeSummary();
+  const roadRes = store.placeRoadBatch([{ x: 4, y: 2 }], 1);
+  expect(roadRes.ok).toBe(true);
+  expect(store.getDailyRates()).not.toBe(beforeRoadRates);
+  expect(store.getHousingUpgradeSummary()).not.toBe(beforeRoadHousing);
+
+  // National labor / housingCap / classOccupation caches invalidate immediately on building placement/removal
+  const beforeLabor = store.getEmployedLabor();
+  const beforeCap = store.getHousingCap();
+  const beforeOcc = store.getClassOccupation();
+  expect(store.getEmployedLabor()).toBe(beforeLabor);
+  expect(store.getHousingCap()).toBe(beforeCap);
+  expect(store.getClassOccupation()).toEqual(beforeOcc);
+
+  const houseDef = getBuildingDef('bld_house')!;
+  const placed = store.placeBuilding(houseDef, 8, 6, { width: 12, height: 12 });
+  expect(placed.ok).toBe(true);
+  expect(store.getHousingCap()).toBeGreaterThanOrEqual(beforeCap);
+  const blds = store.getBuildings();
+  const newHouse = blds[blds.length - 1]!;
+  expect(store.removeBuilding(newHouse)).toBe(true);
+  expect(store.getHousingCap()).toBe(beforeCap);
+  expect(store.getEmployedLabor()).toBe(beforeLabor);
+
+  // hasWorkingBuilding / getClassNeedsGaps / getActiveClassNeedsSnapshot invalidate on building & resource changes
+  const houseAgain = store.placeBuilding(houseDef, 8, 6, { width: 12, height: 12 });
+  expect(houseAgain.ok).toBe(true);
+  for (let d = 0; d < 10 && !store.hasWorkingBuilding('bld_house'); d++) store.tickDay();
+  expect(store.hasWorkingBuilding('bld_house')).toBe(true);
+  expect(store.getClassNeedsGaps().farmer).not.toContain('安居');
+  expect(store.getActiveClassNeedsSnapshot().farmer.unmet).not.toContain('安居');
+
+  // Crossing grain >= 1 <-> < 1 invalidates classNeeds caches immediately
+  const curGrain = store.getResources().grain ?? 0;
+  if (curGrain > 0) store.addResource('grain', -curGrain);
+  expect(store.getClassNeedsGaps().farmer).toContain('足食');
+  expect(store.getActiveClassNeedsSnapshot().farmer.unmet).toContain('足食');
+  store.addResource('grain', 5);
+  expect(store.getClassNeedsGaps().farmer).not.toContain('足食');
+  expect(store.getActiveClassNeedsSnapshot().farmer.unmet).not.toContain('足食');
 });

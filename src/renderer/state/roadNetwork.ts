@@ -21,26 +21,6 @@ export interface RoadNetworkResult {
 }
 const HUBS = new Set(['bld_granary', 'bld_market', 'bld_palace']);
 
-function adjacentRoads(map: Readonly<WorldMap>, building: BuildingInstance): number[] {
-  const def = getBuildingDef(building.defId);
-  if (!def) return [];
-  const out: number[] = [];
-  const { x, y } = building.position;
-  const add = (tx: number, ty: number): void => {
-    if (tx < 0 || tx >= map.width || ty < 0 || ty >= map.height) return;
-    const tile = ty * map.width + tx;
-    const road = map.roads?.[tile];
-    if (road === 1 || road === 2) out.push(tile);
-  };
-  for (let dx = 0; dx < def.size.width; dx++) {
-    add(x + dx, y - 1); add(x + dx, y + def.size.height);
-  }
-  for (let dy = 0; dy < def.size.height; dy++) {
-    add(x - 1, y + dy); add(x + def.size.width, y + dy);
-  }
-  return out;
-}
-
 /** 只读已有距离场，选址时不为每个候选格重新寻路。适用于不会新增路网枢纽的建筑。 */
 export function roadAccessAt(
   map: Readonly<WorldMap>, network: Pick<RoadNetworkResult, 'hasRoads' | 'distances'>,
@@ -48,10 +28,69 @@ export function roadAccessAt(
 ): BuildingLogistics {
   if (!network.hasRoads) return { distance: null, logisticsFactor: 1, roadStatus: 'unrestricted' };
   const floor = storyMode ? .8 : .65;
-  const edges = adjacentRoads(map, building);
-  const distance = edges.reduce((best, i) => Math.min(best, network.distances[i]!), Infinity);
+  const def = getBuildingDef(building.defId);
+  let hasAdj = false;
+  let distance = Infinity;
+  if (def && map.roads) {
+    const roads = map.roads;
+    const dists = network.distances;
+    const width = map.width;
+    const height = map.height;
+    const { x, y } = building.position;
+    const bw = def.size.width;
+    const bh = def.size.height;
+    const topY = y - 1;
+    const botY = y + bh;
+    for (let dx = 0; dx < bw; dx++) {
+      const tx = x + dx;
+      if (tx < 0 || tx >= width) continue;
+      if (topY >= 0 && topY < height) {
+        const idx = topY * width + tx;
+        const r = roads[idx];
+        if (r === 1 || r === 2) {
+          hasAdj = true;
+          const d = dists[idx]!;
+          if (d < distance) distance = d;
+        }
+      }
+      if (botY >= 0 && botY < height) {
+        const idx = botY * width + tx;
+        const r = roads[idx];
+        if (r === 1 || r === 2) {
+          hasAdj = true;
+          const d = dists[idx]!;
+          if (d < distance) distance = d;
+        }
+      }
+    }
+    const leftX = x - 1;
+    const rightX = x + bw;
+    for (let dy = 0; dy < bh; dy++) {
+      const ty = y + dy;
+      if (ty < 0 || ty >= height) continue;
+      const rowOff = ty * width;
+      if (leftX >= 0 && leftX < width) {
+        const idx = rowOff + leftX;
+        const r = roads[idx];
+        if (r === 1 || r === 2) {
+          hasAdj = true;
+          const d = dists[idx]!;
+          if (d < distance) distance = d;
+        }
+      }
+      if (rightX >= 0 && rightX < width) {
+        const idx = rowOff + rightX;
+        const r = roads[idx];
+        if (r === 1 || r === 2) {
+          hasAdj = true;
+          const d = dists[idx]!;
+          if (d < distance) distance = d;
+        }
+      }
+    }
+  }
   if (!Number.isFinite(distance)) return { distance: null, logisticsFactor: floor,
-    roadStatus: edges.length ? 'isolated' : 'disconnected' };
+    roadStatus: hasAdj ? 'isolated' : 'disconnected' };
   if (distance <= 18 + 1e-9) return { distance, logisticsFactor: 1, roadStatus: 'near' };
   if (distance <= 30 + 1e-9) return { distance, logisticsFactor: .85, roadStatus: 'distant' };
   return { distance, logisticsFactor: floor, roadStatus: 'remote' };
@@ -79,66 +118,120 @@ export function computeRoadNetwork(
   serviceSources?: ReadonlySet<string>,
 ): RoadNetworkResult {
   const { width, height } = worldMap;
-  const roads = worldMap.roads ?? [];
-  const distances = new Float64Array(width * height).fill(Infinity);
-  const valid = (x: number, y: number): boolean => x >= 0 && y >= 0 && x < width && y < height;
-  const isRoad = (i: number): boolean => roads[i] === 1 || roads[i] === 2;
-  // Residential service ranges count tiles; freight gets a stone-road discount.
-  const weight = (i: number): number => !serviceSources && roads[i] === 2 ? .65 : 1;
-  const hasRoads = roads.some((r, i) => i < distances.length && (r === 1 || r === 2));
+  const cellCount = width * height;
+  const roads = worldMap.roads;
+  const distances = new Float64Array(cellCount).fill(Infinity);
+  let hasRoads = false;
+  if (roads) {
+    const limit = Math.min(roads.length, cellCount);
+    for (let i = 0; i < limit; i++) {
+      const r = roads[i];
+      if (r === 1 || r === 2) { hasRoads = true; break; }
+    }
+  }
   const field = { distances, hasRoads };
-  const finish = (): RoadNetworkResult => ({
-    ...field, buildings: buildings.map(b => roadAccessAt(worldMap, field, b, storyMode)),
-  });
-  if (!hasRoads) return finish();
+  const finish = (): RoadNetworkResult => {
+    const out: BuildingLogistics[] = new Array(buildings.length);
+    for (let i = 0; i < buildings.length; i++) out[i] = roadAccessAt(worldMap, field, buildings[i]!, storyMode);
+    return { ...field, buildings: out };
+  };
+  if (!hasRoads || !roads) return finish();
 
-  // Binary min heap keeps a full 200×200 network bounded by O(R log R).
-  const heap: { tile: number; distance: number }[] = [];
+  // Residential service ranges count tiles; freight gets a stone-road discount.
+  const stoneWeight = !serviceSources ? .65 : 1;
+  // Flat primitive binary min-heap avoids per-edge object allocation in O(R log R).
+  const heapTile: number[] = [];
+  const heapDist: number[] = [];
+  let heapLen = 0;
   const push = (tile: number, distance: number): void => {
     if (distance >= distances[tile]!) return;
     distances[tile] = distance;
-    let i = heap.length;
-    heap.push({ tile, distance });
+    let i = heapLen++;
     while (i > 0) {
       const p = (i - 1) >> 1;
-      if (heap[p]!.distance <= distance) break;
-      heap[i] = heap[p]!; i = p;
+      if (heapDist[p]! <= distance) break;
+      heapTile[i] = heapTile[p]!;
+      heapDist[i] = heapDist[p]!;
+      i = p;
     }
-    heap[i] = { tile, distance };
+    heapTile[i] = tile;
+    heapDist[i] = distance;
   };
-  const hubs = buildings.filter(b => b.status === 'working' && (serviceSources ?? HUBS).has(b.defId));
-  if (hubs.length) {
-    for (const hub of hubs) for (const i of adjacentRoads(worldMap, hub)) push(i, weight(i));
-  } else if (!serviceSources) {
-    const { x, y } = getSettlementAnchor(worldMap);
-    for (const [dx, dy] of [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]]) {
-      const tx = x + dx!, ty = y + dy!;
-      if (valid(tx, ty)) {
-        const i = ty * width + tx;
-        if (isRoad(i)) push(i, weight(i));
-      }
+  const trySeed = (tx: number, ty: number): void => {
+    if (tx < 0 || tx >= width || ty < 0 || ty >= height) return;
+    const idx = ty * width + tx;
+    const r = roads[idx];
+    if (r === 1 || r === 2) push(idx, r === 2 ? stoneWeight : 1);
+  };
+  const sourceSet = serviceSources ?? HUBS;
+  let foundHub = false;
+  for (let bIdx = 0; bIdx < buildings.length; bIdx++) {
+    const b = buildings[bIdx]!;
+    if (b.status !== 'working' || !sourceSet.has(b.defId)) continue;
+    foundHub = true;
+    const def = getBuildingDef(b.defId);
+    if (!def) continue;
+    const { x, y } = b.position;
+    const bw = def.size.width;
+    const bh = def.size.height;
+    for (let dx = 0; dx < bw; dx++) {
+      trySeed(x + dx, y - 1);
+      trySeed(x + dx, y + bh);
+    }
+    for (let dy = 0; dy < bh; dy++) {
+      trySeed(x - 1, y + dy);
+      trySeed(x + bw, y + dy);
     }
   }
-  while (heap.length) {
-    const head = heap[0]!;
-    const tail = heap.pop()!;
-    if (heap.length) {
+  if (!foundHub && !serviceSources) {
+    const { x, y } = getSettlementAnchor(worldMap);
+    trySeed(x, y);
+    trySeed(x - 1, y);
+    trySeed(x + 1, y);
+    trySeed(x, y - 1);
+    trySeed(x, y + 1);
+  }
+  while (heapLen > 0) {
+    const headTile = heapTile[0]!;
+    const headDist = heapDist[0]!;
+    heapLen--;
+    if (heapLen > 0) {
+      const tailTile = heapTile[heapLen]!;
+      const tailDist = heapDist[heapLen]!;
       let i = 0;
-      while (i * 2 + 1 < heap.length) {
-        let c = i * 2 + 1;
-        if (c + 1 < heap.length && heap[c + 1]!.distance < heap[c]!.distance) c++;
-        if (heap[c]!.distance >= tail.distance) break;
-        heap[i] = heap[c]!; i = c;
+      while (true) {
+        let c = (i << 1) + 1;
+        if (c >= heapLen) break;
+        if (c + 1 < heapLen && heapDist[c + 1]! < heapDist[c]!) c++;
+        if (heapDist[c]! >= tailDist) break;
+        heapTile[i] = heapTile[c]!;
+        heapDist[i] = heapDist[c]!;
+        i = c;
       }
-      heap[i] = tail;
+      heapTile[i] = tailTile;
+      heapDist[i] = tailDist;
     }
-    if (head.distance !== distances[head.tile]) continue;
-    const x = head.tile % width, y = Math.floor(head.tile / width);
-    for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
-      const tx = x + dx!, ty = y + dy!;
-      if (!valid(tx, ty)) continue;
-      const i = ty * width + tx;
-      if (isRoad(i)) push(i, head.distance + weight(i));
+    if (headDist !== distances[headTile]) continue;
+    const x = headTile % width;
+    if (x > 0) {
+      const nb = headTile - 1;
+      const r = roads[nb];
+      if (r === 1 || r === 2) push(nb, headDist + (r === 2 ? stoneWeight : 1));
+    }
+    if (x + 1 < width) {
+      const nb = headTile + 1;
+      const r = roads[nb];
+      if (r === 1 || r === 2) push(nb, headDist + (r === 2 ? stoneWeight : 1));
+    }
+    if (headTile >= width) {
+      const nb = headTile - width;
+      const r = roads[nb];
+      if (r === 1 || r === 2) push(nb, headDist + (r === 2 ? stoneWeight : 1));
+    }
+    if (headTile + width < cellCount) {
+      const nb = headTile + width;
+      const r = roads[nb];
+      if (r === 1 || r === 2) push(nb, headDist + (r === 2 ? stoneWeight : 1));
     }
   }
   return finish();

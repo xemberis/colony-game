@@ -83,16 +83,40 @@ export interface ClassConsumptionResult {
   totalGold: number;
 }
 
+const FARMER_C = CLASS_CONSUMPTION.farmer;
+const WORKER_C = CLASS_CONSUMPTION.worker;
+const SOLDIER_C = CLASS_CONSUMPTION.soldier;
+const SCHOLAR_C = CLASS_CONSUMPTION.scholar;
+
 export function computeClassConsumption(pop: PopulationClasses): ClassConsumptionResult {
   let totalGrain = 0, totalCloth = 0, totalBronze = 0, totalGold = 0;
-  for (const cls of ['farmer', 'worker', 'soldier', 'scholar'] as PopulationClass[]) {
-    const count = pop[cls];
-    if (count <= 0) continue;
-    const c = CLASS_CONSUMPTION[cls];
-    totalGrain += count * c.grain;
-    totalCloth += count * (c.cloth ?? 0);
-    totalBronze += count * (c.bronze ?? 0);
-    totalGold += count * (c.gold ?? 0);
+  const farmer = pop.farmer;
+  if (farmer > 0) {
+    totalGrain += farmer * FARMER_C.grain;
+    totalCloth += farmer * (FARMER_C.cloth ?? 0);
+    totalBronze += farmer * (FARMER_C.bronze ?? 0);
+    totalGold += farmer * (FARMER_C.gold ?? 0);
+  }
+  const worker = pop.worker;
+  if (worker > 0) {
+    totalGrain += worker * WORKER_C.grain;
+    totalCloth += worker * (WORKER_C.cloth ?? 0);
+    totalBronze += worker * (WORKER_C.bronze ?? 0);
+    totalGold += worker * (WORKER_C.gold ?? 0);
+  }
+  const soldier = pop.soldier;
+  if (soldier > 0) {
+    totalGrain += soldier * SOLDIER_C.grain;
+    totalCloth += soldier * (SOLDIER_C.cloth ?? 0);
+    totalBronze += soldier * (SOLDIER_C.bronze ?? 0);
+    totalGold += soldier * (SOLDIER_C.gold ?? 0);
+  }
+  const scholar = pop.scholar;
+  if (scholar > 0) {
+    totalGrain += scholar * SCHOLAR_C.grain;
+    totalCloth += scholar * (SCHOLAR_C.cloth ?? 0);
+    totalBronze += scholar * (SCHOLAR_C.bronze ?? 0);
+    totalGold += scholar * (SCHOLAR_C.gold ?? 0);
   }
   return { totalGrain, totalCloth, totalBronze, totalGold };
 }
@@ -100,12 +124,40 @@ export function computeClassConsumption(pop: PopulationClasses): ClassConsumptio
 /** 供需预览用的整仓扣量。居民各阶层先合计，再从整数库存扣减并向下取整余量。
  * 保留结算时的原始需求，避免改变增长、短缺判定和事件记录。 */
 export function residentStockCharges(pop: PopulationClasses): ClassConsumptionResult {
-  const demand = computeClassConsumption(pop);
+  let totalGrain = 0, totalCloth = 0, totalBronze = 0, totalGold = 0;
+  const farmer = pop.farmer;
+  if (farmer > 0) {
+    totalGrain += farmer * FARMER_C.grain;
+    totalCloth += farmer * (FARMER_C.cloth ?? 0);
+    totalBronze += farmer * (FARMER_C.bronze ?? 0);
+    totalGold += farmer * (FARMER_C.gold ?? 0);
+  }
+  const worker = pop.worker;
+  if (worker > 0) {
+    totalGrain += worker * WORKER_C.grain;
+    totalCloth += worker * (WORKER_C.cloth ?? 0);
+    totalBronze += worker * (WORKER_C.bronze ?? 0);
+    totalGold += worker * (WORKER_C.gold ?? 0);
+  }
+  const soldier = pop.soldier;
+  if (soldier > 0) {
+    totalGrain += soldier * SOLDIER_C.grain;
+    totalCloth += soldier * (SOLDIER_C.cloth ?? 0);
+    totalBronze += soldier * (SOLDIER_C.bronze ?? 0);
+    totalGold += soldier * (SOLDIER_C.gold ?? 0);
+  }
+  const scholar = pop.scholar;
+  if (scholar > 0) {
+    totalGrain += scholar * SCHOLAR_C.grain;
+    totalCloth += scholar * (SCHOLAR_C.cloth ?? 0);
+    totalBronze += scholar * (SCHOLAR_C.bronze ?? 0);
+    totalGold += scholar * (SCHOLAR_C.gold ?? 0);
+  }
   return {
-    totalGrain: Math.ceil(demand.totalGrain),
-    totalCloth: Math.ceil(demand.totalCloth),
-    totalBronze: Math.ceil(demand.totalBronze),
-    totalGold: Math.ceil(demand.totalGold),
+    totalGrain: Math.ceil(totalGrain),
+    totalCloth: Math.ceil(totalCloth),
+    totalBronze: Math.ceil(totalBronze),
+    totalGold: Math.ceil(totalGold),
   };
 }
 

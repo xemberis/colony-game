@@ -143,6 +143,7 @@ export class GameScene extends Phaser.Scene {
   // STATE_REPLACED：除了重画 buildings 还要把 BuildMode 重置（DeepSeek Medium #5）
   private readonly settlementViews = new Map<SettlementId, MapCameraView>();
   private replacedListener = (): void => {
+    this.endingShown = Boolean(this.store?.getStoryFlags()?.ending);
     this.timeSystem?.resetForLoad();
     this.settlementViews.clear();
     this.replaceMap();
@@ -338,6 +339,7 @@ export class GameScene extends Phaser.Scene {
       return;
     }
     this.store = store;
+    this.endingShown = Boolean(store.getStoryFlags()?.ending);
     this.buildMode = buildMode;
 
     this.createMapRenderer(store);

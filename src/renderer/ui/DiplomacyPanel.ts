@@ -44,6 +44,7 @@ interface NpcCard {
   warBg: Phaser.GameObjects.Graphics;
   warLabel: Phaser.GameObjects.Text;
   warZone: Phaser.GameObjects.Zone;
+  lastKey?: string;
 }
 
 const ARCHETYPE_TAG: Record<string, string> = {
@@ -69,6 +70,18 @@ export class DiplomacyPanel {
   private readonly cards = new Map<string, NpcCard>();
   private isOpen = false;
   private destroyed = false;
+  private layoutEpoch = 0;
+  private lastStates?: readonly NpcCountryState[];
+  private lastLayoutEpoch = -1;
+  private lastPlayerMP = -1;
+  private lastCurrentDay = -1;
+  private lastTradeAfford?: boolean;
+  private lastEnvoyAfford?: boolean;
+  private lastSubRenown = NaN;
+  private lastSubMP = -1;
+  private lastSubMorale = NaN;
+  private lastSubWariness = NaN;
+  private lastSubReason: string | null | undefined = undefined;
   private readonly schedule = panelRefresh(() => this.isOpen && !this.destroyed, () => this.refresh());
   private readonly requestRefresh = this.schedule.afterSettlement;
   // The visible cooldown belongs to the current simulation day, including
@@ -154,6 +167,7 @@ export class DiplomacyPanel {
 
   /** 按当前选中的 NPC 阵容同步卡片集合（缺则建、多余则销毁）。 */
   private syncCards(): void {
+    this.layoutEpoch++;
     const roster = this.store.getNpcCountries();
     const rosterIds = new Set(roster.map(s => s.id));
     // 删除已不在阵容的卡（读档换阵容时）
@@ -255,6 +269,7 @@ export class DiplomacyPanel {
 
   layout(): void {
     if (this.destroyed) return;
+    this.layoutEpoch++;
     const sw = this.scene.scale.width;
     const sh = this.scene.scale.height;
 
@@ -332,20 +347,68 @@ export class DiplomacyPanel {
     const treasury = this.store.getTreasuryResources();
     const playerMP = this.store.computeCurrentMilitaryPower?.() ?? this.store.getPlayerMilitaryPower();
     const playerRenown = this.store.getPlayerRenown();
-    for (const state of states) {
-      const card = this.cards.get(state.id);
-      if (!card) continue;
-      this.refreshCard(card, state, playerMP, treasury);
+    const currentDay = this.store.getCurrentDay();
+    const goldHave = treasury.gold ?? 0;
+    const clothHave = treasury.cloth ?? 0;
+    const tradeAfford = goldHave >= 50 && clothHave >= 2;
+    const envoyAfford = goldHave >= 30 && clothHave >= 5;
+    if (
+      states !== this.lastStates
+      || this.layoutEpoch !== this.lastLayoutEpoch
+      || playerMP !== this.lastPlayerMP
+      || currentDay !== this.lastCurrentDay
+      || tradeAfford !== this.lastTradeAfford
+      || envoyAfford !== this.lastEnvoyAfford
+    ) {
+      this.lastStates = states;
+      this.lastLayoutEpoch = this.layoutEpoch;
+      this.lastPlayerMP = playerMP;
+      this.lastCurrentDay = currentDay;
+      this.lastTradeAfford = tradeAfford;
+      this.lastEnvoyAfford = envoyAfford;
+      for (let i = 0; i < states.length; i++) {
+        const state = states[i]!;
+        const card = this.cards.get(state.id);
+        if (!card) continue;
+        this.refreshCard(card, state, playerMP, tradeAfford, envoyAfford, currentDay);
+      }
     }
     // subtitle：玩家自身 metric
+    const playerMorale = this.store.getPlayerMorale();
     const w = this.store.getWarinessInfo();
-    const reason = w.reason ? ` · 因：${w.reason}` : '';
-    this.subtitleText.setText(
-      `本邦：信誉 ${playerRenown.toFixed(0)} · 军力 ${playerMP} · 士气 ${this.store.getPlayerMorale()} · 侧目 ${w.value}（${w.band.text}）${reason}`,
-    );
+    if (
+      playerRenown !== this.lastSubRenown
+      || playerMP !== this.lastSubMP
+      || playerMorale !== this.lastSubMorale
+      || w.value !== this.lastSubWariness
+      || w.reason !== this.lastSubReason
+    ) {
+      this.lastSubRenown = playerRenown;
+      this.lastSubMP = playerMP;
+      this.lastSubMorale = playerMorale;
+      this.lastSubWariness = w.value;
+      this.lastSubReason = w.reason;
+      const reason = w.reason ? ` · 因：${w.reason}` : '';
+      const sub = `本邦：信誉 ${playerRenown.toFixed(0)} · 军力 ${playerMP} · 士气 ${playerMorale} · 侧目 ${w.value}（${w.band.text}）${reason}`;
+      if (this.subtitleText.text !== sub) this.subtitleText.setText(sub);
+    }
   }
 
-  private refreshCard(card: NpcCard, state: NpcCountryState, playerMP: number, res: ReturnType<GameStore['getTreasuryResources']>): void {
+  private refreshCard(
+    card: NpcCard,
+    state: NpcCountryState,
+    playerMP: number,
+    tradeAfford: boolean,
+    envoyAfford: boolean,
+    currentDay: number,
+  ): void {
+    const envoyCooldown = getEnvoyCooldownDays(state.lastEnvoyDay, currentDay);
+    const threatFlag = state.militaryPower >= playerMP * 1.5 && state.stance < 0 ? 1 : 0;
+    const warEnabled = state.warStatus !== 'war' && playerMP >= state.militaryPower * 0.5;
+    const key = `${this.layoutEpoch}|${state.stance}|${state.warStatus}|${state.militaryPower}|${state.renown}|${state.tradeRoute ? 1 : 0}|${state.tradeCooldown}|${state.allyIds.join(',')}|${envoyCooldown}|${threatFlag}|${tradeAfford ? 1 : 0}|${envoyAfford ? 1 : 0}|${warEnabled ? 1 : 0}`;
+    if (card.lastKey === key) return;
+    card.lastKey = key;
+
     const tag = ARCHETYPE_TAG[card.def.archetype] ?? '';
     const stance = stanceLabel(state.stance);
     const warTag = state.warStatus === 'war' ? ' · ⚔️ 交战' : state.warStatus === 'tension' ? ' · 紧张' : '';
@@ -356,7 +419,7 @@ export class DiplomacyPanel {
     // Phase1：合纵盟友 + 军力碾压威胁
     const allyNames = state.allyIds.map(id => getNpcDef(id)?.name ?? id).filter(Boolean);
     const allyTag = allyNames.length > 0 ? ` · 合纵：${allyNames.join('、')}` : '';
-    const threatTag = state.militaryPower >= playerMP * 1.5 && state.stance < 0 ? ' · ⚠ 虎视眈眈' : '';
+    const threatTag = threatFlag ? ' · ⚠ 虎视眈眈' : '';
     card.statsLabel.setText(`军力 ${state.militaryPower} · 信誉 ${state.renown} · ${tradeTag}${allyTag}${threatTag}`);
 
     // 卡片底色 — stance 档色相
@@ -373,14 +436,8 @@ export class DiplomacyPanel {
     card.bg.strokeRect(card.nameLabel.x - 8, card.nameLabel.y - 8, card.tradeZone.x - card.nameLabel.x + BTN_W + 8, CARD_HEIGHT - 8);
 
     // 三按钮 affordance（含资源检查 + 费用提示）
-    const goldHave = res.gold ?? 0;
-    const clothHave = res.cloth ?? 0;
-    const tradeAfford = goldHave >= 50 && clothHave >= 2;
-    const envoyAfford = goldHave >= 30 && clothHave >= 5;
     const tradeEnabled = !state.tradeRoute && state.warStatus !== 'war' && tradeAfford;
-    const envoyCooldown = getEnvoyCooldownDays(state.lastEnvoyDay, this.store.getCurrentDay());
     const envoyEnabled = state.warStatus !== 'war' && envoyCooldown === 0 && envoyAfford;
-    const warEnabled = state.warStatus !== 'war' && playerMP >= state.militaryPower * 0.5;
 
     // Keep unavailable actions distinguishable even without their gray fill.
     const mark = (enabled: boolean, label: string): string => enabled ? label : `× ${label}`;

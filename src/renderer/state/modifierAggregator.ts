@@ -31,15 +31,25 @@ export interface ModifierBreakdown {
  * 性能：O(modifiers × effects-per-modifier)。Slice F 阶段 active modifiers 数量上限 ~20，
  * 完全不是热路径瓶颈。
  */
+const EMPTY_BREAKDOWN: Readonly<ModifierBreakdown> = Object.freeze({
+  addSum: 0,
+  mulProduct: 1,
+  hitCount: 0,
+});
+
 export function aggregateModifiers(
   target: ModifierTargetKey,
   modifiers: readonly ModifierInstance[],
 ): ModifierBreakdown {
+  const len = modifiers.length;
+  if (len === 0) return EMPTY_BREAKDOWN;
   let addSum = 0;
   let mulProduct = 1;
   let hitCount = 0;
-  for (const m of modifiers) {
-    for (const e of m.effects) {
+  for (let i = 0; i < len; i++) {
+    const effects = modifiers[i]!.effects;
+    for (let j = 0; j < effects.length; j++) {
+      const e = effects[j]!;
       if (e.target !== target) continue;
       hitCount++;
       if (e.op === 'add') {
@@ -63,8 +73,23 @@ export function applyModifiers(
   target: ModifierTargetKey,
   modifiers: readonly ModifierInstance[],
 ): number {
-  const b = aggregateModifiers(target, modifiers);
-  return (base + b.addSum) * b.mulProduct;
+  const len = modifiers.length;
+  if (len === 0) return base;
+  let addSum = 0;
+  let mulProduct = 1;
+  for (let i = 0; i < len; i++) {
+    const effects = modifiers[i]!.effects;
+    for (let j = 0; j < effects.length; j++) {
+      const e = effects[j]!;
+      if (e.target !== target) continue;
+      if (e.op === 'add') {
+        addSum += e.value;
+      } else if (e.op === 'mul') {
+        mulProduct *= e.value;
+      }
+    }
+  }
+  return (base + addSum) * mulProduct;
 }
 
 /**
@@ -75,9 +100,13 @@ export function getMulFactor(
   target: ModifierTargetKey,
   modifiers: readonly ModifierInstance[],
 ): number {
+  const len = modifiers.length;
+  if (len === 0) return 1;
   let mul = 1;
-  for (const m of modifiers) {
-    for (const e of m.effects) {
+  for (let i = 0; i < len; i++) {
+    const effects = modifiers[i]!.effects;
+    for (let j = 0; j < effects.length; j++) {
+      const e = effects[j]!;
       if (e.target === target && e.op === 'mul') mul *= e.value;
     }
   }

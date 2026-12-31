@@ -23,22 +23,46 @@ export function tileElegance(field: Dimensions & { tiles: Int32Array }, x: numbe
 export function computeElegance({ width, height }: Dimensions, instances: readonly BuildingInstance[]) {
   const tiles = new Int32Array(width * height);
   const buildings = new Int32Array(instances.length);
-  const footprints = instances.map(b => ({ ...b.position, ...(getBuildingDef(b.defId)?.size ?? { width: 1, height: 1 }) }));
+  let hasSource = false;
+  for (let i = 0; i < instances.length; i++) {
+    const inst = instances[i]!;
+    if (inst.status === 'working' && getEleganceSource(inst.defId)) { hasSource = true; break; }
+  }
+  if (!hasSource) {
+    return { width, height, tiles, buildings, summary: Object.freeze({ total: 0, influencePerTenDays: 0 }) };
+  }
+  const n = instances.length;
+  const footprints: Footprint[] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const b = instances[i]!;
+    const sz = getBuildingDef(b.defId)?.size;
+    footprints[i] = { x: b.position.x, y: b.position.y, width: sz ? sz.width : 1, height: sz ? sz.height : 1 };
+  }
   let total = 0;
-  for (const [i, instance] of instances.entries()) {
+  for (let i = 0; i < n; i++) {
+    const instance = instances[i]!;
+    if (instance.status !== 'working') continue;
     const source = getEleganceSource(instance.defId);
-    if (!source || instance.status !== 'working') continue;
+    if (!source) continue;
     const area = footprints[i]!;
     const { radius, value } = source;
     total += value;
-    for (let y = Math.max(0, area.y - radius); y < Math.min(height, area.y + area.height + radius); y++) {
+    const yStart = Math.max(0, area.y - radius);
+    const yEnd = Math.min(height, area.y + area.height + radius);
+    for (let y = yStart; y < yEnd; y++) {
       const horizontalReach = radius - Math.max(0, area.y - y, y - area.y - area.height + 1);
       const left = Math.max(0, area.x - horizontalReach);
       const right = Math.min(width, area.x + area.width + horizontalReach);
-      for (let x = left; x < right; x++) tiles[y * width + x]! += value;
+      const rowOff = y * width;
+      for (let x = left; x < right; x++) tiles[rowOff + x]! += value;
     }
-    for (const [j, target] of footprints.entries()) {
-      if (footprintDistance(area, target) <= radius) buildings[j]! += value;
+    const ax = area.x, ay = area.y, aw = area.width, ah = area.height;
+    for (let j = 0; j < n; j++) {
+      const t = footprints[j]!;
+      const dx = Math.max(0, ax - t.x - t.width + 1, t.x - ax - aw + 1);
+      if (dx > radius) continue;
+      const dy = Math.max(0, ay - t.y - t.height + 1, t.y - ay - ah + 1);
+      if (dx + dy <= radius) buildings[j]! += value;
     }
   }
   const influencePerTenDays = Number(total >= 10) + Number(total >= 30) + Number(total >= 60);

@@ -90,11 +90,11 @@ export class UIScene extends Phaser.Scene {
   private onTianxia = (): void => {
     this.toast?.show('天下共主 · 圆满。山河任君纵横，亦可继续经营，无有尽头。', 'info', 5000);
     // P2：登顶即结算功业（软认可时刻弹记分牌）
-    this.scoreCardPanel?.open();
+    this.scoreCardPanel?.requestSettlement();
   };
   // P2：故事三结局 → 结算功业
   private onStoryEnding = (payload: GameStateEventMap['state:storyEnding']): void => {
-    if (payload && payload.ending) this.scoreCardPanel?.open();
+    if (payload && payload.ending) this.scoreCardPanel?.requestSettlement();
   };
   // P2：三幕时间轴幕启 banner（群狼环伺→诸侯会盟→末世裂变）
   private onActChanged = (payload: GameStateEventMap['state:actChanged']): void => {

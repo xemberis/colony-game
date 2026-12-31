@@ -279,4 +279,36 @@ describe('c930-16 立绘面收口（本地可控 textures）', () => {
     expect(textsArmed.some(t => t.includes('预估出征战力') && /(胜算较高|势均力敌|敌强我弱)/.test(t))).toBe(true);
     expect(textsArmed.some(t => t.includes('军粮约需'))).toBe(true);
   });
+
+  it('skips redundant rebuild on unrelated resource changes but rebuilds on military or layout changes', () => {
+    const { scene, store, panel, internals } = makeRig();
+    store.startNewGameNpcs(7);
+    panel.open();
+    const initialPrevBtn = internals.dynBtns.find((entry: { txt: { text: string } }) => entry.txt.text === '◀');
+    expect(initialPrevBtn).toBeDefined();
+
+    // Unrelated resource change fires RESOURCES_CHANGED -> must NOT destroy/recreate controls.
+    store.addResource('wood', 15);
+    expect(initialPrevBtn.zone.destroy).not.toHaveBeenCalled();
+
+    // Switching target DOES change rendered state -> must rebuild.
+    const nextBtn = internals.dynBtns.find((entry: { txt: { text: string } }) => entry.txt.text === '▶');
+    nextBtn.zone.handlers.pointerup();
+    expect(initialPrevBtn.zone.destroy).toHaveBeenCalledOnce();
+
+    // Soldier change updates rendered body & odds text.
+    const st = store.getState();
+    store.replaceState({
+      ...st,
+      populationClasses: { ...st.populationClasses, soldier: 20 },
+    });
+    internals.refresh();
+    expect(String(internals.body.text)).toContain('可调遣兵 20');
+
+    // Layout resize rebuilds controls at new position.
+    const beforeResize = internals.dynBtns.find((entry: { txt: { text: string } }) => entry.txt.text === '◀');
+    scene.scale.width += 100;
+    panel.layout();
+    expect(beforeResize.zone.destroy).toHaveBeenCalledOnce();
+  });
 });

@@ -532,3 +532,28 @@ it('产链页签与补建阻止事件穿透，多投入优先可选的已解锁�
   expect(select.mock.calls[0]![0].output.some((o: { resource: string }) => o.resource === 'gold')).toBe(true);
   panel.destroy();
 });
+
+it('skips redundant text updates on unchanged state for ProductionPanel and GradePanel, updates on change', () => {
+  const store = makeStore();
+  const prod = new ProductionPanel(makeFakeScene() as never, store);
+  prod.open();
+  const grainStock = (prod as unknown as { rows: Map<string, { stock: ReturnType<typeof makeFakeText> }> }).rows.get('grain')!.stock;
+  const prodCalls = grainStock.setText.mock.calls.length;
+  (prod as unknown as { refresh(): void }).refresh();
+  expect(grainStock.setText.mock.calls.length).toBe(prodCalls);
+  store.addResource('grain', 15);
+  (prod as unknown as { refresh(): void }).refresh();
+  expect(grainStock.setText.mock.calls.length).toBeGreaterThan(prodCalls);
+  prod.destroy();
+
+  const grade = new GradePanel(makeFakeScene() as never, store);
+  grade.open();
+  const curText = (grade as unknown as { currentText: ReturnType<typeof makeFakeText> }).currentText;
+  const gradeCalls = curText.setText.mock.calls.length;
+  (grade as unknown as { refresh(): void }).refresh();
+  expect(curText.setText.mock.calls.length).toBe(gradeCalls);
+  store.addResource('gold', 50);
+  (grade as unknown as { refresh(): void }).refresh();
+  expect(curText.setText.mock.calls.length).toBeGreaterThan(gradeCalls);
+  grade.destroy();
+});

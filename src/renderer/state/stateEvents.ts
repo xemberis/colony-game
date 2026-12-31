@@ -24,6 +24,7 @@ export interface GameStateEventMap {
   'state:settlementUnlocked': { id: SettlementId };
   'state:resourcesChanged': { deltas: Partial<Record<ResourceId, number>>; reason?: string };
   'state:dayTick': number;
+  'state:daySettled': number;
   'state:seasonTick': { season: 0 | 1 | 2 | 3; seasonName: string; year: number };
   'state:yearTick': { year: number };
   'state:modifierAdded': ModifierInstance | { id: string };
@@ -92,6 +93,7 @@ export const STATE_EVENT_NAMES = [
   'state:tradeRouteRaided',
   'state:resourcesChanged',
   'state:dayTick',
+  'state:daySettled',
   'state:seasonTick',
   'state:yearTick',
   'state:modifierAdded',

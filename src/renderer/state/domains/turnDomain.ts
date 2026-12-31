@@ -31,11 +31,20 @@ export interface ModifierExpiryOutcome {
 
 /** remainingDays > 0 才递减；归 0 即到期；permanent(-1) 与 0 起点不动（逐字搬运）。 */
 export function expireModifiersStep(modifiers: ModifierInstance[]): ModifierExpiryOutcome {
-  for (const m of modifiers) {
+  let hasExpired = false;
+  for (let i = 0; i < modifiers.length; i++) {
+    const m = modifiers[i]!;
     if (m.remainingDays > 0) m.remainingDays -= 1;
+    if (m.remainingDays === 0) hasExpired = true;
   }
-  const expired = modifiers.filter(m => m.remainingDays === 0);
-  const kept = modifiers.filter(m => m.remainingDays !== 0);
+  if (!hasExpired) return { kept: modifiers, expired: [] };
+  const kept: ModifierInstance[] = [];
+  const expired: ModifierInstance[] = [];
+  for (let i = 0; i < modifiers.length; i++) {
+    const m = modifiers[i]!;
+    if (m.remainingDays === 0) expired.push(m);
+    else kept.push(m);
+  }
   return { kept, expired };
 }
 
@@ -191,6 +200,9 @@ export function computeCountryMetrics(input: CountryMetricsInput): CountryMetric
 /** NPC 邦交"友好"阈值：stance ≥ 20（原 GameStore.NPC_FRIENDLY_STANCE 私有静态，随逻辑外迁，值不变）。 */
 export const NPC_FRIENDLY_STANCE = 20;
 
+const EMPTY_DIPLO_FLAGS: ReadonlySet<string> = new Set();
+const ALL_FRIENDLY_DIPLO_FLAGS: ReadonlySet<string> = new Set([DIPLO_FLAG_ALL_FRIENDLY]);
+
 /** 收集国格判定所需快照（人口口径与 computeMetrics 一致，逐字搬运）。 */
 export function buildGradeInput(input: {
   people: number;
@@ -199,23 +211,32 @@ export function buildGradeInput(input: {
   npcCountries: readonly NpcCountryState[];
   adoptedPolicyIds: ReadonlySet<string>;
   completedDecreeIds: readonly string[];
+  workingDefIds?: ReadonlySet<string>;
+  completedDecreeIdSet?: ReadonlySet<string>;
 }): GradeInput {
   // Phase1：国格人口门槛用裸 people（与 computeMetrics 一致）；country_population_cap 改作住房上限。
-  const builtDefIds = new Set<string>();
-  for (const b of input.buildings) {
-    if (b.status === 'working') builtDefIds.add(b.defId);
+  let builtDefIds: ReadonlySet<string>;
+  if (input.workingDefIds) {
+    builtDefIds = input.workingDefIds;
+  } else {
+    const built = new Set<string>();
+    for (let i = 0; i < input.buildings.length; i++) {
+      const b = input.buildings[i]!;
+      if (b.status === 'working') built.add(b.defId);
+    }
+    builtDefIds = built;
   }
-  const diplomacyFlags = new Set<string>();
-  if (input.npcCountries.length > 0
-    && input.npcCountries.every(n => n.stance >= NPC_FRIENDLY_STANCE)) {
-    diplomacyFlags.add(DIPLO_FLAG_ALL_FRIENDLY);
+  const npcs = input.npcCountries;
+  let allFriendly = npcs.length > 0;
+  for (let i = 0; i < npcs.length; i++) {
+    if (npcs[i]!.stance < NPC_FRIENDLY_STANCE) { allFriendly = false; break; }
   }
   return {
     population: input.people,
     resources: input.resources,
     builtDefIds,
     adoptedPolicyIds: input.adoptedPolicyIds,
-    completedDecreeIds: new Set(input.completedDecreeIds),
-    diplomacyFlags,
+    completedDecreeIds: input.completedDecreeIdSet ?? new Set(input.completedDecreeIds),
+    diplomacyFlags: allFriendly ? ALL_FRIENDLY_DIPLO_FLAGS : EMPTY_DIPLO_FLAGS,
   };
 }

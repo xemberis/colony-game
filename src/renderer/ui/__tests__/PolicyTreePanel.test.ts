@@ -394,4 +394,81 @@ describe('PolicyTreePanel', () => {
     expect(cardsOf(panel)[0]!.status.text).not.toBe(before);
     expect(cardsOf(panel)[0]!.status.text).toContain('第1阶');
   });
+
+  it('dirty guards: unchanged RESOURCES_CHANGED skips edges/node repaints, while adopt/affordability/STATE_REPLACED repaint', () => {
+    panel.open();
+    const inner = panel as unknown as {
+      edgesGfx: { clear: ReturnType<typeof vi.fn> };
+      policyNodes: Array<{ box: { clear: ReturnType<typeof vi.fn> }; label: { text: string } }>;
+      onResources: () => void;
+      onReplaced: () => void;
+    };
+    const edgesClearBefore = inner.edgesGfx.clear.mock.calls.length;
+    const node0ClearBefore = inner.policyNodes[0]!.box.clear.mock.calls.length;
+    const node2ClearBefore = inner.policyNodes[2]!.box.clear.mock.calls.length;
+
+    // Repeated unchanged resource ticks must not clear/redraw edges or nodes.
+    inner.onResources();
+    inner.onResources();
+    expect(inner.edgesGfx.clear).toHaveBeenCalledTimes(edgesClearBefore);
+    expect(inner.policyNodes[0]!.box.clear).toHaveBeenCalledTimes(node0ClearBefore);
+    expect(inner.policyNodes[2]!.box.clear).toHaveBeenCalledTimes(node2ClearBefore);
+
+    // Making POL_EXPENSIVE affordable repaints only the affected node, not edges.
+    const s = store as unknown as { state: { resources: Record<string, number> } };
+    s.state.resources.gold = 20000;
+    inner.onResources();
+    expect(inner.edgesGfx.clear).toHaveBeenCalledTimes(edgesClearBefore);
+    expect(inner.policyNodes[2]!.box.clear).toHaveBeenCalledTimes(node2ClearBefore + 1);
+    expect(inner.policyNodes[0]!.box.clear).toHaveBeenCalledTimes(node0ClearBefore);
+
+    // Adopting POL_FREE repaints edges and affected policy nodes (POL_FREE & POL_NEEDS_PREREQ).
+    nodesOf(panel)[0]!.zone.handlers.pointerup!();
+    expect(inner.edgesGfx.clear).toHaveBeenCalledTimes(edgesClearBefore + 1);
+    expect(inner.policyNodes[0]!.label.text).toBe('✓ 甲策');
+
+    // STATE_REPLACED invalidates caches so re-opening repaints cleanly.
+    const edgesAfterAdopt = inner.edgesGfx.clear.mock.calls.length;
+    inner.onReplaced();
+    panel.open();
+    expect(inner.edgesGfx.clear).toHaveBeenCalledTimes(edgesAfterAdopt + 1);
+  });
+
+  it('gameStore memoizes getAdoptedPolicyIds / getCompletedDecreeIds / getCompletedDecreeIdSet and invalidates on updates', () => {
+    const a1 = store.getAdoptedPolicyIds();
+    const a2 = store.getAdoptedPolicyIds();
+    expect(a1).toBe(a2);
+    expect(a1.size).toBe(0);
+
+    const d1 = store.getCompletedDecreeIds();
+    const d2 = store.getCompletedDecreeIds();
+    const ds1 = store.getCompletedDecreeIdSet();
+    const ds2 = store.getCompletedDecreeIdSet();
+    expect(d1).toBe(d2);
+    expect(ds1).toBe(ds2);
+
+    store.adoptPolicy('pol_a');
+    const a3 = store.getAdoptedPolicyIds();
+    expect(a3).not.toBe(a1);
+    expect(a3.has('pol_a')).toBe(true);
+
+    // Direct state.policies replacement (used by some UI unit tests) must also invalidate cache.
+    (store as unknown as { state: { policies: Array<{ id: string; adopted: boolean }> } }).state.policies = [
+      { id: 'pol_b', adopted: true },
+    ];
+    const a4 = store.getAdoptedPolicyIds();
+    expect(a4).not.toBe(a3);
+    expect(a4.has('pol_b')).toBe(true);
+    expect(a4.has('pol_a')).toBe(false);
+
+    // Decree completion invalidates both array and Set caches.
+    store.adoptDecree('decree_a');
+    for (let i = 0; i < 10; i++) store.tickDay();
+    const d3 = store.getCompletedDecreeIds();
+    const ds3 = store.getCompletedDecreeIdSet();
+    expect(d3).not.toBe(d1);
+    expect(ds3).not.toBe(ds1);
+    expect(d3).toContain('decree_a');
+    expect(ds3.has('decree_a')).toBe(true);
+  });
 });

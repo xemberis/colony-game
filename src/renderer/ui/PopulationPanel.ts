@@ -100,9 +100,20 @@ export class PopulationPanel {
   private readonly closeZone: Phaser.GameObjects.Zone;
   private isOpen = false;
   private destroyed = false;
+  private lastRenderKey = '';
+  private lastFastSnap?: {
+    s: ReturnType<GameStore['getPopulationStatus']>;
+    supply: ReturnType<GameStore['getCapitalGrainSupply']>;
+    needs: ReturnType<GameStore['getClassNeedsGaps']>;
+    queue: ReturnType<GameStore['getConversionQueue']>;
+    activeTown: ReturnType<GameStore['getActiveSettlementId']>;
+    summary: ReturnType<GameStore['getCityEleganceSummary']>;
+    housingInfo: ReturnType<GameStore['getHousingUpgradeSummary']>;
+    reqMask: number;
+  };
 
   private readonly schedule = panelRefresh(() => this.isOpen, () => this.refresh());
-  private onReplaced = (): void => { if (this.isOpen) this.refresh(); };
+  private onReplaced = (): void => { this.lastRenderKey = ''; this.lastFastSnap = undefined; if (this.isOpen) this.refresh(); };
 
   constructor(scene: Phaser.Scene, store: GameStore, private readonly onFarmPlan?: () => void, onGrainSupply?: () => void) {
     this.scene = scene;
@@ -304,8 +315,52 @@ export class PopulationPanel {
     this.schedule.cancel();
     if (this.destroyed || this.upgrading) return;
     const s = this.store.getPopulationStatus();
+    const supply = this.supplyButton ? this.store.getCapitalGrainSupply() : null;
+    const needs = this.store.getClassNeedsGaps();
+    const queue = this.store.getConversionQueue();
+    const activeTown = this.store.getActiveSettlementId();
+    const summary = this.store.getCityEleganceSummary();
+    const housingInfo = this.store.getHousingUpgradeSummary();
+
+    let reqMask = 0;
+    for (let i = 0; i < this.conversionButtons.length; i++) {
+      const def = this.conversionButtons[i]!.def;
+      const req = CONVERSION_REQUIRES[`${def.from}->${def.to}`];
+      if (!req || this.store.hasWorkingBuilding(req)) reqMask |= (1 << i);
+    }
+    const snap = this.lastFastSnap;
+    if (
+      snap
+      && queue.length === 0
+      && snap.s === s
+      && snap.supply === supply
+      && snap.needs === needs
+      && snap.queue === queue
+      && snap.activeTown === activeTown
+      && snap.summary === summary
+      && snap.housingInfo === housingInfo
+      && snap.reqMask === reqMask
+    ) {
+      return;
+    }
+    this.lastFastSnap = queue.length === 0
+      ? { s, supply, needs, queue, activeTown, summary, housingInfo, reqMask }
+      : undefined;
+
+    let key = `${s.total}|${s.cap}|${s.laborGap}|${s.idle}|${s.shortageDays}|${s.reason}|${s.dailyRaw}|${Number.isFinite(s.grainDays) ? Math.floor(s.grainDays * 10) : 'inf'}|${s.grainCharge}|${activeTown}|${summary.total},${summary.influencePerTenDays}|${housingInfo.eligible},${housingInfo.candidates},${housingInfo.missing.map(m => `${m.reason}:${m.count}`).join(',')}|${supply ? `${supply.name}:${supply.available}` : ''}|`;
+    for (let i = 0; i < CLASS_ROWS.length; i++) {
+      const k = CLASS_ROWS[i]!.key;
+      key += `${s.classes[k] ?? 0}/${s.occupation[k] ?? 0}/${(needs[k] ?? []).join(',')};`;
+    }
+    key += `|${queue.map(o => `${o.from}>${o.to}:${o.count}:${o.daysRemaining}`).join(',')}|${reqMask}`;
+    const reqFlags: boolean[] = [];
+    for (let i = 0; i < this.conversionButtons.length; i++) {
+      reqFlags.push((reqMask & (1 << i)) !== 0);
+    }
+    if (key === this.lastRenderKey) return;
+    this.lastRenderKey = key;
+
     if (this.supplyButton) {
-      const supply = this.store.getCapitalGrainSupply();
       this.supplyButton.setVisible(!!supply);
       if (supply) this.supplyButton.setText(`调粮至王都预览 · ${supply.name}粮 ${supply.available} ›`);
     }
@@ -335,7 +390,6 @@ export class PopulationPanel {
     this.trendText.setText(trend);
     this.trendText.setColor(trendColor);
 
-    const needs = this.store.getClassNeedsGaps();
     for (let i = 0; i < CLASS_ROWS.length; i++) {
       const row = CLASS_ROWS[i]!;
       const total = s.classes[row.key] ?? 0;
@@ -350,11 +404,11 @@ export class PopulationPanel {
       );
     }
 
-    const settlements = this.store.getSettlements();
-    for (const entry of this.conversionButtons) {
+    for (let idx = 0; idx < this.conversionButtons.length; idx++) {
+      const entry = this.conversionButtons[idx]!;
       const { def, button } = entry;
       const req = CONVERSION_REQUIRES[`${def.from}->${def.to}`];
-      const hasReq = !req || settlements.some(t => t.buildings.some(b => b.defId === req && b.status === 'working'));
+      const hasReq = reqFlags[idx]!;
       const srcIdle = (s.classes[def.from] ?? 0) - (s.occupation[def.from] ?? 0);
       if (!hasReq) {
         entry.enabled = false;
@@ -372,7 +426,6 @@ export class PopulationPanel {
       }
     }
 
-    const queue = this.store.getConversionQueue();
     if (queue.length > 0) {
       const parts = queue.slice(0, 3).map(o => `${CLASS_SHORT[o.from]}→${CLASS_SHORT[o.to]} ${o.count}人(余${o.daysRemaining}日)`);
       this.conversionText.setText(`转职在途：${parts.join('　')}${queue.length > 3 ? ' …' : ''}`);
@@ -388,14 +441,13 @@ export class PopulationPanel {
     const housing = room < 0 ? `尚缺 ${-room} 人居室` : `尚可安居 ${room} 人`;
     const charge = s.grainCharge ? `口粮 ${s.grainCharge}/日　` : '';
     this.footerText.setText(`${charge}${grainLine}　${housing}`);
-    const canPlan = this.onFarmPlan && this.store.getActiveSettlementId() === 'capital';
+    const canPlan = this.onFarmPlan && activeTown === 'capital';
     this.planZone.setVisible(!!canPlan);
     this.planLabel.setText(canPlan ? '备粮试算' : this.onFarmPlan ? '回王都后可试算' : '');
     this.planLabel.setColor(canPlan ? COLORS_HEX.GOLD : COLORS_HEX.LACQUER_MUTED);
     this.footerText.setColor(Number.isFinite(s.grainDays) && s.grainDays < 3 ? COLORS_HEX.LACQUER_ALERT : COLORS_HEX.PAPER_DIM);
-    const summary = this.store.getCityEleganceSummary();
     this.eleganceText.setText(`本邑清雅：${summary.total}　每旬名望 +${summary.influencePerTenDays}`);
-    const { eligible, candidates, missing } = this.store.getHousingUpgradeSummary();
+    const { eligible, candidates, missing } = housingInfo;
     this.eligibleCount = eligible;
     // 同数时保留各条件首次出现的顺序，只在展示时排列。
     const blockers = [...missing].sort((a, b) => b.count - a.count).slice(0, 2).map(({ reason, count }) => {

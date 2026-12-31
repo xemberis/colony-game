@@ -57,9 +57,12 @@ export function bestDefenseUnit(ctx: MilitaryContext): UnitType {
 }
 
 export interface DiplomacyDayTickOutcome {
-  deltas: Partial<Record<ResourceId, number>>;
+  deltas: Readonly<Partial<Record<ResourceId, number>>>;
   tradeIncomeFired: boolean;
+  hasDeltas: boolean;
 }
+
+const EMPTY_DIPLO_DELTAS: Readonly<Partial<Record<ResourceId, number>>> = Object.freeze({});
 
 /**
  * 每日：通商节拍 + stance 漂移（原 runDiplomacyTick 主体，逐字搬运）。
@@ -67,18 +70,24 @@ export interface DiplomacyDayTickOutcome {
  * 资源聚合增量经 outcome 返回，TRADE_TICK 事件与 applyDayDeltas 副作用仍归 GameStore。
  */
 export function diplomacyDayTick(npcCountries: NpcCountryState[], playerRenown: number): DiplomacyDayTickOutcome {
-  const aggregateDeltas: Partial<Record<ResourceId, number>> = {};
+  let aggregateDeltas: Partial<Record<ResourceId, number>> | null = null;
   let tradeIncomeFired = false;
-  for (const npcState of npcCountries) {
+  for (let i = 0; i < npcCountries.length; i++) {
+    const npcState = npcCountries[i]!;
     const def = getNpcDef(npcState.id);
     if (!def) continue;
     // 通商
-    const tick = computeTradeTick(def, npcState);
-    Object.assign(npcState, tick.stateDelta);
-    for (const [k, v] of Object.entries(tick.resourceDeltas) as [ResourceId, number | undefined][]) {
-      if (v === undefined || v === 0) continue;
-      aggregateDeltas[k] = (aggregateDeltas[k] ?? 0) + v;
-      tradeIncomeFired = true;
+    if (npcState.tradeRoute && npcState.warStatus !== 'war') {
+      const tick = computeTradeTick(def, npcState);
+      Object.assign(npcState, tick.stateDelta);
+      for (const k in tick.resourceDeltas) {
+        const rid = k as ResourceId;
+        const v = tick.resourceDeltas[rid];
+        if (v === undefined || v === 0) continue;
+        if (aggregateDeltas === null) aggregateDeltas = {};
+        aggregateDeltas[rid] = (aggregateDeltas[rid] ?? 0) + v;
+        tradeIncomeFired = true;
+      }
     }
     // stance 漂移
     const drift = computeStanceDrift(def, npcState, playerRenown);
@@ -86,7 +95,11 @@ export function diplomacyDayTick(npcCountries: NpcCountryState[], playerRenown: 
       npcState.stance = Math.max(-100, Math.min(100, npcState.stance + drift));
     }
   }
-  return { deltas: aggregateDeltas, tradeIncomeFired };
+  return {
+    deltas: aggregateDeltas ?? EMPTY_DIPLO_DELTAS,
+    tradeIncomeFired,
+    hasDeltas: aggregateDeltas !== null,
+  };
 }
 
 /** 邦交结算后 NPC 数据钳制：stance/militaryPower/renown 防溢出（原 applyDiplomacyResult 钳制段）。 */

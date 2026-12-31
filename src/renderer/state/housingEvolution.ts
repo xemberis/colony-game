@@ -27,20 +27,39 @@ type Service = keyof typeof SOURCES;
 
 /** Each service uses its own working buildings as road sources. */
 export function housingCoverage(map: WorldMap, buildings: readonly BuildingInstance[]) {
-  const hasRoads = map.roads?.some(tile => tile === 1 || tile === 2) ?? false;
+  let hasRoads = false;
+  if (map.roads) {
+    for (let i = 0; i < map.roads.length; i++) {
+      const tile = map.roads[i];
+      if (tile === 1 || tile === 2) { hasRoads = true; break; }
+    }
+  }
   const distances = new Map<Service, (number | null)[]>();
   const sources = new Map<Service, BuildingInstance[]>();
   return (index: number, service: Service, walkingLimit: number, roadLimit: number): boolean => {
     const sourceIds = SOURCES[service];
+    let candidates = sources.get(service);
+    if (!candidates) {
+      candidates = [];
+      for (let i = 0; i < buildings.length; i++) {
+        const b = buildings[i]!;
+        if (b.status === 'working' && sourceIds.has(b.defId)) candidates.push(b);
+      }
+      sources.set(service, candidates);
+    }
+    if (candidates.length === 0) return false;
     const home = buildings[index]!;
     if (!hasRoads || service === 'well') {
-      let candidates = sources.get(service);
-      if (!candidates) {
-        candidates = buildings.filter(b => b.status === 'working' && sourceIds.has(b.defId));
-        sources.set(service, candidates);
+      const hx = home.position.x;
+      const hy = home.position.y;
+      let near = false;
+      for (let i = 0; i < candidates.length; i++) {
+        const b = candidates[i]!;
+        if (Math.abs(hx - b.position.x) + Math.abs(hy - b.position.y) <= walkingLimit) {
+          near = true;
+          break;
+        }
       }
-      const near = candidates.some(b =>
-        Math.abs(home.position.x - b.position.x) + Math.abs(home.position.y - b.position.y) <= walkingLimit);
       if (near || !hasRoads) return near;
     }
     let field = distances.get(service);
@@ -67,7 +86,11 @@ export function evaluateHousing(
   const targetId = housingTarget(home?.defId ?? '');
   const target = targetId && getBuildingDef(targetId);
   const requirements: HousingEvaluation['requirements'] = [];
-  const check = (key: string, label: string, met: boolean) => requirements.push({ key, label, met });
+  const missing: string[] = [];
+  const check = (key: string, label: string, met: boolean) => {
+    requirements.push({ key, label, met });
+    if (!met) missing.push(key);
+  };
   if (!target || !home) {
     check('no_upgrade_path', '无后续住宅等级', false);
   } else {
@@ -87,6 +110,5 @@ export function evaluateHousing(
       if (id !== 'people' && amount) check(id, `改建耗${RESOURCE_LABEL[id]}${amount}`, (resources[id] ?? 0) >= amount);
     }
   }
-  const missing = requirements.filter(r => !r.met).map(r => r.key);
   return { eligible: missing.length === 0, targetId, requirements, missing };
 }

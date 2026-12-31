@@ -4,7 +4,7 @@ import { REGISTRY_KEYS, registryGet, registrySet } from './registry';
 import type { GameStore } from '../state/gameStore';
 import { STATE_EVENTS } from '../state/gameStore';
 import type { PolicyNode, RoyalDecree } from '../data/schema';
-import { canAfford } from '../data/resourceRegistry';
+import { canAfford, RESOURCE_IDS, type ResourceId } from '../data/resourceRegistry';
 import { describeEffects } from '../state/modifierDescriber';
 import { formatCost, failPolicyMsg, failDecreeMsg } from './courtFormat';
 
@@ -51,12 +51,28 @@ function axisLeanText(delta?: { power?: number; production?: number }): string {
 
 interface PolicyNodeUI {
   def: PolicyNode;
+  costEntries: ReadonlyArray<readonly [ResourceId, number]>;
+  costValid: boolean;
   box: Phaser.GameObjects.Graphics;
   label: Phaser.GameObjects.Text;
   zone: Phaser.GameObjects.Zone;
   /** 树画布坐标（节点中心） */
   cx: number;
   cy: number;
+  lastVisualState: number;
+}
+
+function canAffordCostEntries(
+  resources: Readonly<Partial<Record<ResourceId, number>>>,
+  entries: ReadonlyArray<readonly [ResourceId, number]>,
+  valid: boolean,
+): boolean {
+  if (!valid) return false;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    if ((resources[entry[0]] ?? 0) < entry[1]) return false;
+  }
+  return true;
 }
 
 interface DecreeCardUI {
@@ -68,6 +84,7 @@ interface DecreeCardUI {
   zone: Phaser.GameObjects.Zone;
   cx: number; // 卡片左上角（树画布坐标）
   cy: number;
+  lastRenderKey: string;
 }
 
 export class PolicyTreePanel {
@@ -93,6 +110,12 @@ export class PolicyTreePanel {
   private readonly edgesGfx: Phaser.GameObjects.Graphics;
   private policyNodes: PolicyNodeUI[] = [];
   private decreeCards: DecreeCardUI[] = [];
+  private prereqEdges: Array<{ parent: PolicyNodeUI; child: PolicyNodeUI; pid: string }> = [];
+  private mutexEdges: Array<{ a: PolicyNodeUI; b: PolicyNodeUI }> = [];
+  private decreeById = new Map<string, RoyalDecree>();
+  private lastAdoptedSet: ReadonlySet<string> | null = null;
+  private lastPolicyResRef: ReturnType<GameStore['getTreasuryResources']> | null = null;
+  private lastPolicyRes: number[] | null = null;
   /** 分支竖直列标题（农桑/工坊/…），随树平移缩放；仅国策 tab 可见。 */
   private branchHeaders: { text: Phaser.GameObjects.Text; cx: number; cy: number }[] = [];
 
@@ -120,7 +143,18 @@ export class PolicyTreePanel {
   private onPolicyAdopted = (): void => { if (this.isOpen) this.refresh(); };
   private onDecreeChanged = (): void => { if (this.isOpen) this.refresh(); };
   private onDayTick = (): void => { if (this.isOpen && this.currentTab === 'decree') this.refresh(); };
-  private onReplaced = (): void => { if (this.isOpen) this.close(); };
+  private onReplaced = (): void => {
+    this.invalidateVisualCache();
+    if (this.isOpen) this.close();
+  };
+
+  private invalidateVisualCache(): void {
+    this.lastAdoptedSet = null;
+    this.lastPolicyResRef = null;
+    this.lastPolicyRes = null;
+    for (let i = 0; i < this.policyNodes.length; i++) this.policyNodes[i]!.lastVisualState = -1;
+    for (let i = 0; i < this.decreeCards.length; i++) this.decreeCards[i]!.lastRenderKey = '';
+  }
 
   constructor(scene: Phaser.Scene, store: GameStore) {
     this.scene = scene;
@@ -215,7 +249,31 @@ export class PolicyTreePanel {
       zone.on('pointerover', (p: Phaser.Input.Pointer) => this.showPolicyTip(def, p));
       zone.on('pointerout', () => this.hideTip());
       this.treeContainer.add([box, label, zone]);
-      this.policyNodes.push({ def, box, label, zone, cx: def.x, cy: def.y });
+      const costEntries: [ResourceId, number][] = [];
+      let costValid = true;
+      for (const rid of RESOURCE_IDS) {
+        const req = def.cost[rid] ?? 0;
+        if (!Number.isFinite(req) || req < 0) costValid = false;
+        else if (req > 0) costEntries.push([rid, req]);
+      }
+      this.policyNodes.push({ def, costEntries, costValid, box, label, zone, cx: def.x, cy: def.y, lastVisualState: -1 });
+    }
+    const posById = new Map<string, PolicyNodeUI>();
+    for (const n of this.policyNodes) posById.set(n.def.id, n);
+    const mutexDrawn = new Set<string>();
+    for (const n of this.policyNodes) {
+      for (const pid of n.def.prerequisites) {
+        const parent = posById.get(pid);
+        if (parent) this.prereqEdges.push({ parent, child: n, pid });
+      }
+      for (const exId of n.def.mutuallyExclusive ?? []) {
+        const other = posById.get(exId);
+        if (!other || other === n) continue; // obj3：防数据把自己列入互斥→红×画在自身上
+        const key = n.def.id < exId ? `${n.def.id}|${exId}` : `${exId}|${n.def.id}`;
+        if (mutexDrawn.has(key)) continue;
+        mutexDrawn.add(key);
+        this.mutexEdges.push({ a: n, b: other });
+      }
     }
   }
 
@@ -244,6 +302,7 @@ export class PolicyTreePanel {
     const decrees = this.store.getDecrees();
     // 计算每条 decree 在其链中的深度（chainPrev 跳几跳）
     const byId = new Map(decrees.map(d => [d.id, d]));
+    this.decreeById = byId;
     const depthOf = (d: RoyalDecree): number => {
       let depth = 0; let cur: RoyalDecree | undefined = d;
       const seen = new Set<string>();
@@ -272,7 +331,7 @@ export class PolicyTreePanel {
       zone.on('pointerover', (p: Phaser.Input.Pointer) => this.showDecreeTip(def, p));
       zone.on('pointerout', () => this.hideTip());
       this.treeContainer.add([box, label, status, pips, zone]);
-      this.decreeCards.push({ def, box, label, status, pips, zone, cx, cy });
+      this.decreeCards.push({ def, box, label, status, pips, zone, cx, cy, lastRenderKey: '' });
     }
   }
 
@@ -631,18 +690,36 @@ export class PolicyTreePanel {
   private refreshPolicies(): void {
     const resources = this.store.getTreasuryResources();
     const adopted = this.store.getAdoptedPolicyIds();
-    // 连线：prereq → 本节点
-    this.edgesGfx.clear();
-    const posById = new Map(this.policyNodes.map(n => [n.def.id, n]));
-    for (const n of this.policyNodes) {
-      for (const pid of n.def.prerequisites) {
-        const parent = posById.get(pid);
-        if (!parent) continue;
-        const adoptedEdge = adopted.has(pid);
+    const adoptedChanged = adopted !== this.lastAdoptedSet;
+    if (!adoptedChanged) {
+      if (this.lastPolicyResRef === resources) return;
+      if (this.lastPolicyRes !== null) {
+        let resSame = true;
+        for (let i = 0; i < RESOURCE_IDS.length; i++) {
+          if (this.lastPolicyRes[i] !== (resources[RESOURCE_IDS[i]!] ?? 0)) { resSame = false; break; }
+        }
+        if (resSame) {
+          this.lastPolicyResRef = resources;
+          return;
+        }
+      }
+    }
+    const resSnap = this.lastPolicyRes ?? new Array<number>(RESOURCE_IDS.length);
+    for (let i = 0; i < RESOURCE_IDS.length; i++) resSnap[i] = resources[RESOURCE_IDS[i]!] ?? 0;
+    this.lastPolicyRes = resSnap;
+    this.lastPolicyResRef = resources;
+
+    if (adoptedChanged) {
+      this.lastAdoptedSet = adopted;
+      // 连线：prereq → 本节点
+      this.edgesGfx.clear();
+      for (let i = 0; i < this.prereqEdges.length; i++) {
+        const edge = this.prereqEdges[i]!;
+        const adoptedEdge = adopted.has(edge.pid);
         this.edgesGfx.lineStyle(2, adoptedEdge ? COLORS.GOLD : COLORS.GOLD_DIM, adoptedEdge ? 0.9 : 0.5);
         // 正交折线：父下沿 → 中段 → 子上沿
-        const x1 = parent.cx, y1 = parent.cy + NODE_H / 2;
-        const x2 = n.cx, y2 = n.cy - NODE_H / 2;
+        const x1 = edge.parent.cx, y1 = edge.parent.cy + NODE_H / 2;
+        const x2 = edge.child.cx, y2 = edge.child.cy - NODE_H / 2;
         const midY = (y1 + y2) / 2;
         this.edgesGfx.beginPath();
         this.edgesGfx.moveTo(x1, y1);
@@ -651,24 +728,17 @@ export class PolicyTreePanel {
         this.edgesGfx.lineTo(x2, y2);
         this.edgesGfx.strokePath();
       }
-    }
-    // 互斥连接符（HOI4 式"二选一"门闩）：在互斥兄弟顶部上方画红色横杠 + 中点 ×。
-    const mutexDrawn = new Set<string>();
-    for (const n of this.policyNodes) {
-      for (const exId of n.def.mutuallyExclusive ?? []) {
-        const other = posById.get(exId);
-        if (!other || other === n) continue; // obj3：防数据把自己列入互斥→红×画在自身上
-        const key = [n.def.id, exId].sort().join('|');
-        if (mutexDrawn.has(key)) continue;
-        mutexDrawn.add(key);
-        const yBar = Math.min(n.cy, other.cy) - NODE_H / 2 - 12;
-        const xL = Math.min(n.cx, other.cx);
-        const xR = Math.max(n.cx, other.cx);
+      // 互斥连接符（HOI4 式"二选一"门闩）：在互斥兄弟顶部上方画红色横杠 + 中点 ×。
+      for (let i = 0; i < this.mutexEdges.length; i++) {
+        const { a, b } = this.mutexEdges[i]!;
+        const yBar = Math.min(a.cy, b.cy) - NODE_H / 2 - 12;
+        const xL = Math.min(a.cx, b.cx);
+        const xR = Math.max(a.cx, b.cx);
         const midX = (xL + xR) / 2;
         this.edgesGfx.lineStyle(3, COLORS.CINNABAR, 0.9);
         this.edgesGfx.beginPath();
-        this.edgesGfx.moveTo(n.cx, n.cy - NODE_H / 2); this.edgesGfx.lineTo(n.cx, yBar);
-        this.edgesGfx.moveTo(other.cx, other.cy - NODE_H / 2); this.edgesGfx.lineTo(other.cx, yBar);
+        this.edgesGfx.moveTo(a.cx, a.cy - NODE_H / 2); this.edgesGfx.lineTo(a.cx, yBar);
+        this.edgesGfx.moveTo(b.cx, b.cy - NODE_H / 2); this.edgesGfx.lineTo(b.cx, yBar);
         this.edgesGfx.moveTo(xL, yBar); this.edgesGfx.lineTo(xR, yBar);
         this.edgesGfx.strokePath();
         this.edgesGfx.lineStyle(2, COLORS.CINNABAR, 1);
@@ -679,19 +749,29 @@ export class PolicyTreePanel {
       }
     }
     // 节点着色（五态，迁移自 CourtPanel.refresh）
-    for (const n of this.policyNodes) {
+    for (let i = 0; i < this.policyNodes.length; i++) {
+      const n = this.policyNodes[i]!;
       const def = n.def;
       const isAdopted = adopted.has(def.id);
-      const blocking = (def.mutuallyExclusive ?? []).filter(ex => adopted.has(ex));
-      const mutexLocked = !isAdopted && blocking.length > 0;
-      const missing = def.prerequisites.filter(p => !adopted.has(p));
-      const prereqMissing = !isAdopted && !mutexLocked && missing.length > 0;
-      const affordable = canAfford(resources, def.cost);
+      let stateCode: number;
+      if (isAdopted) {
+        stateCode = 0;
+      } else if (def.mutuallyExclusive && def.mutuallyExclusive.some(ex => adopted.has(ex))) {
+        stateCode = 1;
+      } else if (def.prerequisites.some(p => !adopted.has(p))) {
+        stateCode = 2;
+      } else if (!canAffordCostEntries(resources, n.costEntries, n.costValid)) {
+        stateCode = 3;
+      } else {
+        stateCode = 4;
+      }
+      if (n.lastVisualState === stateCode) continue;
+      n.lastVisualState = stateCode;
       let fill: number; let alpha = 0.95; let nameColor: string = COLORS_HEX.PAPER;
-      if (isAdopted) { fill = COLORS.STONE_GREEN; }
-      else if (mutexLocked) { fill = COLORS.CINNABAR; alpha = 0.45; nameColor = '#8A6E3E'; } // GOLD_DIM
-      else if (prereqMissing) { fill = COLORS.ASH; alpha = 0.55; nameColor = '#E6DCC3'; } // PAPER_DIM
-      else if (!affordable) { fill = COLORS.WOOD_LIGHT; alpha = 0.7; nameColor = '#E6DCC3'; } // PAPER_DIM
+      if (stateCode === 0) { fill = COLORS.STONE_GREEN; }
+      else if (stateCode === 1) { fill = COLORS.CINNABAR; alpha = 0.45; nameColor = '#8A6E3E'; } // GOLD_DIM
+      else if (stateCode === 2) { fill = COLORS.ASH; alpha = 0.55; nameColor = '#E6DCC3'; } // PAPER_DIM
+      else if (stateCode === 3) { fill = COLORS.WOOD_LIGHT; alpha = 0.7; nameColor = '#E6DCC3'; } // PAPER_DIM
       else { fill = COLORS.GOLD_DIM; }
       const x = n.cx - NODE_W / 2; const y = n.cy - NODE_H / 2;
       n.box.clear();
@@ -700,7 +780,7 @@ export class PolicyTreePanel {
       n.box.lineStyle(isAdopted ? 2 : 1, isAdopted ? COLORS.GOLD : COLORS.GOLD_DIM, 1);
       n.box.strokeRect(x, y, NODE_W, NODE_H);
       // 已采纳显 ✓ 前缀（一眼看出哪些点过了，修截图反馈"静态看不出已采纳"）；互斥已锁显 ⊘。
-      const mark = isAdopted ? '✓ ' : (mutexLocked ? '⊘ ' : '');
+      const mark = stateCode === 0 ? '✓ ' : (stateCode === 1 ? '⊘ ' : '');
       n.label.setText(mark + def.name).setColor(nameColor);
     }
   }
@@ -708,21 +788,28 @@ export class PolicyTreePanel {
   private refreshDecrees(): void {
     const resources = this.store.getTreasuryResources();
     const active = this.store.getActiveDecrees();
-    const completedSet = new Set(this.store.getCompletedDecreeIds());
-    for (const c of this.decreeCards) {
+    const activeById = active.length > 0 ? new Map(active.map(a => [a.id, a])) : null;
+    const completedSet = this.store.getCompletedDecreeIdSet();
+    for (let idx = 0; idx < this.decreeCards.length; idx++) {
+      const c = this.decreeCards[idx]!;
       const def = c.def;
-      const act = active.find(a => a.id === def.id);
+      const act = activeById ? activeById.get(def.id) : undefined;
       const completed = completedSet.has(def.id);
       const chainLocked = !!def.chainPrev && !completedSet.has(def.chainPrev) && !act && !completed;
       const stage0 = def.stages[0];
-      const affordable = stage0 ? canAfford(resources, stage0.cost) : false;
+      const stage = act ? def.stages[act.currentStage] : undefined;
+      const stageDays = stage?.days ?? 0;
+      const stalled = act ? (stageDays > 0 && act.daysElapsed > stageDays) : false;
+      const affordable = !act && !completed && !chainLocked && stage0 ? canAfford(resources, stage0.cost) : false;
+      const renderKey = act
+        ? `a:${act.currentStage}:${act.daysElapsed}:${stalled ? 1 : 0}`
+        : completed ? 'c' : chainLocked ? 'l' : !stage0 ? 'm' : affordable ? 'ok' : 'no';
+      if (c.lastRenderKey === renderKey) continue;
+      c.lastRenderKey = renderKey;
       let fill: number = COLORS.GOLD_DIM; let alpha = 0.95;
       let nameColor: string = COLORS_HEX.PAPER; let statusColor: string = COLORS_HEX.PAPER_DIM; let statusText: string;
       let curStage = -1; let stagePct = 0;
       if (act) {
-        const stage = def.stages[act.currentStage];
-        const stageDays = stage?.days ?? 0;
-        const stalled = stageDays > 0 && act.daysElapsed > stageDays;
         curStage = act.currentStage;
         if (stalled) { fill = COLORS.CINNABAR; statusText = `第${act.currentStage + 1}阶 · 资源不足停滞`; statusColor = '#E6DCC3'; } // PAPER_DIM
         else {
@@ -735,7 +822,7 @@ export class PolicyTreePanel {
         statusText = '✓ 已颁行 永久生效'; curStage = def.stages.length;
       } else if (chainLocked) {
         fill = COLORS.WOOD; alpha = 0.55; nameColor = '#E6DCC3'; statusColor = '#8A6E3E';
-        const prev = def.chainPrev ? this.store.getDecrees().find(d => d.id === def.chainPrev) : null;
+        const prev = def.chainPrev ? this.decreeById.get(def.chainPrev) : null;
         statusText = prev ? `待「${prev.name}」颁成` : '前置未成';
       } else if (!stage0) {
         fill = COLORS.ASH; alpha = 0.5; nameColor = '#E6DCC3'; statusText = '数据缺失';

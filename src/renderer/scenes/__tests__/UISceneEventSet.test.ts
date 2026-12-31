@@ -113,6 +113,18 @@ describe('UIScene store.on/off 事件名集合等式（c923-32 缺口 1）', () 
     shutdownHandlers.length = 0;
   });
 
+  it('记分牌随场景关闭与重建解绑和重接日结监听', () => {
+    const { emitter } = mount();
+    expect(emitter.listenerCount(STATE_EVENTS.DAY_SETTLED)).toBe(1);
+    fireShutdown();
+    expect(emitter.listenerCount(STATE_EVENTS.DAY_SETTLED)).toBe(0);
+
+    new UIScene().create();
+    expect(emitter.listenerCount(STATE_EVENTS.DAY_SETTLED)).toBe(1);
+    fireShutdown();
+    expect(emitter.listenerCount(STATE_EVENTS.DAY_SETTLED)).toBe(0);
+  });
+
   it('等式：UIScene 挂在 store.on 的 (事件, handler) 集合与 shutdown 挂给 store.off 的集合逐对相等', () => {
     const { scene, ons, offs } = mount();
     const own = ownHandlers(scene);

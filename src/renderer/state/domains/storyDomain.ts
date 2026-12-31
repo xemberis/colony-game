@@ -15,7 +15,7 @@ import { actFor, type ActDef } from '../../data/actTimeline';
 import { getNpcDef } from '../../data/npcCountries';
 import {
   npcMilitaryGrowthStep, evaluatePlayerStrength, computeNpcAlliances, computeNpcActions,
-  NPC_MP_GROWTH_INTERVAL, NPC_MP_CAP,
+  NPC_MP_GROWTH_INTERVAL, NPC_MP_CAP, EMPTY_ALLIANCE_PATCH,
 } from '../npcDynamics';
 import { computeNpcDecision } from '../diplomacyExpanded';
 import { WARINESS_BASELINE, WARINESS_DRIFT_PER_DAY, WARINESS_COALITION_THRESHOLD } from '../wariness';
@@ -115,17 +115,25 @@ export function npcDynamicsTickStep(input: NpcDynamicsInput, io: NpcDynamicsIo):
     ? 'strong'
     : tier;
   const alliancePatch = computeNpcAlliances(npcs, getNpcDef, warinessTier, rng, act.params);
-  for (const s of npcs) {
-    const next = alliancePatch[s.id];
-    if (next && (next.length !== s.allyIds.length || next.some((id, i) => id !== s.allyIds[i]))) {
-      s.allyIds = next;
-      changed = true;
+  if (alliancePatch !== EMPTY_ALLIANCE_PATCH) {
+    for (let i = 0; i < npcs.length; i++) {
+      const s = npcs[i]!;
+      const next = alliancePatch[s.id];
+      if (next && (next.length !== s.allyIds.length || next.some((id, idx) => id !== s.allyIds[idx]))) {
+        s.allyIds = next;
+        changed = true;
+      }
     }
   }
 
   // B-3: NPC AI 决策（30天一次简单规则：攻击/求贸/求盟/合纵）
-  for (const s of npcs) {
-    const otherNpcs = npcs.filter(n => n.id !== s.id);
+  for (let i = 0; i < npcs.length; i++) {
+    const s = npcs[i]!;
+    if (s.lastActionDay >= 0 && input.currentDay - s.lastActionDay < 30) continue;
+    const otherNpcs: NpcCountryState[] = [];
+    for (let j = 0; j < npcs.length; j++) {
+      if (j !== i) otherNpcs.push(npcs[j]!);
+    }
     const decision = computeNpcDecision(
       s, playerMilitaryPower, otherNpcs, input.currentDay, rngHandle,
     );
@@ -137,7 +145,12 @@ export function npcDynamicsTickStep(input: NpcDynamicsInput, io: NpcDynamicsIo):
 
   // 4) NPC 行动（骚扰 / 联军压境 / 内斗）
   const actions = computeNpcActions(npcs, getNpcDef, tier, input.currentDay, rng, act.params);
-  for (const action of actions) {
+  let tribalHarassment = false;
+  for (let i = 0; i < actions.length; i++) {
+    const action = actions[i]!;
+    if (!tribalHarassment && action.kind === 'harass_player' && getNpcDef(action.actorId)?.archetype === 'tribal') {
+      tribalHarassment = true;
+    }
     const actor = npcs.find(n => n.id === action.actorId);
     if (!actor) continue;
     actor.lastActionDay = input.currentDay;
@@ -184,8 +197,6 @@ export function npcDynamicsTickStep(input: NpcDynamicsInput, io: NpcDynamicsIo):
 
   if (changed) io.emitNpcDynamicsTick();
 
-  const tribalHarassment = actions.some(action => action.kind === 'harass_player'
-    && getNpcDef(action.actorId)?.archetype === 'tribal');
   return { lastActId, playerMilitaryPower, worldWariness, tribalHarassment };
 }
 

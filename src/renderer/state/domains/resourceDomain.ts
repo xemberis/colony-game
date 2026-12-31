@@ -13,9 +13,9 @@ import { RESOURCE_IDS } from '../../data/resourceRegistry';
 import type { ResourceBag, ResourceId } from '../../data/resourceRegistry';
 import type { SettlementState } from '../../data/settlements';
 import type { BuildingInstance, ModifierInstance } from '../../data/schema';
-import type { PopulationClasses } from '../../data/populationClass';
+import type { PopulationClass, PopulationClasses } from '../../data/populationClass';
 import { computeDailyRates, type DailyRateRow } from '../productionSystem';
-import { classNeedsSnapshot } from '../classNeeds';
+import { classNeedsSnapshot, type ClassNeedState } from '../classNeeds';
 import { residentStockCharges } from '../populationClassSystem';
 import { getBuildingDef } from '../../data/buildingRegistry';
 
@@ -63,11 +63,20 @@ export function planStockDeposit(
 ): StockReceipt {
   const received: ResourceBag = {};
   const overflow: ResourceBag = {};
-  for (const id of resources) {
+  let storageCap = -1;
+  for (let i = 0; i < resources.length; i++) {
+    const id = resources[i]!;
     const amount = projected[id] ?? 0;
     if (!Number.isFinite(amount) || amount <= 0) continue;
     const stock = town.localStockpile[id] ?? 0;
-    const target = clampResourceValue(stock + amount, resourceCapFor(id, town.buildings)) ?? stock;
+    let cap: number;
+    if (id === 'people') {
+      cap = RESOURCE_CAP_BASE;
+    } else {
+      if (storageCap < 0) storageCap = resourceCapFor(id, town.buildings);
+      cap = storageCap;
+    }
+    const target = clampResourceValue(stock + amount, cap) ?? stock;
     const added = Math.max(0, target - stock);
     if (added > 0) received[id] = added;
     if (amount > added) overflow[id] = amount - added;
@@ -82,10 +91,11 @@ export function planStockDeposit(
  */
 export function applyResourceDeltas(
   resources: Partial<Record<ResourceId, number>>,
-  deltas: Partial<Record<ResourceId, number>>,
+  deltas: Readonly<Partial<Record<ResourceId, number>>>,
   setClamped: (id: ResourceId, value: number) => void,
 ): void {
-  for (const id of RESOURCE_IDS) {
+  for (let i = 0; i < RESOURCE_IDS.length; i++) {
+    const id = RESOURCE_IDS[i]!;
     const delta = deltas[id];
     if (delta === undefined) continue;
     const current = resources[id] ?? 0;
@@ -102,6 +112,7 @@ export interface DailyRatesInput {
   populationClasses: PopulationClasses;
   resources: Readonly<Partial<Record<ResourceId, number>>>;
   activeModifiers: readonly ModifierInstance[];
+  classNeeds?: Readonly<Record<PopulationClass, ClassNeedState>>;
 }
 
 /**
@@ -111,7 +122,7 @@ export interface DailyRatesInput {
  */
 export function dailyRatesSnapshot(input: DailyRatesInput): Partial<Record<ResourceId, DailyRateRow>> {
   const { buildings, populationClasses, resources, activeModifiers } = input;
-  const needs = classNeedsSnapshot(buildings, resources);
+  const needs = input.classNeeds ?? classNeedsSnapshot(buildings, resources);
   const factorFor = (defId: string): number => needs[getBuildingDef(defId)?.classType ?? 'farmer'].factor;
   const cls = residentStockCharges(populationClasses);
   return computeDailyRates(

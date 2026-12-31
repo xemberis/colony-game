@@ -6,7 +6,6 @@ import type { BuildingDef, BuildingInstance, ModifierInstance } from '../data/sc
 import type { WorldMap } from '../data/mapSchema';
 import type { BuildingLogistics, RoadStatus } from './roadNetwork';
 import { computeTerrainOutputMul } from './terrainOutput';
-import { getAddDelta, getMulFactor } from './modifierAggregator';
 
 export interface ProductionContext {
   /** Missing resource entries mean zero stock. */
@@ -43,26 +42,116 @@ export interface ProductionTickResult {
   fractionalCarry: Partial<Record<ResourceId, number>>;
 }
 
-/** 把 resource id 映射到对应的 modifier target key（output / consumption）。 */
-function outputTargetFor(resId: ResourceId): ModifierTargetKey | null {
-  // 只列出 schema MODIFIER_TARGETS 中真正存在的 country_<r>_output keys
-  const map: Partial<Record<ResourceId, ModifierTargetKey>> = {
-    grain: 'country_grain_output',
-    wood: 'country_wood_output',
-    stone: 'country_stone_output',
-    gold: 'country_gold_output',
-    cloth: 'country_cloth_output',
-    bronze: 'country_bronze_output',
-    rite: 'country_rite_output',
-  };
-  return map[resId] ?? null;
+const OUTPUT_TARGET_MAP: Partial<Record<ResourceId, ModifierTargetKey>> = {
+  grain: 'country_grain_output',
+  wood: 'country_wood_output',
+  stone: 'country_stone_output',
+  gold: 'country_gold_output',
+  cloth: 'country_cloth_output',
+  bronze: 'country_bronze_output',
+  rite: 'country_rite_output',
+};
+
+const TARGET_TO_OUTPUT_RES: Partial<Record<ModifierTargetKey, ResourceId>> = {
+  country_grain_output: 'grain',
+  country_wood_output: 'wood',
+  country_stone_output: 'stone',
+  country_gold_output: 'gold',
+  country_cloth_output: 'cloth',
+  country_bronze_output: 'bronze',
+  country_rite_output: 'rite',
+};
+
+interface ProductionModifierTable {
+  outputMul: Readonly<Partial<Record<ResourceId, number>>>;
+  outputAdd: Readonly<Partial<Record<ResourceId, number>>>;
+  consumptionMul: Readonly<Partial<Record<ResourceId, number>>>;
+  consumptionAdd: Readonly<Partial<Record<ResourceId, number>>>;
 }
 
-function consumptionTargetFor(resId: ResourceId): ModifierTargetKey | null {
-  // 当前 schema 仅给 grain 定义了 country_grain_consumption；其他资源的 upkeep
-  // 不带 consumption modifier，默认 mul=1 add=0。
-  if (resId === 'grain') return 'country_grain_consumption';
-  return null;
+const EMPTY_PRODUCTION_MODIFIERS: ProductionModifierTable = (() => {
+  const outputMul: Partial<Record<ResourceId, number>> = {};
+  const outputAdd: Partial<Record<ResourceId, number>> = {};
+  const consumptionMul: Partial<Record<ResourceId, number>> = {};
+  const consumptionAdd: Partial<Record<ResourceId, number>> = {};
+  for (let i = 0; i < RESOURCE_IDS.length; i++) {
+    const r = RESOURCE_IDS[i]!;
+    outputMul[r] = 1;
+    outputAdd[r] = 0;
+    consumptionMul[r] = 1;
+    consumptionAdd[r] = 0;
+  }
+  return Object.freeze({
+    outputMul: Object.freeze(outputMul),
+    outputAdd: Object.freeze(outputAdd),
+    consumptionMul: Object.freeze(consumptionMul),
+    consumptionAdd: Object.freeze(consumptionAdd),
+  });
+})();
+
+function computeProductionModifiers(modifiers: readonly ModifierInstance[]): ProductionModifierTable {
+  if (modifiers.length === 0) return EMPTY_PRODUCTION_MODIFIERS;
+  const outputMul: Partial<Record<ResourceId, number>> = {};
+  const outputAdd: Partial<Record<ResourceId, number>> = {};
+  const consumptionMul: Partial<Record<ResourceId, number>> = {};
+  const consumptionAdd: Partial<Record<ResourceId, number>> = {};
+  for (let i = 0; i < RESOURCE_IDS.length; i++) {
+    const r = RESOURCE_IDS[i]!;
+    outputMul[r] = 1;
+    outputAdd[r] = 0;
+    consumptionMul[r] = 1;
+    consumptionAdd[r] = 0;
+  }
+  for (let i = 0; i < modifiers.length; i++) {
+    const effects = modifiers[i]!.effects;
+    for (let j = 0; j < effects.length; j++) {
+      const e = effects[j]!;
+      const outRes = TARGET_TO_OUTPUT_RES[e.target];
+      if (outRes) {
+        if (e.op === 'mul') outputMul[outRes] = outputMul[outRes]! * e.value;
+        else if (e.op === 'add') outputAdd[outRes] = outputAdd[outRes]! + e.value;
+      } else if (e.target === 'country_grain_consumption') {
+        if (e.op === 'mul') consumptionMul.grain = consumptionMul.grain! * e.value;
+        else if (e.op === 'add') consumptionAdd.grain = consumptionAdd.grain! + e.value;
+      }
+    }
+  }
+  return { outputMul, outputAdd, consumptionMul, consumptionAdd };
+}
+
+interface RecipeMeta {
+  consumes: [ResourceId, number][];
+  costs: [ResourceId, number, number][];
+}
+
+function buildRecipeMeta(def: BuildingDef): RecipeMeta {
+  const consumes: [ResourceId, number][] = [];
+  if (def.consumes) {
+    for (const [r, amount] of Object.entries(def.consumes) as [ResourceId, number][]) {
+      if (r !== 'people' && amount > 0) consumes.push([r, amount]);
+    }
+  }
+  const costs: [ResourceId, number, number][] = [];
+  for (const r of RESOURCE_IDS) {
+    if (r === 'people') continue;
+    const recipe = Math.max(0, def.consumes?.[r] ?? 0);
+    const upkeep = Math.max(0, def.upkeep[r] ?? 0);
+    if (recipe > 0 || upkeep > 0) costs.push([r, recipe, upkeep]);
+  }
+  return { consumes, costs };
+}
+
+const standardRecipeMeta = new Map<string, RecipeMeta>();
+for (const [id, def] of BUILDING_REGISTRY) {
+  standardRecipeMeta.set(id, buildRecipeMeta(def));
+}
+
+function recipeMetaFor(def: BuildingDef): RecipeMeta {
+  if (BUILDING_REGISTRY.get(def.id) === def) {
+    const cached = standardRecipeMeta.get(def.id);
+    if (cached) return cached;
+  }
+  return buildRecipeMeta(def);
 }
 
 /**
@@ -100,16 +189,46 @@ export function computeAdjacencyMul(
     if (ruleMul <= bestMul) continue;
     // 寻找一个 working 的相邻 partner
     let hit = false;
-    const candidates = workingByType ? workingByType.get(rule.partnerDefId) ?? [] : allBuildings;
-    for (const other of candidates) {
-      if (other === self) continue;
-      if (other.defId !== rule.partnerDefId) continue;
-      if (other.status !== 'working') continue;
-      const otherDef = defLookup(other.defId);
-      if (!otherDef) continue;
-      if (tileDistance(self, selfDef, other, otherDef) <= rule.range) {
-        hit = true;
-        break;
+    if (workingByType) {
+      const candidates = workingByType.get(rule.partnerDefId);
+      if (candidates && candidates.length > 0) {
+        const partnerDef = defLookup(rule.partnerDefId);
+        if (partnerDef) {
+          const ax0 = self.position.x;
+          const ay0 = self.position.y;
+          const ax1 = ax0 + selfDef.size.width - 1;
+          const ay1 = ay0 + selfDef.size.height - 1;
+          const pw = partnerDef.size.width - 1;
+          const ph = partnerDef.size.height - 1;
+          const range = rule.range;
+          for (let i = 0; i < candidates.length; i++) {
+            const other = candidates[i]!;
+            if (other === self) continue;
+            const bx0 = other.position.x;
+            const bx1 = bx0 + pw;
+            const dx = ax1 < bx0 ? bx0 - ax1 : (bx1 < ax0 ? ax0 - bx1 : 0);
+            if (dx > range) continue;
+            const by0 = other.position.y;
+            const by1 = by0 + ph;
+            const dy = ay1 < by0 ? by0 - ay1 : (by1 < ay0 ? ay0 - by1 : 0);
+            if (dx + dy <= range) {
+              hit = true;
+              break;
+            }
+          }
+        }
+      }
+    } else {
+      for (const other of allBuildings) {
+        if (other === self) continue;
+        if (other.defId !== rule.partnerDefId) continue;
+        if (other.status !== 'working') continue;
+        const otherDef = defLookup(other.defId);
+        if (!otherDef) continue;
+        if (tileDistance(self, selfDef, other, otherDef) <= rule.range) {
+          hit = true;
+          break;
+        }
       }
     }
     if (hit) {
@@ -161,23 +280,126 @@ function recipeDepths(definitions: ReadonlyMap<string, BuildingDef>) {
   return depth;
 }
 
+/** Zero-allocation fast path for accumulateRawProduction; returns best multiplier only. */
+function computeAdjacencyMulValue(
+  self: BuildingInstance,
+  selfDef: BuildingDef,
+  resource: ResourceId,
+  defLookup: (id: string) => BuildingDef | undefined,
+  workingByType: ReadonlyMap<string, BuildingInstance[]>,
+  sortedTypes: Set<string>,
+): number {
+  const rules = selfDef.adjacencyBonus;
+  if (!rules || rules.length === 0) return 1;
+  let bestMul = 1;
+  const ax0 = self.position.x;
+  const ay0 = self.position.y;
+  const ax1 = ax0 + selfDef.size.width - 1;
+  const ay1 = ay0 + selfDef.size.height - 1;
+  for (let r = 0; r < rules.length; r++) {
+    const rule = rules[r]!;
+    if (rule.resource !== resource) continue;
+    const ruleMul = rule.outputMul ?? 1;
+    if (ruleMul <= bestMul) continue;
+    const candidates = workingByType.get(rule.partnerDefId);
+    if (!candidates || candidates.length === 0) continue;
+    const partnerDef = defLookup(rule.partnerDefId);
+    if (!partnerDef) continue;
+    const pw = partnerDef.size.width - 1;
+    const ph = partnerDef.size.height - 1;
+    const range = rule.range;
+    const len = candidates.length;
+    if (len >= 16) {
+      if (!sortedTypes.has(rule.partnerDefId)) {
+        candidates.sort((a, b) => a.position.x - b.position.x);
+        sortedTypes.add(rule.partnerDefId);
+      }
+      const minBx0 = ax0 - pw - range;
+      const maxBx0 = ax1 + range;
+      let lo = 0;
+      let hi = len;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (candidates[mid]!.position.x < minBx0) lo = mid + 1;
+        else hi = mid;
+      }
+      for (let i = lo; i < len; i++) {
+        const other = candidates[i]!;
+        const bx0 = other.position.x;
+        if (bx0 > maxBx0) break;
+        if (other === self) continue;
+        const bx1 = bx0 + pw;
+        const dx = ax1 < bx0 ? bx0 - ax1 : (bx1 < ax0 ? ax0 - bx1 : 0);
+        const by0 = other.position.y;
+        const by1 = by0 + ph;
+        const dy = ay1 < by0 ? by0 - ay1 : (by1 < ay0 ? ay0 - by1 : 0);
+        if (dx + dy <= range) {
+          bestMul = ruleMul;
+          break;
+        }
+      }
+    } else {
+      for (let i = 0; i < len; i++) {
+        const other = candidates[i]!;
+        if (other === self) continue;
+        const bx0 = other.position.x;
+        const bx1 = bx0 + pw;
+        const dx = ax1 < bx0 ? bx0 - ax1 : (bx1 < ax0 ? ax0 - bx1 : 0);
+        if (dx > range) continue;
+        const by0 = other.position.y;
+        const by1 = by0 + ph;
+        const dy = ay1 < by0 ? by0 - ay1 : (by1 < ay0 ? ay0 - by1 : 0);
+        if (dx + dy <= range) {
+          bestMul = ruleMul;
+          break;
+        }
+      }
+    }
+  }
+  return bestMul;
+}
+
 // The built-in recipe catalog is static. Custom recipes still resolve against their supplied definitions.
 const standardRecipeDepths = recipeDepths(BUILDING_REGISTRY);
+const STANDARD_MAX_DEPTH = Math.max(0, ...standardRecipeDepths.values());
+
+interface WorkingEntry {
+  index: number;
+  building: BuildingInstance;
+  def: BuildingDef;
+  meta: RecipeMeta;
+}
 
 function productionLayers(
-  entries: { index: number; building: BuildingInstance; def: BuildingDef }[],
+  entries: WorkingEntry[],
   catalog?: readonly BuildingDef[],
 ) {
   let depth = standardRecipeDepths;
-  if (catalog !== BUILDINGS || entries.some(({ def }) => BUILDING_REGISTRY.get(def.id) !== def)) {
-    const definitions = new Map((catalog ?? []).map(def => [def.id, def]));
-    for (const { def } of entries) definitions.set(def.id, def);
-    depth = recipeDepths(definitions);
+  let maxDepth = STANDARD_MAX_DEPTH;
+  let custom = catalog !== undefined && catalog !== BUILDINGS;
+  if (!custom) {
+    for (let i = 0; i < entries.length; i++) {
+      const def = entries[i]!.def;
+      if (BUILDING_REGISTRY.get(def.id) !== def) {
+        custom = true;
+        break;
+      }
+    }
   }
-  const layers = Array.from({ length: 1 + Math.max(0, ...depth.values()) }, (): typeof entries => []);
-  for (const entry of entries) {
-    const rank = depth.get(entry.def.id)!;
-    layers[rank]!.push(entry);
+  if (custom) {
+    const definitions = new Map((catalog ?? []).map(def => [def.id, def]));
+    for (let i = 0; i < entries.length; i++) {
+      const def = entries[i]!.def;
+      definitions.set(def.id, def);
+    }
+    depth = recipeDepths(definitions);
+    maxDepth = Math.max(0, ...depth.values());
+  }
+  const layers: (typeof entries)[] = new Array(1 + maxDepth);
+  for (let i = 0; i < layers.length; i++) layers[i] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    layers[depth.get(entry.def.id)!]!.push(entry);
   }
   return layers;
 }
@@ -192,92 +414,164 @@ function accumulateRawProduction(
   modifiers: readonly ModifierInstance[],
   context: ProductionContext,
   carry: Readonly<ResourceBag> = {},
+  needDetails = true,
 ) {
   const rawOutput: ResourceBag = {};
   const rawUpkeep: ResourceBag = {};
+  if (buildings.length === 0) {
+    return {
+      rawOutput,
+      rawUpkeep,
+      buildingDetails: [] as BuildingProductionDetail[],
+      modTable: computeProductionModifiers(modifiers),
+    };
+  }
+  const buildingDetails: BuildingProductionDetail[] = needDetails ? new Array(buildings.length) : [];
+  if (needDetails) {
+    const logisticsList = context.logistics;
+    for (let buildingIndex = 0; buildingIndex < buildings.length; buildingIndex++) {
+      const log = logisticsList?.[buildingIndex];
+      buildingDetails[buildingIndex] = {
+        logisticsFactor: log?.logisticsFactor ?? 1,
+        roadStatus: log?.roadStatus ?? 'unrestricted',
+        buildingIndex, inputSupplyRatio: 0, shortageResource: null, limitingResource: null,
+        actualOutput: {}, actualConsumption: {},
+      };
+    }
+  }
+  const entries: WorkingEntry[] = [];
+  let hasAnyAdj = false;
+  for (let index = 0; index < buildings.length; index++) {
+    const building = buildings[index]!;
+    if (building.status !== 'working') continue;
+    const def = defLookup(building.defId);
+    if (!def) continue;
+    if (!hasAnyAdj && def.adjacencyBonus && def.adjacencyBonus.length > 0) hasAnyAdj = true;
+    entries.push({ index, building, def, meta: recipeMetaFor(def) });
+  }
+  const modTable = computeProductionModifiers(modifiers);
+  if (entries.length === 0) {
+    return { rawOutput, rawUpkeep, buildingDetails, modTable };
+  }
+  let workingByType: Map<string, BuildingInstance[]> | null = null;
+  let sortedTypes: Set<string> | null = null;
+  if (hasAnyAdj) {
+    workingByType = new Map<string, BuildingInstance[]>();
+    sortedTypes = new Set<string>();
+    for (let i = 0; i < entries.length; i++) {
+      const b = entries[i]!.building;
+      const group = workingByType.get(b.defId);
+      if (group) group.push(b);
+      else workingByType.set(b.defId, [b]);
+    }
+  }
+  const factorCache = new Map<string, number>();
   const available: ResourceBag = {};
-  const buildingDetails: BuildingProductionDetail[] = buildings.map((_, buildingIndex) => ({
-    logisticsFactor: context.logistics?.[buildingIndex]?.logisticsFactor ?? 1,
-    roadStatus: context.logistics?.[buildingIndex]?.roadStatus ?? 'unrestricted',
-    buildingIndex, inputSupplyRatio: 0, shortageResource: null, limitingResource: null,
-    actualOutput: {}, actualConsumption: {},
-  }));
-  const workingByType = new Map<string, BuildingInstance[]>();
-  const entries = buildings.flatMap((building, index) => {
-    const def = building.status === 'working' ? defLookup(building.defId) : undefined;
-    if (!def) return [];
-    const group = workingByType.get(building.defId);
-    if (group) group.push(building);
-    else workingByType.set(building.defId, [building]);
-    return [{ index, building, def }];
-  });
-  for (const r of RESOURCE_IDS) {
-    const target = outputTargetFor(r);
-    const upkeepTarget = consumptionTargetFor(r);
+  const { outputMul: outputMulByRes, outputAdd: outputAddByRes, consumptionMul: consumptionMulByRes, consumptionAdd: consumptionAddByRes } = modTable;
+  for (let i = 0; i < RESOURCE_IDS.length; i++) {
+    const r = RESOURCE_IDS[i]!;
     // A negative carry or national output penalty offsets today's harvest before workshops draw on it.
     // Clamp only when computing a supply ratio, after adding the preceding layers' output.
     available[r] = (context.resources?.[r] ?? 0) + (carry[r] ?? 0)
-      + (target ? getAddDelta(target, modifiers) : 0)
-      - (upkeepTarget ? getAddDelta(upkeepTarget, modifiers) : 0);
+      + outputAddByRes[r]!
+      - consumptionAddByRes[r]!;
   }
-  const consumptionMul = (r: ResourceId) => {
-    const target = consumptionTargetFor(r);
-    return target ? getMulFactor(target, modifiers) : 1;
-  };
-  for (const layer of productionLayers(entries, context.definitions)) {
-    const demand: ResourceBag = {};
-    for (const { def } of layer) {
-      for (const [r, amount] of Object.entries(def.consumes ?? {}) as [ResourceId, number][]) {
-        if (r !== 'people' && amount > 0) demand[r] = (demand[r] ?? 0) + amount * consumptionMul(r);
+  const layers = productionLayers(entries, context.definitions);
+  let lastNonEmptyLayer = -1;
+  for (let l = layers.length - 1; l >= 0; l--) {
+    if (layers[l]!.length > 0) { lastNonEmptyLayer = l; break; }
+  }
+  for (let l = 0; l <= lastNonEmptyLayer; l++) {
+    const layer = layers[l]!;
+    if (layer.length === 0) continue;
+    const hasNextLayer = l < lastNonEmptyLayer;
+    let demand: ResourceBag | null = null;
+    for (let e = 0; e < layer.length; e++) {
+      const consumes = layer[e]!.meta.consumes;
+      if (consumes.length === 0) continue;
+      if (demand === null) demand = {};
+      for (let i = 0; i < consumes.length; i++) {
+        const [r, amount] = consumes[i]!;
+        demand[r] = (demand[r] ?? 0) + amount * consumptionMulByRes[r]!;
       }
     }
     // Snapshot ratios before any member settles: equal recipes get equal supply.
-    const ratios: ResourceBag = {};
-    for (const r of RESOURCE_IDS) {
-      if ((demand[r] ?? 0) > 0) ratios[r] = Math.min(1, Math.max(0, available[r] ?? 0) / demand[r]!);
+    let ratios: ResourceBag | null = null;
+    if (demand !== null) {
+      ratios = {};
+      for (let i = 0; i < RESOURCE_IDS.length; i++) {
+        const r = RESOURCE_IDS[i]!;
+        const d = demand[r];
+        if (d && d > 0) ratios[r] = Math.min(1, Math.max(0, available[r] ?? 0) / d);
+      }
     }
-    const layerOutput: ResourceBag = {};
-    for (const { building, def, index } of layer) {
-      const detail = buildingDetails[index]!;
+    const layerOutput: ResourceBag | null = hasNextLayer ? {} : null;
+    for (let e = 0; e < layer.length; e++) {
+      const { building, def, index, meta } = layer[e]!;
+      const detail = needDetails ? buildingDetails[index]! : undefined;
       let ratio = 1;
       let limiting: ResourceId | null = null;
-      for (const [r, amount] of Object.entries(def.consumes ?? {}) as [ResourceId, number][]) {
-        if (r !== 'people' && amount > 0 && (ratios[r] ?? 1) < ratio) {
-          ratio = ratios[r]!;
-          limiting = r;
+      if (ratios !== null && meta.consumes.length > 0) {
+        for (let i = 0; i < meta.consumes.length; i++) {
+          const r = meta.consumes[i]![0];
+          const rr = ratios[r] ?? 1;
+          if (rr < ratio) {
+            ratio = rr;
+            limiting = r;
+          }
         }
       }
-      detail.inputSupplyRatio = ratio;
-      detail.limitingResource = limiting;
-      detail.shortageResource = ratio < 0.1 ? limiting : null;
+      if (detail) {
+        detail.inputSupplyRatio = ratio;
+        detail.limitingResource = limiting;
+        detail.shortageResource = ratio < 0.1 ? limiting : null;
+      }
       const terrainMul = context.worldMap
         ? computeTerrainOutputMul(def, building.position.x, building.position.y, context.worldMap) : 1;
-      for (const output of def.output) {
-        const r = output.resource;
-        const amount = output.perDay * computeAdjacencyMul(building, def, r, buildings, defLookup, workingByType).mul
-          * buildingFactor(building.defId) * terrainMul * ratio * detail.logisticsFactor
-          * (context.settlementBiomeMul?.[r] ?? 1);
-        rawOutput[r] = (rawOutput[r] ?? 0) + amount;
-        const target = outputTargetFor(r);
-        const actual = amount * (target ? getMulFactor(target, modifiers) : 1);
-        detail.actualOutput[r] = (detail.actualOutput[r] ?? 0) + actual;
-        layerOutput[r] = (layerOutput[r] ?? 0) + actual;
+      let bFactor = factorCache.get(building.defId);
+      if (bFactor === undefined) {
+        bFactor = buildingFactor(building.defId);
+        factorCache.set(building.defId, bFactor);
       }
-      for (const r of RESOURCE_IDS) {
-        if (r === 'people') continue;
-        const recipe = Math.max(0, def.consumes?.[r] ?? 0) * ratio;
-        const upkeep = Math.max(0, def.upkeep[r] ?? 0);
+      const logisticsFactor = detail ? detail.logisticsFactor : (context.logistics?.[index]?.logisticsFactor ?? 1);
+      const commonMul = bFactor * terrainMul * ratio * logisticsFactor;
+      const hasAdj = hasAnyAdj && !!(def.adjacencyBonus && def.adjacencyBonus.length > 0);
+      for (let i = 0; i < def.output.length; i++) {
+        const output = def.output[i]!;
+        const r = output.resource;
+        const adjMul = hasAdj
+          ? computeAdjacencyMulValue(building, def, r, defLookup, workingByType!, sortedTypes!)
+          : 1;
+        const amount = output.perDay * adjMul * commonMul * (context.settlementBiomeMul?.[r] ?? 1);
+        rawOutput[r] = (rawOutput[r] ?? 0) + amount;
+        if (detail || layerOutput !== null) {
+          const actual = amount * outputMulByRes[r]!;
+          if (detail) detail.actualOutput[r] = (detail.actualOutput[r] ?? 0) + actual;
+          if (layerOutput !== null) layerOutput[r] = (layerOutput[r] ?? 0) + actual;
+        }
+      }
+      for (let i = 0; i < meta.costs.length; i++) {
+        const [r, recipeBase, upkeep] = meta.costs[i]!;
+        const recipe = recipeBase * ratio;
         if (recipe === 0 && upkeep === 0) continue;
         rawUpkeep[r] = (rawUpkeep[r] ?? 0) + recipe + upkeep;
-        const actual = (recipe + upkeep) * consumptionMul(r);
-        detail.actualConsumption[r] = actual;
-        available[r] = (available[r] ?? 0) - actual;
+        if (detail || hasNextLayer) {
+          const actual = (recipe + upkeep) * consumptionMulByRes[r]!;
+          if (detail) detail.actualConsumption[r] = actual;
+          if (hasNextLayer) available[r] = (available[r] ?? 0) - actual;
+        }
       }
     }
     // A layer cannot consume its own newly created output.
-    for (const r of RESOURCE_IDS) available[r] = (available[r] ?? 0) + (layerOutput[r] ?? 0);
+    if (layerOutput !== null) {
+      for (let i = 0; i < RESOURCE_IDS.length; i++) {
+        const r = RESOURCE_IDS[i]!;
+        const add = layerOutput[r];
+        if (add) available[r] = (available[r] ?? 0) + add;
+      }
+    }
   }
-  return { rawOutput, rawUpkeep, buildingDetails };
+  return { rawOutput, rawUpkeep, buildingDetails, modTable };
 }
 
 /**
@@ -295,8 +589,8 @@ export function computeProductionTick(
   context: ProductionContext = {},
 ): ProductionTickResult {
   // 1) 累加 raw output / upkeep（不含 country modifier，但已应用相邻加成）
-  const { rawOutput, rawUpkeep, buildingDetails } = accumulateRawProduction(
-    buildings, defLookup, buildingFactor, modifiers, context, prevCarry,
+  const { rawOutput, rawUpkeep, buildingDetails, modTable } = accumulateRawProduction(
+    buildings, defLookup, buildingFactor, modifiers, context, prevCarry, true,
   );
 
   // 2) 对每种资源：计算 effective output / upkeep，得到 net delta（带分数累加器）
@@ -304,28 +598,15 @@ export function computeProductionTick(
   const detail: Partial<Record<ResourceId, { rawOutput: number; rawUpkeep: number; net: number }>> = {};
   const fractionalCarry: Partial<Record<ResourceId, number>> = {};
 
-  for (const r of RESOURCE_IDS) {
+  for (let i = 0; i < RESOURCE_IDS.length; i++) {
+    const r = RESOURCE_IDS[i]!;
     const ro = rawOutput[r] ?? 0;
     const ru = rawUpkeep[r] ?? 0;
     const carryIn = prevCarry[r] ?? 0;
     if (ro === 0 && ru === 0 && carryIn === 0) continue;
 
-    let effOutput = ro;
-    let effUpkeep = ru;
-
-    const oTarget = outputTargetFor(r);
-    if (oTarget) {
-      const mul = getMulFactor(oTarget, modifiers);
-      const add = getAddDelta(oTarget, modifiers);
-      effOutput = ro * mul + add;
-    }
-
-    const cTarget = consumptionTargetFor(r);
-    if (cTarget) {
-      const mul = getMulFactor(cTarget, modifiers);
-      const add = getAddDelta(cTarget, modifiers);
-      effUpkeep = ru * mul + add;
-    }
+    const effOutput = ro * modTable.outputMul[r]! + modTable.outputAdd[r]!;
+    const effUpkeep = ru * modTable.consumptionMul[r]! + modTable.consumptionAdd[r]!;
 
     // 分数累加器：把 carryIn 加进 raw net，向 0 截断取整为本 tick delta，剩下作为下次 carry
     const rawNet = effOutput - effUpkeep + carryIn;
@@ -342,7 +623,8 @@ export function computeProductionTick(
 /** 便利函数：把 ProductionTickResult.deltas 加到一个现有 ResourceBag（用于 dry-run / UI 预览）。 */
 export function applyDeltasToBag(bag: ResourceBag, deltas: Partial<Record<ResourceId, number>>): ResourceBag {
   const out: ResourceBag = { ...bag };
-  for (const r of RESOURCE_IDS) {
+  for (let i = 0; i < RESOURCE_IDS.length; i++) {
+    const r = RESOURCE_IDS[i]!;
     const d = deltas[r];
     if (d === undefined || d === 0) continue;
     out[r] = (out[r] ?? 0) + d;
@@ -386,33 +668,23 @@ export function computeDailyRates(
   buildingFactor: (defId: string) => number = () => 1,
   context: ProductionContext = {},
 ): Partial<Record<ResourceId, DailyRateRow>> {
-  const { rawOutput, rawUpkeep } = accumulateRawProduction(
-    buildings, defLookup, buildingFactor, modifiers, context, context.fractionalCarry,
+  const { rawOutput, rawUpkeep, modTable } = accumulateRawProduction(
+    buildings, defLookup, buildingFactor, modifiers, context, context.fractionalCarry, false,
   );
-  const popConsumeOf: Partial<Record<ResourceId, number>> = {
-    grain: populationConsumption.grain,
-    cloth: populationConsumption.cloth,
-    bronze: populationConsumption.bronze,
-    gold: populationConsumption.gold,
-  };
 
   const out: Partial<Record<ResourceId, DailyRateRow>> = {};
-  for (const r of RESOURCE_IDS) {
+  for (let i = 0; i < RESOURCE_IDS.length; i++) {
+    const r = RESOURCE_IDS[i]!;
     const ro = rawOutput[r] ?? 0;
     const ru = rawUpkeep[r] ?? 0;
-    let effOutput = ro;
-    let effUpkeep = ru;
+    const effOutput = ro * modTable.outputMul[r]! + modTable.outputAdd[r]!;
+    const effUpkeep = ru * modTable.consumptionMul[r]! + modTable.consumptionAdd[r]!;
 
-    const oTarget = outputTargetFor(r);
-    if (oTarget) {
-      effOutput = ro * getMulFactor(oTarget, modifiers) + getAddDelta(oTarget, modifiers);
-    }
-    const cTarget = consumptionTargetFor(r);
-    if (cTarget) {
-      effUpkeep = ru * getMulFactor(cTarget, modifiers) + getAddDelta(cTarget, modifiers);
-    }
-
-    const popConsume = popConsumeOf[r] ?? 0;
+    const popConsume = r === 'grain' ? populationConsumption.grain
+      : r === 'cloth' ? populationConsumption.cloth
+      : r === 'bronze' ? populationConsumption.bronze
+      : r === 'gold' ? populationConsumption.gold
+      : 0;
     const produced = effOutput;
     const consumed = effUpkeep + popConsume;
     const net = produced - consumed;

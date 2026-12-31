@@ -23,8 +23,8 @@ export async function importSlotOccupied(primary: string): Promise<boolean> {
   return await entryExists(primary) || await entryExists(`${primary}.bak`);
 }
 
-/** Read a bounded regular-file snapshot and validate it without loading a game. */
-export async function readSaveImport(filePath: string, maxSaveUnits: number): Promise<Buffer | null> {
+/** Check that the exact bytes can cross devices through the manual-slot importer. */
+export async function readTransferableSave(filePath: string, maxSaveUnits: number): Promise<Buffer | null> {
   try {
     const { bytes, json } = await readSaveSnapshot(filePath, maxSaveUnits);
     const parsed: unknown = JSON.parse(json, (key, value: unknown) => {

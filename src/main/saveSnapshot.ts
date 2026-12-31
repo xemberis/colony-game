@@ -11,18 +11,24 @@ export async function readSaveSnapshot(path: string, maxUnits: number): Promise<
   const file = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   let bytes: Buffer;
   try {
-    const info = await file.stat();
-    if (!info.isFile() || info.size > maxUnits * 3) throw new Error('存档文件无效或过大');
+    const info = await file.stat({ bigint: true });
+    const size = Number(info.size);
+    if (!info.isFile() || size > maxUnits * 3) throw new Error('存档文件无效或过大');
     // Check for growth without reading an unbounded stream. Always read from
     // this handle so an atomic rename cannot mix two generations.
-    const buffer = Buffer.allocUnsafe(info.size + 1);
+    const buffer = Buffer.allocUnsafe(size + 1);
     let offset = 0;
     while (offset < buffer.length) {
       const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, offset);
       if (bytesRead === 0) break;
       offset += bytesRead;
     }
-    if (offset !== info.size) throw new Error('读取期间存档大小发生变化，请重试');
+    if (offset !== size) throw new Error('读取期间存档大小发生变化，请重试');
+    // Recheck the same handle: an in-place rewrite can change the bytes without changing the length.
+    const after = await file.stat({ bigint: true });
+    if (after.size !== info.size || after.mtimeNs !== info.mtimeNs) {
+      throw new Error('读取期间存档内容发生变化，请重试');
+    }
     bytes = buffer.subarray(0, offset);
   } finally {
     await file.close();

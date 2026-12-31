@@ -69,6 +69,14 @@ export function tryTrade(
   };
 }
 
+const NOOP_TRADE_TICK: Readonly<{
+  resourceDeltas: Readonly<Partial<Record<ResourceId, number>>>;
+  stateDelta: Readonly<Partial<NpcCountryState>>;
+}> = Object.freeze({
+  resourceDeltas: Object.freeze({}),
+  stateDelta: Object.freeze({}),
+});
+
 /**
  * Daily trade tick：当 tradeRoute=true 且 cooldown 归 0，发放本期收益。
  * archetype=commercial 给加成。返回 patch；调用方在 day tick 里 batch apply。
@@ -77,14 +85,14 @@ export function computeTradeTick(
   npcDef: NpcCountryDef,
   npcState: NpcCountryState,
 ): {
-  resourceDeltas: Partial<Record<ResourceId, number>>;
-  stateDelta: Partial<NpcCountryState>;
+  resourceDeltas: Readonly<Partial<Record<ResourceId, number>>>;
+  stateDelta: Readonly<Partial<NpcCountryState>>;
 } {
   if (!npcState.tradeRoute || npcState.warStatus === 'war') {
-    return { resourceDeltas: {}, stateDelta: {} };
+    return NOOP_TRADE_TICK;
   }
   if (npcState.tradeCooldown > 0) {
-    return { resourceDeltas: {}, stateDelta: { tradeCooldown: npcState.tradeCooldown - 1 } };
+    return { resourceDeltas: NOOP_TRADE_TICK.resourceDeltas, stateDelta: { tradeCooldown: npcState.tradeCooldown - 1 } };
   }
   // cooldown 归 0：发放
   const baseGold = 20;

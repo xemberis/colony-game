@@ -19,6 +19,7 @@ import { dayToCalendar, SEASON_NAMES, MAX_CALENDAR_DAY } from './calendar';
 import type { RoadCell } from './roadPath';
 import { computeElegance, tileElegance } from './eleganceSystem';
 import { computeRoadNetwork } from './roadNetwork';
+import { classNeedsSnapshot, classNeedsSnapshotFromWorking, type ClassNeedState } from './classNeeds';
 import { farmYieldAt, planFarms } from './farmPlan';
 import { evaluateHousing, housingCoverage, housingTarget, isAdvancedHousing } from './housingEvolution';
 import { planRoadBatch, roadUndoBlocker, stoneDebit, type RoadBatchPreview, type RoadBatchResult, type RoadEdit } from './roadPlacement';
@@ -26,7 +27,7 @@ import { aabbOverlap, canPlace, canPlaceFootprint } from './placementSystem';
 import { meetsTerrainPlacement } from './terrainOutput';
 import type { MapBounds, PlacementResult } from './placementSystem';
 import { DEFAULT_MAP_SIZE, generateMap } from './mapGen';
-import { serialize } from './saveLoad';
+import { serialize, stringifySerializedSave, type SaveTilesCache } from './saveLoad';
 import { WorldMapAccessor } from './worldMap';
 import type { DailyRateRow, ProductionTickResult } from './productionSystem';
 // c1023-01：域一（经济/资源）逻辑外迁——纯计算件收进 domains/resourceDomain，GameStore 保持薄委托
@@ -37,7 +38,7 @@ import {
 // c1023-02：域二（人口/社会）逻辑外迁——纯计算件收进 domains/populationDomain，GameStore 保持薄委托
 import {
   housingCapFor, employedLaborOf, routeLaborOf, idleLaborOf, recruitToClasses, shrinkClasses,
-  tryStartConversion, populationTickStep, starvationTickStep, classNeedsGaps, type PopulationTickOutcome,
+  tryStartConversion, populationTickStep, starvationTickStep, type PopulationTickOutcome,
 } from './domains/populationDomain';
 // c1023-03：域三（军事/外交）逻辑外迁——纯计算件收进 domains/militaryDomain，GameStore 保持薄委托
 import {
@@ -63,6 +64,7 @@ import { npcDynamicsTickStep, storyTickStep, advanceChapterStep, pushStoryAxisSt
 import { tryAdoptPolicy, type AdoptPolicyResult } from './policySystem';
 import { tryAdoptDecree, type AdoptDecreeResult } from './decreeSystem';
 import { selectContext } from './eventEngine';
+import { daysUntilEventWindow } from './eventTempo';
 import { applyModifiers, aggregateModifiers } from './modifierAggregator';
 import type { CountryMetrics } from './dslEval';
 import { createRng } from './rng';
@@ -81,8 +83,8 @@ import {
 } from './ultimatum';
 import { computeScoreCard, type ScoreCard } from './scoreCard';
 import { applySeasonTransition, isSeasonModifier } from './seasonSystem';
-import { createBreathingState, tickBreathingToast, tickBreathingBulletin, type BreathingState, type BreathingContext } from './breathingSystem';
-import { checkHistorian, type HistorianContext } from './historianSystem';
+import { createBreathingState, tickBreathingToast, tickBreathingBulletin, DEFAULT_BREATHING_CONFIG, type BreathingState, type BreathingContext } from './breathingSystem';
+import { checkHistorian, HISTORIAN_ADVICES, type HistorianContext } from './historianSystem';
 import { buildDayPipeline, runDayPipeline } from './dayPipeline';
 import {
   WRATH_CRISIS_DELTA, WRATH_DEMAND_ACCEPTED, WRATH_DEMAND_REJECTED,
@@ -104,9 +106,9 @@ import {
 import type { GameStateEventMap } from './stateEvents';
 import { summarizeSave, type Founding } from '../../shared/saveMeta';
 import type { PopulationClasses, PopulationClass, ConversionOrder } from '../data/populationClass';
-import { createDefaultPopulation, totalPopulation } from '../data/populationClass';
+import { createDefaultPopulation, POPULATION_CLASSES, totalPopulation } from '../data/populationClass';
 import { computeClassOccupation, getIdleByClass, tickConversionQueue, applyConversion, residentStockCharges, type ClassOccupation } from './populationClassSystem';
-import { type FactionState, createFactionState, tickFaction, resolveDemand, scheduleFactionEvent } from './factionSystem';
+import { type FactionState, createFactionState, tickFaction, resolveDemand, scheduleFactionEvent, shouldActivateFactions } from './factionSystem';
 import { FACTION_NAMES } from '../data/factions';
 import { type MegaProjectProgress, tickProject, getProjectReward, canAffordPhase } from './megaProjectSystem';
 import { MEGA_PROJECTS } from '../data/megaProjects';
@@ -158,6 +160,7 @@ export const STATE_EVENTS = {
   TRADE_ROUTE_RAIDED: 'state:tradeRouteRaided',
   RESOURCES_CHANGED: 'state:resourcesChanged',
   DAY_TICK: 'state:dayTick',
+  DAY_SETTLED: 'state:daySettled',
   SEASON_TICK: 'state:seasonTick',
   YEAR_TICK: 'state:yearTick',
   MODIFIER_ADDED: 'state:modifierAdded',
@@ -317,6 +320,8 @@ export interface GameState {
   endgameAscendDay: number | null;
   /** C2：上一次终局波次日期（null=未放过） */
   endgameLastWaveDay: number | null;
+  /** 已明确结算的波次数。旧档缺此字段时从 0 起。 */
+  endgameWavesSurvived?: number;
   playerMilitaryPower: number;
   /** Phase1 国格阶梯：当前国格级（0..5，0=聚落） */
   grade: number;
@@ -422,6 +427,7 @@ function makeDefaultState(): GameState {
     relicSites: [],
     endgameAscendDay: null,
     endgameLastWaveDay: null,
+    endgameWavesSurvived: 0,
     playerMilitaryPower: 30,
     grade: 0,
     gradeReached: 0,
@@ -463,8 +469,187 @@ export class GameStore implements IStateEventEmitter {
     elegance?: ReturnType<typeof computeElegance>;
     roadNetwork?: ReturnType<typeof computeRoadNetwork>;
     housingServices?: ReturnType<typeof housingCoverage>;
+    dailyRates?: {
+      logisticsRef: unknown;
+      buildingsRef: unknown;
+      buildingsLen: number;
+      modifiersRef: unknown;
+      modLen: number;
+      modIds: string[];
+      modEffectsLens: number[];
+      modRemainingDays: number[];
+      mapRef: unknown;
+      isCapital: boolean;
+      farmer: number;
+      worker: number;
+      soldier: number;
+      scholar: number;
+      stocks: number[];
+      carryRef: Partial<Record<ResourceId, number>>;
+      carryKeyCount: number;
+      carryValues: Partial<Record<ResourceId, number>>;
+      value: Partial<Record<ResourceId, DailyRateRow>>;
+    };
+    housingUpgrade?: {
+      buildingsRef: unknown;
+      buildingsLen: number;
+      eleganceRef: unknown;
+      servicesRef: unknown;
+      resourcesRef: Readonly<SettlementState['localStockpile']>;
+      resourceVals: number[];
+      value: { eligible: number; candidates: number; missing: { reason: string; count: number }[] };
+    };
+    classNeeds?: {
+      grainOk: boolean;
+      riteOk: boolean;
+      value: Record<PopulationClass, ClassNeedState>;
+    };
+    storageCap?: {
+      rev: number;
+      buildingsRef: unknown;
+      buildingsLen: number;
+      value: number;
+    };
   }>();
   private active!: SettlementState;
+  private capital!: SettlementState;
+  private nationalBuildingRev = 0;
+  private nationalBuildingsCache?: { rev: number; settlementsLen: number; activeLen: number; value: BuildingInstance[] };
+  private workingDefIdsCache?: { rev: number; buildingsLen: number; value: ReadonlySet<string> };
+  private completedDecreeSetCache?: { ref: readonly string[]; len: number; value: ReadonlySet<string> };
+  private completedDecreeIdsCache?: { ref: readonly string[]; len: number; value: readonly string[] };
+  private seenJitHintsSetCache?: { ref: readonly string[]; len: number; value: ReadonlySet<string>; allHistorianSeen: boolean };
+  private tickCalBefore!: ReturnType<typeof dayToCalendar>;
+  private tickCalAfter!: ReturnType<typeof dayToCalendar>;
+  private readonly dayPipeline = buildDayPipeline({
+    modifierExpiry: () => this.runModifierExpiryPhase(),
+    seasonTransition: () => this.runSeasonTransitionPhase(this.tickCalBefore, this.tickCalAfter),
+    construction: () => this.runConstructionPhase(),
+    calendarEvents: () => this.runCalendarEventsPhase(this.tickCalBefore, this.tickCalAfter),
+    production: () => this.runProductionTick(),
+    military: () => this.runMilitaryTick(),
+    decrees: () => this.runDecreeTick(),
+    events: () => this.runEventTick(),
+    diplomacy: () => this.runDiplomacyTick(),
+    npcDynamics: () => this.runNpcDynamicsTick(),
+    population: () => this.runPopulationTick(),
+    conversion: () => this.runConversionTick(),
+    starvation: () => this.runStarvationTick(),
+    crisis: () => this.runCrisisTick(),
+    grade: () => this.runGradeTick(),
+    factions: () => this.runFactionTick(),
+    megaProjects: () => this.runMegaProjectTick(),
+    endgame: () => this.runEndgamePhase(),
+    story: () => this.runStoryTick(),
+    breathing: () => this.runBreathingTick(),
+    historian: () => this.runHistorianTick(),
+    sentimentSettle: () => this.runSentimentSettlePhase(),
+  });
+  private adoptedPolicyRev = 0;
+  private adoptedPolicySetCache?: { ref: readonly unknown[]; len: number; rev: number; value: ReadonlySet<string> };
+  private classNeedsGapsCache?: { rev: number; buildingsLen: number; grainOk: boolean; riteOk: boolean; value: Record<PopulationClass, string[]> };
+  private nationalClassNeedsCache?: { rev: number; buildingsLen: number; grainOk: boolean; riteOk: boolean; value: Record<PopulationClass, ClassNeedState> };
+  private employedLaborCache?: {
+    rev: number;
+    buildingsLen: number;
+    routesRef: unknown;
+    routesLen: number;
+    routeIds: string[];
+    routePaused: boolean[];
+    routeModes: string[];
+    value: number;
+  };
+  private housingCapCache?: {
+    rev: number;
+    buildingsLen: number;
+    mode: string;
+    modifiersRef: unknown;
+    modifiersLen: number;
+    modIds: string[];
+    modRemainingDays: number[];
+    value: number;
+  };
+  private classOccupationCache?: { rev: number; buildingsLen: number; value: Readonly<ClassOccupation> };
+  private populationClassesCache?: { farmer: number; worker: number; soldier: number; scholar: number; snap: Readonly<PopulationClasses> };
+  private npcCountriesCache?: { ref: readonly NpcCountryState[]; value: readonly NpcCountryState[] };
+  private availableUnitTypesCache?: { grade: number; working: ReadonlySet<string>; policies: ReadonlySet<string>; value: readonly UnitType[] };
+  private militaryPowerCache?: {
+    soldier: number;
+    grade: number;
+    working: ReadonlySet<string>;
+    policies: ReadonlySet<string>;
+    generalsRef: readonly GeneralState[];
+    generalsLen: number;
+    modifiersRef: readonly ModifierInstance[];
+    modifiersLen: number;
+    modIds: string[];
+    modRemainingDays: number[];
+    value: number;
+  };
+  private recruitableGeneralsCache?: {
+    ref: readonly GeneralState[];
+    len: number;
+    value: readonly { id: string; name: string; command: number }[];
+  };
+  private static readonly EMPTY_RECRUITABLE_GENERALS: readonly { id: string; name: string; command: number }[] = Object.freeze([]);
+  private static readonly EMPTY_HOUSING_UPGRADE: { eligible: number; candidates: number; missing: { reason: string; count: number }[] } = Object.freeze({
+    eligible: 0,
+    candidates: 0,
+    missing: Object.freeze([]) as unknown as { reason: string; count: number }[],
+  });
+  private populationStatusCache?: {
+    total: number;
+    grainStock: number;
+    employed: number;
+    cap: number;
+    currentDay: number;
+    trendReason: PopulationTickOutcome['reason'] | undefined;
+    trendRaw: number;
+    shortageDays: number;
+    farmer: number;
+    worker: number;
+    soldier: number;
+    scholar: number;
+    rev: number;
+    buildingsLen: number;
+    value: {
+      total: number;
+      idle: number;
+      laborGap: number;
+      cap: number;
+      reason: 'grow' | 'cap' | 'idle' | 'starve' | 'overflow';
+      dailyRaw: number;
+      classes: Readonly<PopulationClasses>;
+      occupation: ClassOccupation;
+      grainDays: number;
+      grainCharge: number;
+      shortageDays: number;
+    };
+  };
+  private gradeProgressCache?: {
+    grade: number;
+    recoveryDaysLeft: number;
+    people: number;
+    gold: number;
+    cloth: number;
+    rite: number;
+    bronze: number;
+    working: ReadonlySet<string>;
+    policies: ReadonlySet<string>;
+    decrees: ReadonlySet<string>;
+    npcs: readonly NpcCountryState[];
+    value: {
+      current: ReturnType<typeof gradeDefAt>;
+      next: ReturnType<typeof gradeDefAt> | null;
+      input: GradeInput;
+      recoveryDaysLeft: number;
+    };
+  };
+  private treasuryResourcesCache?: ResourceBagSnapshotCache;
+  private activeResourcesCache?: ResourceBagSnapshotCache;
+  private activeModifiersCache?: ArraySnapshotCache<ModifierInstance>;
+  private activeBuildingsCache?: ArraySnapshotCache<BuildingInstance>;
+  private playerRenownCache?: { ref: readonly ModifierInstance[]; len: number; value: number };
   private readonly roadEdits = new Map<SettlementId, RoadEdit>();
   // A snapshot may be held across a town switch, relocation or replacement.
   // Keep identity out of the save format and never match an arbitrary coordinate.
@@ -492,8 +677,6 @@ export class GameStore implements IStateEventEmitter {
   private storyTransitionPending = false;
   /** A-5 瞬态：世界呼吸系统状态（不持久化） */
   private breathingState: BreathingState = createBreathingState();
-  /** P2 瞬态：本会话扛过的终局波次数（记分牌用，不持久化） */
-  private endgameWavesSurvived = 0;
   /** P2 瞬态：当前三幕时间轴幕 id（由 currentDay 推导；幕切换时发 banner，不持久化） */
   private lastActId: string = 'act_barbarians';
   /** A-6 瞬态：史官谏言追踪（不持久化，重载后从 0 开始累积）。
@@ -548,6 +731,7 @@ export class GameStore implements IStateEventEmitter {
     state.populationCarry = input?.populationCarry ?? capital.populationCarry ?? 0;
     capital.localStockpile = state.resources;
     capital.populationCarry = state.populationCarry;
+    this.capital = capital;
     this.active = state.settlements.find(town => town.id === state.activeSettlementId && town.unlocked) ?? capital;
     state.activeSettlementId = this.active.id;
     // Explicit legacy fields take precedence; new callers may supply just the settlements.
@@ -556,6 +740,7 @@ export class GameStore implements IStateEventEmitter {
     state.productionCarry = input?.productionCarry ?? this.active.productionCarry;
     this.syncActiveSettlement();
     for (const town of state.settlements) this.fields.set(town, {});
+    this.nationalBuildingRev++;
     this.unlockSettlements(false);
   }
 
@@ -577,7 +762,8 @@ export class GameStore implements IStateEventEmitter {
           buildings: [], localStockpile: {}, productionCarry: {} };
         this.state.settlements.push(town);
         this.fields.set(town, {});
-      } else town.unlocked = true;
+        this.nationalBuildingRev++;
+      } else { town.unlocked = true; this.nationalBuildingRev++; }
       if (notify) this.emit(STATE_EVENTS.SETTLEMENT_UNLOCKED, { id: def.id });
     }
   }
@@ -740,11 +926,67 @@ export class GameStore implements IStateEventEmitter {
   }
 
   private nationalBuildings(): BuildingInstance[] {
-    return this.state.settlements.length === 1 ? this.active.buildings
-      : this.state.settlements.filter(s => s.unlocked).flatMap(s => s.buildings);
+    if (this.state.settlements.length === 1) return this.active.buildings;
+    const c = this.nationalBuildingsCache;
+    if (
+      c
+      && c.rev === this.nationalBuildingRev
+      && c.settlementsLen === this.state.settlements.length
+      && c.activeLen === this.state.buildings.length
+    ) {
+      return c.value;
+    }
+    const value = this.state.settlements.filter(s => s.unlocked).flatMap(s => s.buildings);
+    this.nationalBuildingsCache = {
+      rev: this.nationalBuildingRev,
+      settlementsLen: this.state.settlements.length,
+      activeLen: this.state.buildings.length,
+      value,
+    };
+    return value;
   }
 
-  getTreasuryResources() { return Object.freeze({ ...this.state.resources }); }
+  private getWorkingDefIds(): ReadonlySet<string> {
+    const len = this.state.buildings.length;
+    const c = this.workingDefIdsCache;
+    if (c && c.rev === this.nationalBuildingRev && c.buildingsLen === len) {
+      return c.value;
+    }
+    const set = new Set<string>();
+    const all = this.nationalBuildings();
+    for (let i = 0; i < all.length; i++) {
+      const b = all[i]!;
+      if (b.status === 'working') set.add(b.defId);
+    }
+    this.workingDefIdsCache = { rev: this.nationalBuildingRev, buildingsLen: len, value: set };
+    return set;
+  }
+
+  hasWorkingBuilding(defId: string): boolean {
+    return this.getWorkingDefIds().has(defId);
+  }
+
+  getActiveClassNeedsSnapshot(town = this.active): Record<PopulationClass, ClassNeedState> {
+    const stock = town.id === 'capital' ? this.state.resources : town.localStockpile;
+    const grainOk = (stock.grain ?? 0) >= 1;
+    const riteOk = (stock.rite ?? 0) >= 1;
+    const f = this.fields.get(town)!;
+    const c = f.classNeeds;
+    if (c && c.grainOk === grainOk && c.riteOk === riteOk) return c.value;
+    const value = classNeedsSnapshot(town.buildings, stock);
+    f.classNeeds = { grainOk, riteOk, value };
+    return value;
+  }
+
+  getTreasuryResources(): Readonly<Partial<Record<ResourceId, number>>> {
+    const stock = this.state.resources;
+    if (this.treasuryResourcesCache && sameResourceBagSnapshot(this.treasuryResourcesCache, stock)) {
+      return this.treasuryResourcesCache.snap;
+    }
+    const next = makeResourceBagSnapshot(stock);
+    this.treasuryResourcesCache = next;
+    return next.snap;
+  }
 
   getConstructionResources(): Readonly<SettlementState['localStockpile']> {
     const funds = this.getResources();
@@ -809,9 +1051,11 @@ export class GameStore implements IStateEventEmitter {
     return Object.freeze(snapshot);
   }
 
+  private saveTilesCache: SaveTilesCache = new WeakMap();
+
   /** Capture immutable bytes before any asynchronous write. No reference to live state leaves this call. */
   captureSaveJson(now: number): string {
-    return JSON.stringify(serialize({ ...this.state, lastSeenTimestamp: now }, now));
+    return stringifySerializedSave(serialize({ ...this.state, lastSeenTimestamp: now }, now), this.saveTilesCache);
   }
 
   // lightweight getters: zero / shallow copy, safe to call every frame
@@ -829,29 +1073,163 @@ export class GameStore implements IStateEventEmitter {
   getCurrentDay(): number { return this.state.currentDay; }
   getSaveProgress() { return summarizeSave(this.state); }
   // returns a frozen shallow copy; safe to hold but not safe to mutate (callers shouldn't try)
-  getActiveModifiers(): readonly ModifierInstance[] { return Object.freeze([...this.state.activeModifiers]); }
-  getBuildings(): readonly BuildingInstance[] { return Object.freeze([...this.state.buildings]); }
+  getActiveModifiers(): readonly ModifierInstance[] {
+    const arr = this.state.activeModifiers;
+    if (this.activeModifiersCache && sameArraySnapshot(this.activeModifiersCache, arr)) {
+      return this.activeModifiersCache.snap;
+    }
+    const snap = Object.freeze([...arr]);
+    this.activeModifiersCache = { ref: arr, len: arr.length, snap };
+    return snap;
+  }
+  getBuildings(): readonly BuildingInstance[] {
+    const arr = this.state.buildings;
+    if (this.activeBuildingsCache && sameArraySnapshot(this.activeBuildingsCache, arr)) {
+      return this.activeBuildingsCache.snap;
+    }
+    const snap = Object.freeze([...arr]);
+    this.activeBuildingsCache = { ref: arr, len: arr.length, snap };
+    return snap;
+  }
   // shallow copy of resources dict; ~8 keys, cheap enough for per-frame use (Slice E Critical)
-  getResources(): Readonly<Partial<Record<ResourceId, number>>> { return Object.freeze({ ...this.active.localStockpile }); }
+  getResources(): Readonly<Partial<Record<ResourceId, number>>> {
+    const stock = this.active.localStockpile;
+    if (this.activeResourcesCache && sameResourceBagSnapshot(this.activeResourcesCache, stock)) {
+      return this.activeResourcesCache.snap;
+    }
+    const next = makeResourceBagSnapshot(stock);
+    this.activeResourcesCache = next;
+    return next.snap;
+  }
   /** 当前住房上限（人口可增长到的最大值）= 基数 + working 建筑 housingCapacity，经 country_population_cap modifier 聚合。
    *  与 runPopulationTick 同口径，供 HUD 把"民"显示为 现有/上限（纪元式）。
    *  c1023-02：主体外迁 housingCapFor。 */
   getHousingCap(): number {
-    return housingCapFor(this.state.mode, this.nationalBuildings(), this.state.activeModifiers);
+    const buildings = this.state.buildings;
+    const modifiers = this.state.activeModifiers;
+    const modLen = modifiers.length;
+    const c = this.housingCapCache;
+    if (
+      c
+      && c.rev === this.nationalBuildingRev
+      && c.buildingsLen === buildings.length
+      && c.mode === this.state.mode
+      && c.modifiersRef === modifiers
+      && c.modifiersLen === modLen
+    ) {
+      let hit = true;
+      for (let i = 0; i < modLen; i++) {
+        const m = modifiers[i]!;
+        if (c.modIds[i] !== m.id || c.modRemainingDays[i] !== m.remainingDays) {
+          hit = false;
+          break;
+        }
+      }
+      if (hit) return c.value;
+    }
+    const value = housingCapFor(this.state.mode, this.nationalBuildings(), modifiers);
+    const modIds = new Array<string>(modLen);
+    const modRemainingDays = new Array<number>(modLen);
+    for (let i = 0; i < modLen; i++) {
+      const m = modifiers[i]!;
+      modIds[i] = m.id;
+      modRemainingDays[i] = m.remainingDays;
+    }
+    this.housingCapCache = {
+      rev: this.nationalBuildingRev,
+      buildingsLen: buildings.length,
+      mode: this.state.mode,
+      modifiersRef: modifiers,
+      modifiersLen: modLen,
+      modIds,
+      modRemainingDays,
+      value,
+    };
+    return value;
   }
   /** 占用制：在役建筑(constructing+working)占用的劳力总和 = Σ def.cost.people。paused/derelict 不占编制。
    *  c1023-02：主体外迁 employedLaborOf。 */
   getEmployedLabor(): number {
-    return employedLaborOf(this.nationalBuildings(), this.state.tradeRoutes);
+    const buildings = this.state.buildings;
+    const routes = this.state.tradeRoutes;
+    const routesLen = routes.length;
+    const c = this.employedLaborCache;
+    if (
+      c
+      && c.rev === this.nationalBuildingRev
+      && c.buildingsLen === buildings.length
+      && c.routesRef === routes
+      && c.routesLen === routesLen
+    ) {
+      let hit = true;
+      for (let i = 0; i < routesLen; i++) {
+        const r = routes[i]!;
+        if (c.routeIds[i] !== r.id || c.routePaused[i] !== r.paused || c.routeModes[i] !== r.mode) {
+          hit = false;
+          break;
+        }
+      }
+      if (hit) return c.value;
+    }
+    const value = employedLaborOf(this.nationalBuildings(), routes);
+    const routeIds = new Array<string>(routesLen);
+    const routePaused = new Array<boolean>(routesLen);
+    const routeModes = new Array<string>(routesLen);
+    for (let i = 0; i < routesLen; i++) {
+      const r = routes[i]!;
+      routeIds[i] = r.id;
+      routePaused[i] = r.paused;
+      routeModes[i] = r.mode;
+    }
+    this.employedLaborCache = {
+      rev: this.nationalBuildingRev,
+      buildingsLen: buildings.length,
+      routesRef: routes,
+      routesLen,
+      routeIds,
+      routePaused,
+      routeModes,
+      value,
+    };
+    return value;
   }
   /** 占用制：闲置劳力 = 总人口 − 已占用，clamp≥0。HUD 显示"民 闲置/总人口"，建造门槛用它。 */
   getIdleLabor(): number {
     return idleLaborOf(this.state.resources['people'] ?? 0, this.getEmployedLabor());
   }
   /** B-0：各阶层当前人口 */
-  getPopulationClasses(): Readonly<PopulationClasses> { return { ...this.state.populationClasses }; }
+  getPopulationClasses(): Readonly<PopulationClasses> {
+    const pc = this.state.populationClasses;
+    const c = this.populationClassesCache;
+    if (c && c.farmer === pc.farmer && c.worker === pc.worker && c.soldier === pc.soldier && c.scholar === pc.scholar) {
+      return c.snap;
+    }
+    const snap: Readonly<PopulationClasses> = Object.freeze({
+      farmer: pc.farmer,
+      worker: pc.worker,
+      soldier: pc.soldier,
+      scholar: pc.scholar,
+    });
+    this.populationClassesCache = {
+      farmer: pc.farmer,
+      worker: pc.worker,
+      soldier: pc.soldier,
+      scholar: pc.scholar,
+      snap,
+    };
+    return snap;
+  }
   /** B-0：各阶层占用详情 */
-  getClassOccupation() { return computeClassOccupation(this.nationalBuildings(), getBuildingDef); }
+  getClassOccupation(): Readonly<ClassOccupation> {
+    const buildings = this.state.buildings;
+    const c = this.classOccupationCache;
+    if (c && c.rev === this.nationalBuildingRev && c.buildingsLen === buildings.length) {
+      return c.value;
+    }
+    const value = Object.freeze(computeClassOccupation(this.nationalBuildings(), getBuildingDef));
+    this.classOccupationCache = { rev: this.nationalBuildingRev, buildingsLen: buildings.length, value };
+    return value;
+  }
   /** B-0：各阶层闲置人口 */
   getIdleByClass() { return getIdleByClass(this.state.populationClasses, this.getClassOccupation()); }
   /** B-0：转化队列 */
@@ -869,12 +1247,11 @@ export class GameStore implements IStateEventEmitter {
   }
   /** c1023-04：解锁判定共用输入快照（原三方法各自内联组装的同一组集合同源化）。 */
   private unlockInput() {
-    const built = new Set(this.nationalBuildings().filter(b => b.status === 'working').map(b => b.defId));
     return {
       grade: this.state.grade,
       adoptedPolicyIds: this.getAdoptedPolicyIds(),
-      builtWorkingDefIds: built,
-      completedDecreeIds: new Set(this.state.completedDecreeIds),
+      builtWorkingDefIds: this.getWorkingDefIds(),
+      completedDecreeIds: this.getCompletedDecreeIdSet(),
     };
   }
 
@@ -915,7 +1292,14 @@ export class GameStore implements IStateEventEmitter {
   }
 
   getBaseInfluenceGain(day: number): number {
-    const bonus = day % 10 === 0 ? this.state.settlements.reduce((sum, town) => sum + (town.unlocked ? this.getEleganceField(town).summary.influencePerTenDays : 0), 0) : 0;
+    let bonus = 0;
+    if (day % 10 === 0) {
+      const settlements = this.state.settlements;
+      for (let i = 0; i < settlements.length; i++) {
+        const town = settlements[i]!;
+        if (town.unlocked) bonus += this.getEleganceField(town).summary.influencePerTenDays;
+      }
+    }
     return this.state.grade + 1 + bonus;
   }
 
@@ -925,6 +1309,7 @@ export class GameStore implements IStateEventEmitter {
 
   private invalidateBuildingFields(town = this.active): void {
     this.fields.set(town, {});
+    this.nationalBuildingRev++;
   }
 
   /** Keep other buildings' settled outputs when a player changes a single site. */
@@ -1004,6 +1389,8 @@ export class GameStore implements IStateEventEmitter {
     }
     this.fields.get(this.active)!.roadNetwork = undefined;
     this.fields.get(this.active)!.housingServices = undefined;
+    this.fields.get(this.active)!.dailyRates = undefined;
+    this.fields.get(this.active)!.housingUpgrade = undefined;
     this.state.lastPlayerActionDay = this.state.currentDay;
     if (edit.stoneCost) {
       this.emit(STATE_EVENTS.RESOURCES_CHANGED, { deltas: { stone: sign * edit.stoneCost }, reason: refund ? 'road_undo' : 'road_cost' });
@@ -1014,15 +1401,42 @@ export class GameStore implements IStateEventEmitter {
   getWorldMap(): WorldMapAccessor { return this.worldMapAccessor; }
   getPendingEventId(): string | null { return this.state.pendingEventId; }
   getLastEventDay(): number { return this.state.lastEventDay; }
+  private static readonly EMPTY_ACTIVE_DECREES: readonly { id: string; currentStage: number; daysElapsed: number }[] = Object.freeze([]);
+
   getActiveDecrees(): readonly { id: string; currentStage: number; daysElapsed: number }[] {
+    if (this.state.activeDecrees.length === 0) return GameStore.EMPTY_ACTIVE_DECREES;
     return Object.freeze(this.state.activeDecrees.map(d => ({ ...d })));
   }
   /** v1.0 #2：已完成的 decree id（链路解锁判定 + 历史记录） */
   getCompletedDecreeIds(): readonly string[] {
-    return Object.freeze([...this.state.completedDecreeIds]);
+    const dec = this.state.completedDecreeIds;
+    const cached = this.completedDecreeIdsCache;
+    if (cached && cached.ref === dec && cached.len === dec.length) return cached.value;
+    const value = Object.freeze([...dec]);
+    this.completedDecreeIdsCache = { ref: dec, len: dec.length, value };
+    return value;
+  }
+  getCompletedDecreeIdSet(): ReadonlySet<string> {
+    const dec = this.state.completedDecreeIds;
+    const dc = this.completedDecreeSetCache;
+    if (dc && dc.ref === dec && dc.len === dec.length) return dc.value;
+    const value = new Set(dec);
+    this.completedDecreeSetCache = { ref: dec, len: dec.length, value };
+    return value;
   }
   getAdoptedPolicyIds(): ReadonlySet<string> {
-    return new Set(this.state.policies.filter(p => p.adopted).map(p => p.id));
+    const policies = this.state.policies;
+    const cached = this.adoptedPolicySetCache;
+    if (cached && cached.ref === policies && cached.len === policies.length && cached.rev === this.adoptedPolicyRev) {
+      return cached.value;
+    }
+    const out = new Set<string>();
+    for (let i = 0; i < policies.length; i++) {
+      const p = policies[i]!;
+      if (p.adopted) out.add(p.id);
+    }
+    this.adoptedPolicySetCache = { ref: policies, len: policies.length, rev: this.adoptedPolicyRev, value: out };
+    return out;
   }
   // Slice G UI：暴露静态内容给右侧政策/朝令面板与朝议对话框
   getPolicies(): readonly PolicyNode[] { return this.policies; }
@@ -1049,7 +1463,25 @@ export class GameStore implements IStateEventEmitter {
   }
 
   // Phase4 新手引导：JIT 即时提示去重（已弹过的 trigger 持久化）
-  getSeenJitHints(): ReadonlySet<string> { return new Set(this.state.seenJitHints); }
+  private getSeenJitHintsCache(): { value: ReadonlySet<string>; allHistorianSeen: boolean } {
+    const arr = this.state.seenJitHints;
+    const cached = this.seenJitHintsSetCache;
+    if (cached && cached.ref === arr && cached.len === arr.length) return cached;
+    const value: ReadonlySet<string> = new Set(arr);
+    let allHistorianSeen = value.size >= HISTORIAN_ADVICES.length;
+    if (allHistorianSeen) {
+      for (let i = 0; i < HISTORIAN_ADVICES.length; i++) {
+        if (!value.has(HISTORIAN_ADVICES[i]!.id)) { allHistorianSeen = false; break; }
+      }
+    }
+    const next = { ref: arr, len: arr.length, value, allHistorianSeen };
+    this.seenJitHintsSetCache = next;
+    return next;
+  }
+
+  getSeenJitHints(): ReadonlySet<string> {
+    return this.getSeenJitHintsCache().value;
+  }
   /** 标记某 JIT trigger 已弹过。返回 true=本次首标记（调用方据此决定是否真的弹），false=早已弹过。 */
   markJitHintSeen(trigger: string): boolean {
     if (this.state.seenJitHints.includes(trigger)) return false;
@@ -1195,7 +1627,23 @@ export class GameStore implements IStateEventEmitter {
    * 每座 working 仓廪让存储类资源上限 ×1.5 线性叠加、封顶 ×3（防把"爆仓"重新架空）。
    * people 不走此路（其真实约束是住房上限 getHousingCap），仅用基数防溢出。
    */
+  private storageCapForTown(town: SettlementState): number {
+    const buildings = town.buildings;
+    const field = this.fields.get(town);
+    const c = field?.storageCap;
+    if (c && c.rev === this.nationalBuildingRev && c.buildingsRef === buildings && c.buildingsLen === buildings.length) {
+      return c.value;
+    }
+    const value = resourceCapFor('grain', buildings);
+    if (field) {
+      field.storageCap = { rev: this.nationalBuildingRev, buildingsRef: buildings, buildingsLen: buildings.length, value };
+    }
+    return value;
+  }
+
   getResourceCap(id: ResourceId): number {
+    if (id === 'people') return RESOURCE_CAP_BASE;
+    if (this.active.buildings === this.state.buildings) return this.storageCapForTown(this.active);
     return resourceCapFor(id, this.state.buildings);
   }
 
@@ -1207,10 +1655,14 @@ export class GameStore implements IStateEventEmitter {
    * 由 priceBoundaryClamp.test.ts 的溢出例钉住（收窄口径见 result A2）。
    */
   private _nanDropWarned = new Set<ResourceId>();
+  private readonly setResourceClampedBound = (id: ResourceId, value: number): void => {
+    this.setResourceClamped(id, value);
+  };
 
   private setResourceClamped(id: ResourceId, value: number): void {
     // c1023-01：钳制换算外迁 clampResourceValue（NaN→null）；告警去重与库存写入仍在此（副作用归 store）
-    const clamped = clampResourceValue(value, resourceCapFor(id, this.state.settlements.find(s => s.id === 'capital')!.buildings));
+    const cap = id === 'people' ? RESOURCE_CAP_BASE : this.storageCapForTown(this.capital);
+    const clamped = clampResourceValue(value, cap);
     if (clamped === null) {
       // c1006-02（c1004-20 三选·推荐组合①）：NaN 增量静默丢弃点补 warn（带去重护栏：
       // 同 id 首条后静默，防上游 bug 持续时每 tick 刷屏）。
@@ -1230,7 +1682,116 @@ export class GameStore implements IStateEventEmitter {
    * 给 HUD 供需面板（ProductionPanel）用——生产面板即主战场（戴森球/纪元 1800 供需表启示）。
    */
   getDailyRates(): Partial<Record<ResourceId, DailyRateRow>> {
-    return dailyRatesSnapshot(this.dailyRatesInput());
+    const field = this.fields.get(this.active);
+    const logistics = this.getRoadNetwork().buildings;
+    const buildings = this.state.buildings;
+    const modifiers = this.state.activeModifiers;
+    const map = this.state.worldMap;
+    const stock = this.active.localStockpile;
+    const carry = this.state.productionCarry;
+    const isCapital = this.active.id === 'capital';
+    const pc = this.state.populationClasses;
+    const modLen = modifiers.length;
+
+    const cached = field?.dailyRates;
+    if (
+      cached
+      && cached.logisticsRef === logistics
+      && cached.buildingsRef === buildings
+      && cached.buildingsLen === buildings.length
+      && cached.modifiersRef === modifiers
+      && cached.modLen === modLen
+      && cached.mapRef === map
+      && cached.isCapital === isCapital
+      && cached.carryRef === carry
+      && (!isCapital || (
+        cached.farmer === pc.farmer
+        && cached.worker === pc.worker
+        && cached.soldier === pc.soldier
+        && cached.scholar === pc.scholar
+      ))
+    ) {
+      let hit = true;
+      for (let i = 0; i < modLen; i++) {
+        const m = modifiers[i]!;
+        if (
+          cached.modIds[i] !== m.id
+          || cached.modEffectsLens[i] !== m.effects.length
+          || cached.modRemainingDays[i] !== m.remainingDays
+        ) {
+          hit = false;
+          break;
+        }
+      }
+      if (hit) {
+        for (let i = 0; i < RESOURCE_IDS.length; i++) {
+          if (cached.stocks[i] !== (stock[RESOURCE_IDS[i]!] ?? 0)) {
+            hit = false;
+            break;
+          }
+        }
+      }
+      if (hit) {
+        let carryCount = 0;
+        const cv = cached.carryValues;
+        for (const k in carry) {
+          if (!Object.prototype.hasOwnProperty.call(carry, k)) continue;
+          carryCount++;
+          if (!(k in cv) || cv[k as ResourceId] !== (carry[k as ResourceId] ?? 0)) {
+            hit = false;
+            break;
+          }
+        }
+        if (hit && carryCount !== cached.carryKeyCount) hit = false;
+      }
+      if (hit) return cached.value;
+    }
+
+    const value = dailyRatesSnapshot(this.dailyRatesInput());
+    if (field) {
+      const modIds = new Array<string>(modLen);
+      const modEffectsLens = new Array<number>(modLen);
+      const modRemainingDays = new Array<number>(modLen);
+      for (let i = 0; i < modLen; i++) {
+        const m = modifiers[i]!;
+        modIds[i] = m.id;
+        modEffectsLens[i] = m.effects.length;
+        modRemainingDays[i] = m.remainingDays;
+      }
+      const stocks = new Array<number>(RESOURCE_IDS.length);
+      for (let i = 0; i < RESOURCE_IDS.length; i++) {
+        stocks[i] = stock[RESOURCE_IDS[i]!] ?? 0;
+      }
+      const carryValues: Partial<Record<ResourceId, number>> = {};
+      let carryKeyCount = 0;
+      for (const k in carry) {
+        if (!Object.prototype.hasOwnProperty.call(carry, k)) continue;
+        carryValues[k as ResourceId] = carry[k as ResourceId] ?? 0;
+        carryKeyCount++;
+      }
+      field.dailyRates = {
+        logisticsRef: logistics,
+        buildingsRef: buildings,
+        buildingsLen: buildings.length,
+        modifiersRef: modifiers,
+        modLen,
+        modIds,
+        modEffectsLens,
+        modRemainingDays,
+        mapRef: map,
+        isCapital,
+        farmer: pc.farmer,
+        worker: pc.worker,
+        soldier: pc.soldier,
+        scholar: pc.scholar,
+        stocks,
+        carryRef: carry,
+        carryKeyCount,
+        carryValues,
+        value,
+      };
+    }
+    return value;
   }
 
   private dailyRatesInput(): DailyRatesInput & { worldMap: WorldMap } {
@@ -1243,6 +1804,7 @@ export class GameStore implements IStateEventEmitter {
       resources: this.active.localStockpile,
       settlementBiomeMul: SETTLEMENT_DEFS[this.active.id].productionMul,
       activeModifiers: this.state.activeModifiers,
+      classNeeds: this.getActiveClassNeedsSnapshot(),
     };
   }
 
@@ -1323,11 +1885,13 @@ export class GameStore implements IStateEventEmitter {
       if (existing) return;
     }
     this.state.activeModifiers.push(instance);
+    this.playerRenownCache = undefined;
     this.emit(STATE_EVENTS.MODIFIER_ADDED, instance);
   }
 
   removeModifier(id: string): void {
     this.state.activeModifiers = this.state.activeModifiers.filter(m => m.id !== id);
+    this.playerRenownCache = undefined;
     this.emit(STATE_EVENTS.MODIFIER_REMOVED, { id });
   }
 
@@ -1513,20 +2077,58 @@ export class GameStore implements IStateEventEmitter {
   /** 逐户核对晋升条件。各户对同一份现有库存核算，实际开工仍依次扣料。 */
   getHousingUpgradeSummary() {
     const buildings = this.state.buildings;
-    const resources = this.getConstructionResources();
+    if (buildings.length === 0) return GameStore.EMPTY_HOUSING_UPGRADE;
+    const field = this.fields.get(this.active);
+    const elegance = this.getEleganceField();
     const services = this.housingServices();
+    const resources = this.getConstructionResources();
+    const cached = field?.housingUpgrade;
+    if (
+      cached
+      && cached.buildingsRef === buildings
+      && cached.buildingsLen === buildings.length
+      && cached.eleganceRef === elegance
+      && cached.servicesRef === services
+    ) {
+      if (cached.resourcesRef === resources) return cached.value;
+      let resSame = true;
+      let k = 0;
+      for (let i = 0; i < RESOURCE_IDS.length; i++) {
+        const id = RESOURCE_IDS[i]!;
+        if (id === 'people') continue;
+        if (cached.resourceVals[k++] !== (resources[id] ?? 0)) { resSame = false; break; }
+      }
+      if (resSame) return cached.value;
+    }
     const blockers = new Map<string, number>();
     let eligible = 0, candidates = 0;
     for (let index = 0; index < buildings.length; index++) {
       const building = buildings[index]!;
       if (!housingTarget(building.defId) || building.status !== 'working' || building.upgradingTo) continue;
       candidates++;
-      const result = evaluateHousing(buildings, index, resources, this.getBuildingElegance(index), services);
+      const result = evaluateHousing(buildings, index, resources, elegance.buildings[index] ?? 0, services);
       if (result.eligible) eligible++;
       for (const reason of result.missing) blockers.set(reason, (blockers.get(reason) ?? 0) + 1);
     }
     const missing = Array.from(blockers, ([reason, count]) => ({ reason, count }));
-    return { eligible, candidates, missing };
+    const value = { eligible, candidates, missing };
+    if (field) {
+      const resourceVals: number[] = [];
+      for (let i = 0; i < RESOURCE_IDS.length; i++) {
+        const id = RESOURCE_IDS[i]!;
+        if (id !== 'people') resourceVals.push(resources[id] ?? 0);
+      }
+      field.housingUpgrade = {
+        buildingsRef: buildings,
+        buildingsLen: buildings.length,
+        eleganceRef: elegance,
+        servicesRef: services,
+        resourcesRef: resources,
+        resourceVals,
+        value,
+      };
+    }
+    return value;
   }
 
   canUpgradeHousing(index: number): boolean {
@@ -1591,7 +2193,7 @@ export class GameStore implements IStateEventEmitter {
       this.state.buildings.filter(b => b.status === 'working').map(b => b.defId),
     );
     const adoptedPolicyIds = this.getAdoptedPolicyIds();
-    const completedDecrees = new Set(this.state.completedDecreeIds);
+    const completedDecrees = this.getCompletedDecreeIdSet();
     const missing: string[] = [];
     for (const req of toDef.upgradeRequires) {
       if (req.startsWith('pol_')) {
@@ -1658,9 +2260,9 @@ export class GameStore implements IStateEventEmitter {
     return true;
   }
 
-  applyDayDeltas(deltas: Partial<Record<ResourceId, number>>): void {
+  applyDayDeltas(deltas: Readonly<Partial<Record<ResourceId, number>>>): void {
     // c1023-01：遍历循环外迁 applyResourceDeltas（序/跳过语义逐字保持）；RESOURCES_CHANGED 仍在此发
-    applyResourceDeltas(this.state.resources, deltas, (id, v) => this.setResourceClamped(id, v));
+    applyResourceDeltas(this.state.resources, deltas, this.setResourceClampedBound);
     this.emit(STATE_EVENTS.RESOURCES_CHANGED, { deltas });
   }
 
@@ -1676,36 +2278,17 @@ export class GameStore implements IStateEventEmitter {
     const reachesLimit = prevDay + 1 >= MAX_CALENDAR_DAY && !this.isPaused();
     const calBefore = dayToCalendar(prevDay);
     this.state.currentDay = Math.min(prevDay + 1, MAX_CALENDAR_DAY);
-    this.roadEdits.clear();
+    if (this.roadEdits.size > 0) this.roadEdits.clear();
     const calAfter = dayToCalendar(this.state.currentDay);
 
-    runDayPipeline(buildDayPipeline({
-      modifierExpiry: () => this.runModifierExpiryPhase(),
-      seasonTransition: () => this.runSeasonTransitionPhase(calBefore, calAfter),
-      construction: () => this.runConstructionPhase(),
-      calendarEvents: () => this.runCalendarEventsPhase(calBefore, calAfter),
-      production: () => this.runProductionTick(),
-      military: () => this.runMilitaryTick(),
-      decrees: () => this.runDecreeTick(),
-      events: () => this.runEventTick(),
-      diplomacy: () => this.runDiplomacyTick(),
-      npcDynamics: () => this.runNpcDynamicsTick(),
-      population: () => this.runPopulationTick(),
-      conversion: () => this.runConversionTick(),
-      starvation: () => this.runStarvationTick(),
-      crisis: () => this.runCrisisTick(),
-      grade: () => this.runGradeTick(),
-      factions: () => this.runFactionTick(),
-      megaProjects: () => this.runMegaProjectTick(),
-      endgame: () => this.runEndgamePhase(),
-      story: () => this.runStoryTick(),
-      breathing: () => this.runBreathingTick(),
-      historian: () => this.runHistorianTick(),
-      sentimentSettle: () => this.runSentimentSettlePhase(),
-    }));
+    this.tickCalBefore = calBefore;
+    this.tickCalAfter = calAfter;
+    runDayPipeline(this.dayPipeline);
     this.lastCapitalBronzeDelta = (this.state.resources.bronze ?? 0) - beforeBronze;
     // 最后一天完整结算一次，随后显式通知 HUD 与暂停提示。读档时由 STATE_REPLACED 同步。
     if (reachesLimit && this.isAtCalendarLimit()) this.emit(STATE_EVENTS.PAUSED_CHANGED, true);
+    // 推进器可能一帧处理多天，逐日通知完整结算结果。
+    this.emit(STATE_EVENTS.DAY_SETTLED, this.state.currentDay);
   }
 
   /** c1023-05：到期判定外迁 expireModifiersStep；条件写回与 MODIFIER_REMOVED emit 次序保真。 */
@@ -1713,6 +2296,7 @@ export class GameStore implements IStateEventEmitter {
     const out = expireModifiersStep(this.state.activeModifiers);
     if (out.expired.length > 0) {
       this.state.activeModifiers = out.kept;
+      this.playerRenownCache = undefined;
       for (const m of out.expired) {
         this.emit(STATE_EVENTS.MODIFIER_REMOVED, { id: m.id });
       }
@@ -1728,6 +2312,7 @@ export class GameStore implements IStateEventEmitter {
     if (calAfter.season === calBefore.season) return;
     const out = seasonTransitionStep(this.state.activeModifiers, calAfter.season);
     this.state.activeModifiers = out.next;
+    this.playerRenownCache = undefined;
     for (const id of out.removedIds) this.emit(STATE_EVENTS.MODIFIER_REMOVED, { id });
     this.emit(STATE_EVENTS.MODIFIER_ADDED, { id: `season_modifier_${calAfter.season}` });
   }
@@ -1739,10 +2324,20 @@ export class GameStore implements IStateEventEmitter {
   }
 
   private advanceTownConstruction(town: SettlementState): void {
+    const buildings = town.buildings;
+    let hasActive = false;
+    for (let i = 0; i < buildings.length; i++) {
+      const b = buildings[i]!;
+      if (b.status === 'constructing' || Boolean(b.upgradingTo)) {
+        hasActive = true;
+        break;
+      }
+    }
+    if (!hasActive) return;
     // A-3：季节影响建筑工期（春 +20% 速度 / 冬 -33% 速度）— 仅有在建时才算。
     // c1023-04：乘数与推进循环外迁 constructionSpeedMultiplier / advanceConstruction（完工收尾经 io 回调）。
-    const constructionSpeedMul = constructionSpeedMultiplier(town.buildings, this.state.activeModifiers);
-    advanceConstruction(town.buildings, constructionSpeedMul, {
+    const constructionSpeedMul = constructionSpeedMultiplier(buildings, this.state.activeModifiers);
+    advanceConstruction(buildings, constructionSpeedMul, {
       onCompleted: (b) => {
         this.invalidateBuildingFields(town);
         if (town === this.active) this.emit(STATE_EVENTS.BUILDING_COMPLETED, b);
@@ -1807,8 +2402,16 @@ export class GameStore implements IStateEventEmitter {
   getLastCapitalBronzeDelta(): number | undefined { return this.lastCapitalBronzeDelta; }
 
   private forecastTown(town: SettlementState): ProductionTickResult {
-    const forecast = productionTickCore(town.buildings, town.localStockpile, this.state.activeModifiers,
-      town.productionCarry, town.worldMap, this.getRoadNetwork(town).buildings, SETTLEMENT_DEFS[town.id].productionMul);
+    const forecast = productionTickCore(
+      town.buildings,
+      town.localStockpile,
+      this.state.activeModifiers,
+      town.productionCarry,
+      town.worldMap,
+      this.getRoadNetwork(town).buildings,
+      SETTLEMENT_DEFS[town.id].productionMul,
+      this.getActiveClassNeedsSnapshot(town),
+    );
     if ((forecast.deltas.influence ?? 0) > 0) {
       const room = Math.max(0, this.getInfluenceCap() - (town.localStockpile.influence ?? 0));
       forecast.deltas.influence = Math.min(room, forecast.deltas.influence!);
@@ -1829,13 +2432,17 @@ export class GameStore implements IStateEventEmitter {
   }
 
   private applyTownDeltas(town: SettlementState, deltas: SettlementState['localStockpile']): void {
-    if (!Object.keys(deltas).length) return;
+    let hasAny = false;
+    for (const _k in deltas) { hasAny = true; break; }
+    if (!hasAny) return;
     if (town.id === 'capital') {
       this.applyDayDeltas(deltas);
       return;
     }
+    const storageCap = this.storageCapForTown(town);
     applyResourceDeltas(town.localStockpile, deltas, (id, value) => {
-      const clamped = clampResourceValue(value, resourceCapFor(id, town.buildings));
+      const cap = id === 'people' ? RESOURCE_CAP_BASE : storageCap;
+      const clamped = clampResourceValue(value, cap);
       if (clamped !== null) town.localStockpile[id] = clamped;
     });
     if (town === this.active) this.emit(STATE_EVENTS.RESOURCES_CHANGED, { deltas });
@@ -1849,6 +2456,7 @@ export class GameStore implements IStateEventEmitter {
    * 都基于同一份快照评估 affordability；扣费 deltas 累积到末尾一次性应用。
    */
   private runDecreeTick(): void {
+    if (this.state.activeDecrees.length === 0) return;
     const out = advanceDecrees(this.state.activeDecrees, this.decrees, { ...this.state.resources });
     for (const op of out.ops) {
       if (op.kind === 'removeModifier') {
@@ -1875,6 +2483,10 @@ export class GameStore implements IStateEventEmitter {
 
   /** 朝议事件采样 + 超时回退。c1025-03：主体外迁 eventTickStep（domains/storyDomain）；pending 经 io.setPending 原位写（先于 emit）。 */
   private runEventTick(): void {
+    if (this.state.pendingEventId === null) {
+      if (this.events.length === 0) return;
+      if (daysUntilEventWindow(this.state.currentDay - this.state.lastEventDay) > 0) return;
+    }
     eventTickStep(
       {
         events: this.events,
@@ -1979,6 +2591,7 @@ export class GameStore implements IStateEventEmitter {
     const existing = this.state.policies.find(p => p.id === policyId);
     if (existing) existing.adopted = true;
     else this.state.policies.push({ id: policyId, adopted: true });
+    this.adoptedPolicyRev++;
     this.addModifier(result.modifier);
     this.pushStoryAxis(def.storyAxisDelta); // Phase2：国策推双轴
     this.emit(STATE_EVENTS.POLICY_ADOPTED, { policyId });
@@ -2013,13 +2626,39 @@ export class GameStore implements IStateEventEmitter {
   // ============== v1.0 #6：NPC 邦国 / 邦交 ===============================
 
   getNpcCountries(): readonly NpcCountryState[] {
-    return Object.freeze(this.state.npcCountries.map(s => ({ ...s })));
+    const src = this.state.npcCountries;
+    const cached = this.npcCountriesCache;
+    if (cached && cached.ref === src && cached.value.length === src.length) {
+      let same = true;
+      for (let i = 0; i < src.length; i++) {
+        if (!sameNpcState(cached.value[i]!, src[i]!)) { same = false; break; }
+      }
+      if (same) return cached.value;
+    }
+    const value = Object.freeze(src.map(s => ({ ...s, allyIds: [...s.allyIds] })));
+    this.npcCountriesCache = { ref: src, value };
+    return value;
   }
 
   getPlayerMorale(): number { return this.state.playerMorale; }
   /** A2：各阶层当前未满足的需求名（供人口面板显示缺口）。c1023-02：主体外迁 classNeedsGaps。 */
   getClassNeedsGaps(): Record<PopulationClass, string[]> {
-    return classNeedsGaps(this.nationalBuildings(), this.state.resources);
+    const len = this.state.buildings.length;
+    const grainOk = (this.state.resources.grain ?? 0) >= 1;
+    const riteOk = (this.state.resources.rite ?? 0) >= 1;
+    const c = this.classNeedsGapsCache;
+    if (c && c.rev === this.nationalBuildingRev && c.buildingsLen === len && c.grainOk === grainOk && c.riteOk === riteOk) {
+      return c.value;
+    }
+    const snap = this.getNationalClassNeedsSnapshot();
+    const value: Record<PopulationClass, string[]> = {
+      farmer: snap.farmer.unmet,
+      worker: snap.worker.unmet,
+      soldier: snap.soldier.unmet,
+      scholar: snap.scholar.unmet,
+    };
+    this.classNeedsGapsCache = { rev: this.nationalBuildingRev, buildingsLen: len, grainOk, riteOk, value };
+    return value;
   }
   /** 现行怨愤 = 明文状态 + country_wrath modifier 累加（让朝令/事件能推动米值），clamp 0..100。 */
   getPublicWrath(): number {
@@ -2112,7 +2751,14 @@ export class GameStore implements IStateEventEmitter {
   getPlayerMilitaryPower(): number { return this.state.playerMilitaryPower; }
   /** 国家级声誉（renown）：聚合 modifier 系统的 country_renown，base = 50 */
   getPlayerRenown(): number {
-    return applyModifiers(50, 'country_renown', this.state.activeModifiers);
+    const mods = this.state.activeModifiers;
+    const len = mods.length;
+    if (len === 0) return 50;
+    const c = this.playerRenownCache;
+    if (c && c.ref === mods && c.len === len) return c.value;
+    const value = applyModifiers(50, 'country_renown', mods);
+    this.playerRenownCache = { ref: mods, len, value };
+    return value;
   }
 
   // Phase1 模式外壳：仅记录玩法模式，沙盒/故事外壳用；不 emit（无 UI 实时依赖）
@@ -2181,8 +2827,9 @@ export class GameStore implements IStateEventEmitter {
 
   /** 每日：通商节拍 + stance 漂移；放在 tickDay 末尾跑。c1023-03：主体外迁 diplomacyDayTick。 */
   private runDiplomacyTick(): void {
+    if (this.state.npcCountries.length === 0) return;
     const outcome = diplomacyDayTick(this.state.npcCountries, this.getPlayerRenown());
-    if (Object.keys(outcome.deltas).length > 0) {
+    if (outcome.hasDeltas) {
       this.applyDayDeltas(outcome.deltas);
     }
     if (outcome.tradeIncomeFired) {
@@ -2205,12 +2852,56 @@ export class GameStore implements IStateEventEmitter {
     current: ReturnType<typeof gradeDefAt>; next: ReturnType<typeof gradeDefAt> | null;
     input: GradeInput; recoveryDaysLeft: number;
   } {
-    return {
-      current: gradeDefAt(this.state.grade),
-      next: this.state.grade < MAX_GRADE ? gradeDefAt(this.state.grade + 1) : null,
+    const grade = this.state.grade;
+    const recoveryDaysLeft = this.state.crisisActive ? Math.max(1, CRISIS_RECOVER_DAYS - this.state.crisisRecoverDays) : 0;
+    const res = this.state.resources;
+    const people = res.people ?? 0;
+    const gold = res.gold ?? 0;
+    const cloth = res.cloth ?? 0;
+    const rite = res.rite ?? 0;
+    const bronze = res.bronze ?? 0;
+    const working = this.getWorkingDefIds();
+    const policies = this.getAdoptedPolicyIds();
+    const decrees = this.getCompletedDecreeIdSet();
+    const npcs = this.getNpcCountries();
+    const c = this.gradeProgressCache;
+    if (
+      c
+      && c.grade === grade
+      && c.recoveryDaysLeft === recoveryDaysLeft
+      && c.people === people
+      && c.gold === gold
+      && c.cloth === cloth
+      && c.rite === rite
+      && c.bronze === bronze
+      && c.working === working
+      && c.policies === policies
+      && c.decrees === decrees
+      && c.npcs === npcs
+    ) {
+      return c.value;
+    }
+    const value = Object.freeze({
+      current: gradeDefAt(grade),
+      next: grade < MAX_GRADE ? gradeDefAt(grade + 1) : null,
       input: this.buildGradeInput(),
-      recoveryDaysLeft: this.state.crisisActive ? Math.max(1, CRISIS_RECOVER_DAYS - this.state.crisisRecoverDays) : 0,
+      recoveryDaysLeft,
+    });
+    this.gradeProgressCache = {
+      grade,
+      recoveryDaysLeft,
+      people,
+      gold,
+      cloth,
+      rite,
+      bronze,
+      working,
+      policies,
+      decrees,
+      npcs,
+      value,
     };
+    return value;
   }
 
   /**
@@ -2235,7 +2926,7 @@ export class GameStore implements IStateEventEmitter {
       relicsTotal: relics.length,
       megaProjectsDone: mega.filter(m => m.completed).length,
       megaProjectsTotal: mega.length,
-      endgameWavesSurvived: this.endgameWavesSurvived,
+      endgameWavesSurvived: this.state.endgameWavesSurvived ?? 0,
       ending: sf?.ending ?? null,
       tianxia: this.state.tianxiaAcknowledged,
       days: this.state.currentDay,
@@ -2253,6 +2944,8 @@ export class GameStore implements IStateEventEmitter {
       npcCountries: this.state.npcCountries,
       adoptedPolicyIds: this.getAdoptedPolicyIds(),
       completedDecreeIds: this.state.completedDecreeIds,
+      workingDefIds: this.getWorkingDefIds(),
+      completedDecreeIdSet: this.getCompletedDecreeIdSet(),
     });
   }
 
@@ -2263,6 +2956,15 @@ export class GameStore implements IStateEventEmitter {
     // 危机恢复期不晋阶：避免"国势倾颓"当 tick 又立刻"国格晋阶"的矛盾，
     // 每日结算时钱或粮至少一项为正，连续达到恢复天数后才可再晋升。
     if (this.state.crisisActive) return;
+    const nextThreshold = gradeDefAt(this.state.grade + 1).threshold;
+    const res = this.state.resources;
+    if (
+      (res.people ?? 0) < nextThreshold.population
+      || (nextThreshold.gold !== undefined && (res.gold ?? 0) < nextThreshold.gold)
+      || (nextThreshold.cloth !== undefined && (res.cloth ?? 0) < nextThreshold.cloth)
+      || (nextThreshold.rite !== undefined && (res.rite ?? 0) < nextThreshold.rite)
+      || (nextThreshold.bronze !== undefined && (res.bronze ?? 0) < nextThreshold.bronze)
+    ) return;
     const next = evaluateGrade(this.state.grade, this.buildGradeInput());
     if (next <= this.state.grade) return;
     const from = this.state.grade;
@@ -2308,7 +3010,7 @@ export class GameStore implements IStateEventEmitter {
     }
 
     this.state.endgameLastWaveDay = this.state.currentDay;
-    this.endgameWavesSurvived++;
+    this.state.endgameWavesSurvived = (this.state.endgameWavesSurvived ?? 0) + 1;
     // 盛名：每扛过一波给永久小额信誉（软奖励，不强制结束）
     this.addModifier({
       id: `mod_endgame_prestige_${this.state.currentDay}`,
@@ -2331,16 +3033,27 @@ export class GameStore implements IStateEventEmitter {
    * 多座叠乘但封顶 2.0（最多间隔翻倍），避免堆监察台后诉求几乎绝迹。
    */
   private factionIntervalFactor(): number {
-    const censors = this.nationalBuildings().filter(b => b.defId === 'bld_censor' && b.status === 'working').length;
+    const all = this.nationalBuildings();
+    let censors = 0;
+    for (let i = 0; i < all.length; i++) {
+      const b = all[i]!;
+      if (b.defId === 'bld_censor' && b.status === 'working') censors++;
+    }
     if (censors <= 0) return 1;
     return Math.min(2.0, Math.pow(1.3, censors));
   }
 
   private runFactionTick(): void {
+    const fs = this.state.factionState;
     const people = this.state.resources['people'] ?? 0;
-    const hadDemand = this.state.factionState.activeDemand !== null;
+    if (!fs.active) {
+      if (!shouldActivateFactions(people)) return;
+    } else if (fs.activeDemand !== null || this.state.currentDay < fs.nextEventDay) {
+      return;
+    }
+    const hadDemand = fs.activeDemand !== null;
     const rngHandle = createRng((this.state.rngSeed ^ this.state.currentDay ^ 0xfac7) >>> 0);
-    const next = tickFaction(this.state.factionState, people, this.state.currentDay, rngHandle, this.factionIntervalFactor());
+    const next = tickFaction(fs, people, this.state.currentDay, rngHandle, this.factionIntervalFactor());
     this.state.factionState = next;
     // B-4.1：新诉求出现（null→有）时通知 UI 弹窗（之前从不 emit → 静默死锁，玩家永远看不到）
     if (!hadDemand && next.activeDemand) {
@@ -2504,13 +3217,19 @@ export class GameStore implements IStateEventEmitter {
       adoptedPolicies: this.getAdoptedPolicyIds(),
       soldierCount: this.availableSoldiers(),
       grain: this.state.resources['grain'] ?? 0,
+      workingDefIds: this.getWorkingDefIds(),
     };
   }
 
   /** 可调遣的兵 = 兵阶层 − 已在出征中的兵（防重复派同一批）。c1023-03：主体外迁 availableSoldiersOf。 */
   private availableSoldiers(): number {
     const available = availableSoldiersOf(this.state.populationClasses.soldier, this.state.activeExpeditions);
-    const escorts = this.state.tradeRoutes.filter(route => route.escorted && !route.paused).length;
+    const routes = this.state.tradeRoutes;
+    let escorts = 0;
+    for (let i = 0; i < routes.length; i++) {
+      const route = routes[i]!;
+      if (route.escorted && !route.paused) escorts++;
+    }
     return Math.max(0, available - escorts * freight.TRADE_ESCORT_SOLDIERS);
   }
 
@@ -2520,26 +3239,97 @@ export class GameStore implements IStateEventEmitter {
    * c1023-03：主体外迁 militaryPowerOf。
    */
   computeCurrentMilitaryPower(): number {
-    return militaryPowerOf(
-      this.state.populationClasses.soldier,
+    const soldier = this.state.populationClasses.soldier;
+    const grade = this.state.grade;
+    const working = this.getWorkingDefIds();
+    const policies = this.getAdoptedPolicyIds();
+    const generals = this.state.generals;
+    const modifiers = this.state.activeModifiers;
+    const modLen = modifiers.length;
+    const c = this.militaryPowerCache;
+    if (
+      c
+      && c.soldier === soldier
+      && c.grade === grade
+      && c.working === working
+      && c.policies === policies
+      && c.generalsRef === generals
+      && c.generalsLen === generals.length
+      && c.modifiersRef === modifiers
+      && c.modifiersLen === modLen
+    ) {
+      let hit = true;
+      for (let i = 0; i < modLen; i++) {
+        const m = modifiers[i]!;
+        if (c.modIds[i] !== m.id || c.modRemainingDays[i] !== m.remainingDays) {
+          hit = false;
+          break;
+        }
+      }
+      if (hit) return c.value;
+    }
+    const value = militaryPowerOf(
+      soldier,
       this.militaryContext(),
-      this.state.generals,
-      this.state.activeModifiers,
+      generals,
+      modifiers,
     );
+    const modIds = new Array<string>(modLen);
+    const modRemainingDays = new Array<number>(modLen);
+    for (let i = 0; i < modLen; i++) {
+      const m = modifiers[i]!;
+      modIds[i] = m.id;
+      modRemainingDays[i] = m.remainingDays;
+    }
+    this.militaryPowerCache = {
+      soldier,
+      grade,
+      working,
+      policies,
+      generalsRef: generals,
+      generalsLen: generals.length,
+      modifiersRef: modifiers,
+      modifiersLen: modLen,
+      modIds,
+      modRemainingDays,
+      value,
+    };
+    return value;
   }
 
   getGenerals(): readonly GeneralState[] { return this.state.generals; }
   hasAvailableGeneral(): boolean { return this.state.generals.some(g => !g.deployed); }
   getActiveExpeditions(): readonly ActiveExpedition[] { return this.state.activeExpeditions; }
   getDefenseAlerts(): readonly DefenseAlert[] { return this.state.defenseAlerts; }
-  getAvailableUnitTypesForUi(): UnitType[] { return getAvailableUnitTypes(this.militaryContext()); }
+  getAvailableUnitTypesForUi(): readonly UnitType[] {
+    const grade = this.state.grade;
+    const working = this.getWorkingDefIds();
+    const policies = this.getAdoptedPolicyIds();
+    const c = this.availableUnitTypesCache;
+    if (c && c.grade === grade && c.working === working && c.policies === policies) {
+      return c.value;
+    }
+    const value = Object.freeze(getAvailableUnitTypes(this.militaryContext()));
+    this.availableUnitTypesCache = { grade, working, policies, value };
+    return value;
+  }
   getDeployableSoldiers(): number { return this.availableSoldiers(); }
 
   /** 可招募将领（池中未招 + 未满编）。 */
   getRecruitableGenerals(): readonly { id: string; name: string; command: number }[] {
-    if (!canRecruit(this.state.generals)) return [];
-    const have = new Set(this.state.generals.map(g => g.id));
-    return GENERAL_POOL.filter(g => !have.has(g.id)).map(g => ({ id: g.id, name: g.name, command: g.command }));
+    const generals = this.state.generals;
+    const c = this.recruitableGeneralsCache;
+    if (c && c.ref === generals && c.len === generals.length) {
+      return c.value;
+    }
+    if (!canRecruit(generals)) {
+      this.recruitableGeneralsCache = { ref: generals, len: generals.length, value: GameStore.EMPTY_RECRUITABLE_GENERALS };
+      return GameStore.EMPTY_RECRUITABLE_GENERALS;
+    }
+    const have = new Set(generals.map(g => g.id));
+    const value = Object.freeze(GENERAL_POOL.filter(g => !have.has(g.id)).map(g => ({ id: g.id, name: g.name, command: g.command })));
+    this.recruitableGeneralsCache = { ref: generals, len: generals.length, value };
+    return value;
   }
 
   recruitGeneral(id: string): boolean {
@@ -2733,6 +3523,7 @@ export class GameStore implements IStateEventEmitter {
   /** 每日故事 tick：序章未统一时判定多途径统一，达成则播种双轴 + emit STORY_UNIFIED（场景接管跳变）。
    *  c1025-02：主体外迁 storyTickStep（domains/storyDomain）；瞬态 storyTransitionPending 经 outcome 写回。 */
   private runStoryTick(): void {
+    if (this.state.mode !== 'story' || !this.state.storyFlags) return;
     const out = storyTickStep(
       {
         mode: this.state.mode,
@@ -2748,11 +3539,27 @@ export class GameStore implements IStateEventEmitter {
   }
 
   private runBreathingTick(): void {
-    const cal = dayToCalendar(this.state.currentDay);
-    const buildingDefIds = new Set(this.nationalBuildings().filter(b => b.status === 'working').map(b => b.defId));
+    const day = this.state.currentDay;
+    if (
+      day - this.breathingState.lastToastDay < DEFAULT_BREATHING_CONFIG.toastIntervalMin
+      && day - this.breathingState.lastBulletinDay < DEFAULT_BREATHING_CONFIG.bulletinIntervalMin
+    ) {
+      return;
+    }
+    const cal = dayToCalendar(day);
+    const buildingDefIds = this.getWorkingDefIds();
     const totalPop = this.state.resources.people ?? 0;
     const idleLabor = this.getIdleLabor();
     const populationRatio = totalPop > 0 ? idleLabor / totalPop : 1;
+    const npcs = this.state.npcCountries;
+    let hasHostileNpc = false;
+    let hasFriendlyNpc = false;
+    for (let i = 0; i < npcs.length; i++) {
+      const stance = npcs[i]!.stance;
+      if (stance <= -30) hasHostileNpc = true;
+      if (stance >= 30) hasFriendlyNpc = true;
+      if (hasHostileNpc && hasFriendlyNpc) break;
+    }
     const ctx: BreathingContext = {
       currentDay: this.state.currentDay,
       season: cal.season,
@@ -2766,8 +3573,8 @@ export class GameStore implements IStateEventEmitter {
           && (actual.buildingDetails[index]?.actualOutput[resource] ?? 0) > 0,
         );
       }),
-      hasHostileNpc: this.state.npcCountries.some(n => n.stance <= -30),
-      hasFriendlyNpc: this.state.npcCountries.some(n => n.stance >= 30),
+      hasHostileNpc,
+      hasFriendlyNpc,
       crisisActive: this.state.crisisActive,
       grade: this.state.grade,
       lastEventDay: this.state.lastEventDay,
@@ -2789,25 +3596,41 @@ export class GameStore implements IStateEventEmitter {
     // 旧写法 `this.historianGrainNegDays = (resources.grain < 0) ? +1 : 0` 恒为 0——
     // 存粮经 setResourceClamped 已 clamp≥0，`grain < 0` 永假 ⇒ hist_02_grain_low（"粮已见底"）
     // 在真实跑图里根本发不出；且该计数器不持久化、replaceState 读档后归零，与存档不同源。
+    const seenCache = this.getSeenJitHintsCache();
+    if (seenCache.allHistorianSeen) return;
 
     const cal = dayToCalendar(this.state.currentDay);
-    const buildingDefIds = new Set(this.nationalBuildings().filter(b => b.status === 'working').map(b => b.defId));
+    const buildings = this.nationalBuildings();
+    const workingDefIds = this.getWorkingDefIds();
+    let hasGoldCostBuilding = false;
+    let nonBlueprintCount = 0;
+    for (let i = 0; i < buildings.length; i++) {
+      const b = buildings[i]!;
+      if (b.status === 'constructing') hasGoldCostBuilding = true;
+      if (b.status !== 'blueprint') nonBlueprintCount++;
+    }
+    const npcs = this.state.npcCountries;
+    let hasHostileNpc = false;
+    for (let i = 0; i < npcs.length; i++) {
+      if (npcs[i]!.stance <= -30) { hasHostileNpc = true; break; }
+    }
+    const housingCap = this.getHousingCap();
     const ctx: HistorianContext = {
       currentDay: this.state.currentDay,
       isFirstDay: this.state.currentDay === 1,
       grainNegativeDays: this.state.grainNegativeDays,
       gold: this.state.resources.gold ?? 0,
-      hasGoldCostBuilding: this.nationalBuildings().some(b => b.status === 'constructing'),
-      policyPanelUnlocked: this.state.grade >= 1 && this.state.policies.every(p => !p.adopted),
-      hasHostileNpc: this.state.npcCountries.some(n => n.stance <= -30),
-      populationAtCap: (this.state.resources.people ?? 0) >= this.getHousingCap() && this.getHousingCap() > 0,
+      hasGoldCostBuilding,
+      policyPanelUnlocked: this.state.grade >= 1 && this.getAdoptedPolicyIds().size === 0,
+      hasHostileNpc,
+      populationAtCap: (this.state.resources.people ?? 0) >= housingCap && housingCap > 0,
       gradeJustAscended: this.historianGradeAscended,
       idleDays: this.state.currentDay - this.state.lastPlayerActionDay, // c1007-30 派生式
       crisisActive: this.state.crisisActive,
-      noAdjacentBonus: buildingDefIds.has('bld_farm') && !buildingDefIds.has('bld_well') && this.nationalBuildings().filter(b => b.status !== 'blueprint').length >= 5,
+      noAdjacentBonus: workingDefIds.has('bld_farm') && !workingDefIds.has('bld_well') && nonBlueprintCount >= 5,
       isFirstWinter: cal.season === 3,
       hasAvailableGeneral: this.hasAvailableGeneral(),
-      seenIds: new Set(this.state.seenJitHints),
+      seenIds: seenCache.value,
     };
     const result = checkHistorian(ctx);
     if (result.advice) {
@@ -2902,7 +3725,11 @@ export class GameStore implements IStateEventEmitter {
     }
     // 民心鼎盛给「颂声」加成（可逆：民心回落即移除）
     const praiseId = 'mod_praise_of_people';
-    const hasPraise = this.state.activeModifiers.some(m => m.id === praiseId);
+    const mods = this.state.activeModifiers;
+    let hasPraise = false;
+    for (let i = 0; i < mods.length; i++) {
+      if (mods[i]!.id === praiseId) { hasPraise = true; break; }
+    }
     if (this.state.playerMorale >= PRAISE_MORALE_THRESHOLD && !hasPraise) {
       this.addModifier({
         id: praiseId,
@@ -3005,7 +3832,12 @@ export class GameStore implements IStateEventEmitter {
     this.lastActId = out.lastActId;
     this.state.playerMilitaryPower = out.playerMilitaryPower;
     this.state.worldWariness = out.worldWariness;
-    if (this.state.tradeRoutes.some(route => !route.paused)) {
+    const routes = this.state.tradeRoutes;
+    let hasActiveRoute = false;
+    for (let i = 0; i < routes.length; i++) {
+      if (!routes[i]!.paused) { hasActiveRoute = true; break; }
+    }
+    if (hasActiveRoute) {
       this.advanceTradeRoutes(out.tribalHarassment, warinessBeforeDrift);
     }
   }
@@ -3026,6 +3858,19 @@ export class GameStore implements IStateEventEmitter {
    * 避免双重扣减）。余粮正反馈：粮储够的天数越多增长越快，封顶 ×1.5。
    * c1023-02：主体外迁 populationTickStep（库存/阶层副作用经 io 回调保留在 store，emit 归位）。
    */
+  private getNationalClassNeedsSnapshot(): Record<PopulationClass, ClassNeedState> {
+    const len = this.state.buildings.length;
+    const grainOk = (this.state.resources.grain ?? 0) >= 1;
+    const riteOk = (this.state.resources.rite ?? 0) >= 1;
+    const c = this.nationalClassNeedsCache;
+    if (c && c.rev === this.nationalBuildingRev && c.buildingsLen === len && c.grainOk === grainOk && c.riteOk === riteOk) {
+      return c.value;
+    }
+    const value = classNeedsSnapshotFromWorking(this.getWorkingDefIds(), this.state.resources);
+    this.nationalClassNeedsCache = { rev: this.nationalBuildingRev, buildingsLen: len, grainOk, riteOk, value };
+    return value;
+  }
+
   private runPopulationTick(): void {
     const outcome = populationTickStep(
       {
@@ -3036,11 +3881,12 @@ export class GameStore implements IStateEventEmitter {
         activeModifiers: this.state.activeModifiers,
         populationCarry: this.state.populationCarry,
         housingCap: this.getHousingCap(),
+        classNeeds: this.getNationalClassNeedsSnapshot(),
       },
       this.io.population.populationTick,
     );
     this.state.populationCarry = outcome.carry;
-    this.state.settlements.find(s => s.id === 'capital')!.populationCarry = outcome.carry;
+    this.capital.populationCarry = outcome.carry;
     this.state.populationTrend = { day: this.state.currentDay, reason: outcome.reason, rawNet: outcome.rawNet };
   }
 
@@ -3064,24 +3910,70 @@ export class GameStore implements IStateEventEmitter {
     const total = this.state.resources['people'] ?? 0;
     const employed = this.getEmployedLabor();
     const grainStock = this.state.resources['grain'] ?? 0;
-    const grainPerDay = residentStockCharges(this.state.populationClasses).totalGrain;
+    const cap = this.getHousingCap();
+    const currentDay = this.state.currentDay;
+    const trend = this.state.populationTrend?.day === currentDay ? this.state.populationTrend : undefined;
+    const trendReason = trend?.reason;
+    const trendRaw = trend?.rawNet ?? 0;
+    const shortageDays = this.state.grainNegativeDays;
+    const cls = this.state.populationClasses;
+    const rev = this.nationalBuildingRev;
+    const buildingsLen = this.state.buildings.length;
+    const c = this.populationStatusCache;
+    if (
+      c
+      && c.total === total
+      && c.grainStock === grainStock
+      && c.employed === employed
+      && c.cap === cap
+      && c.currentDay === currentDay
+      && c.trendReason === trendReason
+      && c.trendRaw === trendRaw
+      && c.shortageDays === shortageDays
+      && c.farmer === cls.farmer
+      && c.worker === cls.worker
+      && c.soldier === cls.soldier
+      && c.scholar === cls.scholar
+      && c.rev === rev
+      && c.buildingsLen === buildingsLen
+    ) {
+      return c.value;
+    }
+    const grainPerDay = residentStockCharges(cls).totalGrain;
     const grainDays = grainPerDay > 0 ? grainStock / grainPerDay : Infinity;
-    const trend = this.state.populationTrend?.day === this.state.currentDay ? this.state.populationTrend : undefined;
-    let reason: PopulationTickOutcome['reason'] | 'starve' = trend?.reason ?? 'idle';
+    let reason: PopulationTickOutcome['reason'] | 'starve' = trendReason ?? 'idle';
     if (grainStock <= 0 && total > 0) reason = 'starve';
-    return {
+    const value = Object.freeze({
       total,
       idle: idleLaborOf(total, employed),
       laborGap: Math.max(0, employed - total),
-      cap: this.getHousingCap(),
+      cap,
       reason,
-      dailyRaw: trend?.rawNet ?? 0,
-      classes: this.getPopulationClasses(),
+      dailyRaw: trendRaw,
+      classes: { farmer: cls.farmer, worker: cls.worker, soldier: cls.soldier, scholar: cls.scholar },
       occupation: this.getClassOccupation(),
       grainDays,
       grainCharge: grainPerDay,
-      shortageDays: this.state.grainNegativeDays,
+      shortageDays,
+    });
+    this.populationStatusCache = {
+      total,
+      grainStock,
+      employed,
+      cap,
+      currentDay,
+      trendReason,
+      trendRaw,
+      shortageDays,
+      farmer: cls.farmer,
+      worker: cls.worker,
+      soldier: cls.soldier,
+      scholar: cls.scholar,
+      rev,
+      buildingsLen,
+      value,
     };
+    return value;
   }
 
   /** B-0：每日转化队列推进（4 天完成一批转化） */
@@ -3262,6 +4154,28 @@ export class GameStore implements IStateEventEmitter {
   }
 
   replaceState(newState: GameState): void {
+    this.saveTilesCache = new WeakMap();
+    this.adoptedPolicyRev++;
+    this.adoptedPolicySetCache = undefined;
+    this.completedDecreeIdsCache = undefined;
+    this.completedDecreeSetCache = undefined;
+    this.seenJitHintsSetCache = undefined;
+    this.npcCountriesCache = undefined;
+    this.availableUnitTypesCache = undefined;
+    this.militaryPowerCache = undefined;
+    this.recruitableGeneralsCache = undefined;
+    this.populationStatusCache = undefined;
+    this.gradeProgressCache = undefined;
+    this.treasuryResourcesCache = undefined;
+    this.activeResourcesCache = undefined;
+    this.activeModifiersCache = undefined;
+    this.activeBuildingsCache = undefined;
+    this.playerRenownCache = undefined;
+    this.housingCapCache = undefined;
+    this.employedLaborCache = undefined;
+    this.populationClassesCache = undefined;
+    this.classOccupationCache = undefined;
+    this.nationalClassNeedsCache = undefined;
     // Slice G hardening：deserialize 已经在 saveLoad.ts 做过深度校验，但 replaceState
     // 也可能从内存里灌进 quick-save / 测试场景。运行时 modifier shape 出错会让 tickDay
     // NaN 蔓延，所以这里再过一道：每条 activeModifier.effects 走一遍 validateModifierEffect。
@@ -3312,14 +4226,15 @@ export class GameStore implements IStateEventEmitter {
     if (newState.storyFlags === undefined) newState.storyFlags = null;
     // B-0：人口阶层（内存路径可能缺 → 全归 farmer）
     const curPeople = newState.resources.people ?? 0;
+    const recordedZero = newState.resources.people === 0
+      && POPULATION_CLASSES.every(cls => newState.populationClasses?.[cls] === 0);
     const hasCensus = !!newState.populationClasses && typeof newState.populationClasses === 'object'
       && totalPopulation(newState.populationClasses) > 0;
     if (!hasCensus) newState.populationClasses = createDefaultPopulation(curPeople);
     if (!Array.isArray(newState.conversionQueue)) newState.conversionQueue = [];
     if (typeof newState.grainNegativeDays !== 'number') newState.grainNegativeDays = 0;
-    // 旧档有过建造扣空人口的情况。已有总口和户籍时，岗位多于居民表示缺工，
-    // 不能因读档而补人，尤其是发生过缺粮减员且已达到日历上限的城邑。
-    if (!hasCensus || curPeople <= 0) {
+    // 内存入口仍兜底缺失或冲突的旧状态；总口和四阶层明确为零时保留真实减员。
+    if (!recordedZero && (!hasCensus || curPeople <= 0)) {
       const buildings = [...newState.buildings, ...(newState.settlements ?? [])
         .filter(town => town.unlocked && town.id !== (newState.activeSettlementId ?? 'capital'))
         .flatMap(town => town.buildings)];
@@ -3343,6 +4258,17 @@ export class GameStore implements IStateEventEmitter {
     this.worldMapAccessor = new WorldMapAccessor(newState.worldMap);
     // C1：读档后按新 state 的古迹点重建合成事件表（避免旧种子事件残留）
     this.events = [...this.baseEvents, ...this.buildRelicEvents()];
+    // 已下架的事件没有可显示的选项，不能继续占用待处理槽。
+    if (!this.getPendingEvent()) {
+      newState.pendingEventId = null;
+      newState.pendingEventDayStart = null;
+    } else {
+      const start = newState.pendingEventDayStart;
+      if (typeof start !== 'number' || !Number.isFinite(start) || start < 0 || start > newState.currentDay) {
+        // 旧档缺少起始日时，从存档日重新计时，避免加载后立即替玩家作选择。
+        newState.pendingEventDayStart = newState.currentDay;
+      }
+    }
     // 瞬态字段重置：防止旧会话的暂停/呼吸/史官状态泄漏到新存档
     this.pauseHolders.clear();
     this.storyTransitionPending = false;
@@ -3350,4 +4276,74 @@ export class GameStore implements IStateEventEmitter {
     this.historianGradeAscended = false;
     this.emit(STATE_EVENTS.STATE_REPLACED, undefined);
   }
+}
+
+function sameNpcState(a: NpcCountryState, b: NpcCountryState): boolean {
+  if (
+    a.id !== b.id
+    || a.stance !== b.stance
+    || a.militaryPower !== b.militaryPower
+    || a.renown !== b.renown
+    || a.tradeRoute !== b.tradeRoute
+    || a.tradeCooldown !== b.tradeCooldown
+    || a.warStatus !== b.warStatus
+    || a.lastEnvoyDay !== b.lastEnvoyDay
+    || a.lastWarDay !== b.lastWarDay
+    || a.aggression !== b.aggression
+    || a.lastActionDay !== b.lastActionDay
+    || a.allyIds.length !== b.allyIds.length
+  ) return false;
+  for (let i = 0; i < a.allyIds.length; i++) {
+    if (a.allyIds[i] !== b.allyIds[i]) return false;
+  }
+  return true;
+}
+
+interface ResourceBagSnapshotCache {
+  ref: Partial<Record<ResourceId, number>>;
+  keyCount: number;
+  snap: Readonly<Partial<Record<ResourceId, number>>>;
+}
+
+function sameResourceBagSnapshot(
+  cache: ResourceBagSnapshotCache,
+  stock: Partial<Record<ResourceId, number>>,
+): boolean {
+  if (cache.ref !== stock) return false;
+  const snap = cache.snap;
+  let count = 0;
+  for (const k in stock) {
+    if (!Object.prototype.hasOwnProperty.call(stock, k)) continue;
+    count++;
+    if (!(k in snap) || snap[k as ResourceId] !== stock[k as ResourceId]) return false;
+  }
+  return count === cache.keyCount;
+}
+
+function makeResourceBagSnapshot(
+  stock: Partial<Record<ResourceId, number>>,
+): ResourceBagSnapshotCache {
+  const copy: Partial<Record<ResourceId, number>> = {};
+  let keyCount = 0;
+  for (const k in stock) {
+    if (!Object.prototype.hasOwnProperty.call(stock, k)) continue;
+    copy[k as ResourceId] = stock[k as ResourceId];
+    keyCount++;
+  }
+  return { ref: stock, keyCount, snap: Object.freeze(copy) };
+}
+
+interface ArraySnapshotCache<T> {
+  ref: readonly T[];
+  len: number;
+  snap: readonly T[];
+}
+
+function sameArraySnapshot<T>(cache: ArraySnapshotCache<T>, arr: readonly T[]): boolean {
+  if (cache.ref !== arr || cache.len !== arr.length) return false;
+  const snap = cache.snap;
+  for (let i = 0; i < arr.length; i++) {
+    if (snap[i] !== arr[i]) return false;
+  }
+  return true;
 }

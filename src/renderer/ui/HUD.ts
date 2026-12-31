@@ -77,6 +77,14 @@ export class HUD {
   private prevResourceValues: Map<ResourceId, number> = new Map();
   private resourceTweens: Map<ResourceId, Phaser.Tweens.Tween> = new Map();
   private snapNextResourceUpdate = false; // STATE_REPLACED 时跳过 tween（读档不该看到数字飞）
+  private lastResourcesRef: Readonly<Partial<Record<ResourceId, number>>> | null = null;
+  private lastPeopleStatus?: ReturnType<GameStore['getPopulationStatus']>;
+  private lastCraftInf = NaN;
+  private lastCraftCap = NaN;
+  private lastCraftHemp = NaN;
+  private lastCraftTin = NaN;
+  private lastCraftCharcoal = NaN;
+  private lastCraftWine = NaN;
   // 日期文字软淡入：每次文本变化淡入一下，给"日推进"一点呼吸感
   private dateFadeTween: Phaser.Tweens.Tween | null = null;
   // A-8：资源变化飘字
@@ -636,6 +644,15 @@ export class HUD {
     const resources = this.store.getResources();
     const snap = this.snapNextResourceUpdate;
     this.snapNextResourceUpdate = false;
+    if (
+      !snap
+      && this.lastResourcesRef === resources
+      && this.resourceTweens.size === 0
+      && this.store.getPopulationStatus() === this.lastPeopleStatus
+      && (!this.craftText || this.store.getInfluenceCap() === this.lastCraftCap)
+    ) {
+      return;
+    }
     for (const [id, token] of this.resourceTokens) {
       const v = resources[id] ?? 0;
       // 纪元式：民 = 闲民/住房上限（现有可用人力 / 可容纳上限）。民是建造时会被消耗、之后回涨的人力池，
@@ -644,6 +661,10 @@ export class HUD {
         // 纪元式：民显示"当前/住房上限 + 趋势箭头"，一眼看出有多少民、还能长多少、在涨还是跌。
         // 闲置劳力 / 农工兵士分布 / 粮储等细节移到点击"民"打开的人口详情面板（PopulationPanel）。
         const status = this.store.getPopulationStatus();
+        if (!snap && status === this.lastPeopleStatus && this.prevResourceValues.get(id) === v && !this.resourceTweens.has(id)) {
+          continue;
+        }
+        this.lastPeopleStatus = status;
         const old = this.resourceTweens.get(id);
         if (old) { old.stop(); this.resourceTweens.delete(id); }
         const arrow = status.reason === 'grow' ? '▲'
@@ -651,7 +672,8 @@ export class HUD {
           : status.reason === 'overflow' ? '▼'  // 超住房上限，人口正温和回落（BUG-A）
           : status.reason === 'cap' ? '●'
           : '─';
-        token.txt.setText(`${status.total}/${status.cap} ${arrow}`);
+        const nextPeople = `${status.total}/${status.cap} ${arrow}`;
+        if (token.txt.text !== nextPeople) token.txt.setText(nextPeople);
         // 配色守 11 色板：缺粮→朱砂(CINNABAR #B71C1C)预警；满/超/接近上限→金(GOLD #C9A84C)；正常→奶纸(PAPER)
         const ratio = status.cap > 0 ? status.total / status.cap : 0;
         let color = '#F5ECD7';
@@ -662,11 +684,13 @@ export class HUD {
         continue;
       }
       const prev = this.prevResourceValues.get(id);
+      if (!snap && prev === v && !this.resourceTweens.has(id)) continue;
       // 首次绘制 / snap / 值未变：直接 setText，不起 tween
       if (prev === undefined || snap || prev === v) {
         const old = this.resourceTweens.get(id);
         if (old) { old.stop(); this.resourceTweens.delete(id); }
-        token.txt.setText(String(v));
+        const nextStr = String(v);
+        if (token.txt.text !== nextStr) token.txt.setText(nextStr);
         this.prevResourceValues.set(id, v);
         continue;
       }
@@ -697,24 +721,45 @@ export class HUD {
       this.resourceTweens.set(id, tween);
       this.prevResourceValues.set(id, v);
     }
-    this.refreshCraftResources();
+    this.refreshCraftResources(resources);
+    this.lastResourcesRef = Object.isFrozen(resources) ? resources : null;
   }
 
   /** 工坊库存分两行显示，给高库存留出位数。 */
-  private refreshCraftResources(): void {
+  private refreshCraftResources(r = this.store.getResources()): void {
     if (!this.craftText) return;
-    const r = this.store.getResources();
-    const parts = INTERMEDIATE_RESOURCE_IDS.map((id) => `${RESOURCE_LABEL[id]}${r[id] ?? 0}`);
     const inf = r.influence ?? 0;
     const cap = this.store.getInfluenceCap();
-    this.craftText.setText(`名望${inf}/${cap}  ${parts.slice(0, 2).join('  ')}\n${parts.slice(2).join('  ')}`);
+    const hemp = r.hemp ?? 0;
+    const tin = r.tin ?? 0;
+    const charcoal = r.charcoal ?? 0;
+    const wine = r.wine ?? 0;
+    if (
+      inf === this.lastCraftInf
+      && cap === this.lastCraftCap
+      && hemp === this.lastCraftHemp
+      && tin === this.lastCraftTin
+      && charcoal === this.lastCraftCharcoal
+      && wine === this.lastCraftWine
+    ) {
+      return;
+    }
+    this.lastCraftInf = inf;
+    this.lastCraftCap = cap;
+    this.lastCraftHemp = hemp;
+    this.lastCraftTin = tin;
+    this.lastCraftCharcoal = charcoal;
+    this.lastCraftWine = wine;
+    const nextCraft = `名望${inf}/${cap}  ${RESOURCE_LABEL.hemp}${hemp}  ${RESOURCE_LABEL.tin}${tin}\n${RESOURCE_LABEL.charcoal}${charcoal}  ${RESOURCE_LABEL.wine}${wine}`;
+    if (this.craftText.text !== nextCraft) this.craftText.setText(nextCraft);
   }
 
   /** A1：刷新 心/怨 双米（阈值处变红提示）；P2 通牒进行中在「怨」后追加倒计时。 */
   private refreshSentiment(): void {
     if (!this.moraleText || !this.wrathText) return;
     const morale = this.store.getPlayerMorale();
-    this.moraleText.setText(`心 ${morale}`);
+    const nextMorale = `心 ${morale}`;
+    if (this.moraleText.text !== nextMorale) this.moraleText.setText(nextMorale);
     const color = morale <= 25 ? HUD_CHROME.danger : HUD_CHROME.positive;
     if (this.moraleText.style?.color !== color) this.moraleText.setColor(color);
     this.refreshWrath(this.store.getUltimatum());
@@ -724,7 +769,8 @@ export class HUD {
     if (!this.wrathText) return;
     const wrath = this.store.getPublicWrath();
     const ultText = ult.active ? ` ⏳${ult.daysLeft} 日` : '';
-    this.wrathText.setText(`怨 ${wrath}${wrath >= 70 ? '！' : ''}${ultText}`);
+    const nextWrath = `怨 ${wrath}${wrath >= 70 ? '！' : ''}${ultText}`;
+    if (this.wrathText.text !== nextWrath) this.wrathText.setText(nextWrath);
   }
 
   private spawnResourceFloat(token: ResourceToken, delta: number): void {

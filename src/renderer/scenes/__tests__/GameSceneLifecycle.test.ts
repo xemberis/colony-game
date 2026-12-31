@@ -1,9 +1,8 @@
 // c920-03：GameScene 生命周期 characterization（n919 管道单）。
-// 只钉现状：create 守卫分支 / SHUTDOWN once 绑定 / shutdown 反注册与清理链。
-// create() 全量运行依赖 MapRenderer/TimeSystem 真实现（phaser mock 深度不够），
-// 故订阅贯通以源级钉桩 + shutdown 行为单测覆盖。
+// 覆盖 create 守卫、SHUTDOWN 清理及读档后结局旁白。场景装配时用地图绘制替身。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { readFileSync } from 'node:fs';
+import { EventEmitter } from 'eventemitter3';
 
 vi.mock('phaser', async () => {
   const mod = await import('../../ui/__tests__/fakeScene');
@@ -11,9 +10,13 @@ vi.mock('phaser', async () => {
 });
 
 import { GameScene } from '../GameScene';
-import { STATE_EVENTS } from '../../state/gameStore';
+import { GameStore, STATE_EVENTS, type GameState } from '../../state/gameStore';
+import { BuildMode } from '../../state/buildMode';
+import { chapterAt } from '../../data/storyChapters';
+import { deserialize, serialize } from '../../state/saveLoad';
 import { REGISTRY_KEYS } from '../../ui/registry';
 import { sceneClassMock } from '../../ui/__tests__/fakeScene';
+import type { TransitionData } from '../TransitionScene';
 
 const { registryStore } = sceneClassMock;
 
@@ -121,4 +124,84 @@ describe('GameScene settlement switch', () => {
     scene.settlementUnlockedListener({ id: 'mining_town' });
     expect(show).toHaveBeenCalledWith('新邑开辟：山野矿邑，可在顶栏切换', 'info');
   });
+});
+
+it('结局旁白随成功读入的存档切换，已完成的结局与重复通知不重播', () => {
+  registryStore.clear();
+  const events = new EventEmitter();
+  const store = new GameStore(events, {
+    worldMap: {
+      width: 16, height: 16, seed: 7, resourceNodes: [],
+      tiles: Array.from({ length: 256 }, () => ({ terrain: 'plain', buildable: true })),
+    },
+  });
+  store.startStoryMode();
+  const flags = store.getStoryFlags();
+  const goal = chapterAt(7).advanceGoal;
+  if (!flags || goal?.kind !== 'story_events' || !goal.eventIds?.length) {
+    throw new Error('终章样例需要故事状态和事件列表');
+  }
+  const state = {
+    ...store.getState(), currentDay: 119, grade: 4, gradeReached: 4, paused: false, speed: 1,
+    completedDecreeIds: ['decree_cast_ding'],
+    resources: { ...store.getState().resources, people: 400, gold: 2500, rite: 100, grain: 2500 },
+    populationClasses: { farmer: 400, worker: 0, soldier: 0, scholar: 0 },
+    storyFlags: {
+      ...flags, chapter: 7, chapterStartDay: 0, unified: true,
+      powerAxis: 90, resourceAxis: 90, storyEventsTriggered: [...goal.eventIds],
+    },
+  } satisfies GameState;
+  store.replaceState(state);
+  const slotA = serialize(store.getState(), 0);
+  const slotB = serialize({ ...store.getState(), rngSeed: 8, storyFlags: { ...state.storyFlags, powerAxis: -90 } }, 0);
+  store.replaceState({ ...store.getState(), storyFlags: { ...state.storyFlags, ending: 'gong' } });
+  const scene = makeScene();
+  const launch = vi.fn<(name: string, data: TransitionData) => void>();
+  const pause = vi.fn();
+  const resume = vi.fn();
+  const isActive = vi.fn(() => true);
+  Object.assign(scene, { createMapRenderer: vi.fn() });
+  Object.assign(scene.scene, { launch, pause, resume, isActive });
+  registryStore.set(REGISTRY_KEYS.store, store);
+  registryStore.set(REGISTRY_KEYS.buildMode, new BuildMode());
+  scene.create();
+  store.tickDay();
+  events.emit(STATE_EVENTS.STORY_ENDING, { ending: 'gong' });
+  expect(launch).not.toHaveBeenCalled();
+
+  store.replaceState(deserialize(slotA));
+  store.tickDay();
+  expect(store.getStoryFlags()?.ending).toBe('gong');
+  expect(launch).toHaveBeenCalledExactlyOnceWith('TransitionScene', expect.objectContaining({ imageKey: 'evt_art_ending_gong' }));
+  expect(pause.mock.calls).toEqual([[], ['UIScene']]);
+  launch.mock.calls[0]?.[1].onDone();
+  expect(resume.mock.calls).toEqual([[], ['UIScene']]);
+  events.emit(STATE_EVENTS.STORY_ENDING, { ending: 'gong' });
+  expect(launch).toHaveBeenCalledTimes(1);
+
+  const completed = serialize(store.getState(), 0);
+  store.replaceState(deserialize(completed));
+  const endings = vi.fn();
+  store.on(STATE_EVENTS.STORY_ENDING, endings);
+  store.tickDay();
+  expect(endings).not.toHaveBeenCalled();
+  expect(launch).toHaveBeenCalledTimes(1);
+
+  store.replaceState(deserialize(slotB));
+  expect(store.getStoryFlags()?.ending).toBeNull();
+  isActive.mockReturnValue(false);
+  pause.mockClear();
+  resume.mockClear();
+  store.tickDay();
+  expect(store.getStoryFlags()?.ending).toBe('jia');
+  expect(endings).toHaveBeenCalledExactlyOnceWith({ ending: 'jia' });
+  expect(launch).toHaveBeenCalledTimes(2);
+  expect(launch).toHaveBeenLastCalledWith('TransitionScene', expect.objectContaining({ imageKey: 'evt_art_ending_jia' }));
+  expect(pause.mock.calls).toEqual([[]]);
+  launch.mock.calls[1]?.[1].onDone();
+  expect(resume.mock.calls).toEqual([[]]);
+  store.tickDay();
+  expect(endings).toHaveBeenCalledTimes(1);
+  events.emit(STATE_EVENTS.STORY_ENDING, { ending: 'jia' });
+  expect(launch).toHaveBeenCalledTimes(2);
 });

@@ -32,7 +32,8 @@ import {
 import { producersFor } from '../supplyChain';
 import { sampleEventTrigger } from '../eventEngine';
 import { BUILDINGS, EVENTS } from '../../data';
-import type { BuildingDef, CourtEvent } from '../../data/schema';
+import type { BuildingDef, BuildingInstance, CourtEvent } from '../../data/schema';
+import { computeProductionTick } from '../productionSystem';
 import type { CountryMetrics } from '../dslEval';
 import type { WorldMap } from '../../data/mapSchema';
 import { RESOURCE_IDS, type ResourceId } from '../../data/resourceRegistry';
@@ -279,13 +280,35 @@ describe('ad32 ④ 不依赖对象枚举顺序', () => {
     expect(read(rev)).toBe(read(fwd));
   });
 
-  it('门禁：state/ 与 data/ 非测试源里的 .sort( 调用点只有 supplyChain 一处（新增排序必须写清 tie-break）', () => {
+  it('相邻加成候选按 x 排序时，同 x 的顺序不改变存在性判断或输入建筑序', () => {
+    const farm = bdef('farm', 10);
+    farm.adjacencyBonus = [{ partnerDefId: 'well', range: 1, resource: 'grain', outputMul: 2, description: '合成邻接' }];
+    const well = bdef('well', 0);
+    const instance = (defId: string, x: number, y: number): BuildingInstance => ({
+      defId, position: { x, y }, status: 'working', tier: 1, constructionProgress: 100, modifiers: [],
+    });
+    const partners = Array.from({ length: 16 }, (_, i) => instance('well', 1, i * 10));
+    const lookup = (id: string) => [farm, well].find(def => def.id === id);
+    for (const order of [partners, [...partners].reverse(), [...partners.slice(1), partners[0]!]]) {
+      const buildings = [instance('farm', 0, 0), ...order];
+      const positions = buildings.map(building => `${building.position.x},${building.position.y}`);
+      const result = computeProductionTick(buildings, lookup, []);
+      expect(result.deltas.grain).toBe(20);
+      expect(buildings.map(building => `${building.position.x},${building.position.y}`)).toEqual(positions);
+    }
+    const farPartners = partners.map(building => instance('well', building.position.x, building.position.y + 1000));
+    expect(computeProductionTick([instance('farm', 0, 0), ...farPartners], lookup, []).deltas.grain).toBe(10);
+  });
+
+  it('门禁：state/ 与 data/ 非测试源里的排序调用点有明确依据', () => {
     const sorters = stateAndDataSources()
       .filter((f) => /\.sort\s*\(/.test(f.src))
       .map((f) => f.rel);
     // c1014-06 收编 snapshotDigest（c1007-36/38 预案同笔翻正）：其 .sort( 是
     // canonicalJson 的键排序本身＝顺序规范化（digest 稳定的来源），非顺序敏感消费。
-    expect([...new Set(sorters)].sort()).toEqual(['state/snapshotDigest.ts', 'state/supplyChain.ts']);
+    // productionSystem 的局部候选数组按 x 排序后作区间查找，只判断是否存在邻居；
+    // 同 x 的先后不参与产量累加。上例覆盖 16 个同 x 候选、三种次序及原输入不变。
+    expect([...new Set(sorters)].sort()).toEqual(['state/productionSystem.ts', 'state/snapshotDigest.ts', 'state/supplyChain.ts']);
   });
 
   it('门禁：Object.keys/entries/values 在 state/＋data/ 的命中文件集钉成现状（新增顺序敏感用法先红）', () => {

@@ -248,4 +248,20 @@ describe('DiplomacyPanel', () => {
     expect(subText()).toContain('侧目 70');
     expect(subText()).toContain('因：扩军');
   });
+
+  it('skips redundant card redraws on unchanged state and repaints when affordance flips', () => {
+    store.startNewGameNpcs(7);
+    panel.open();
+    const id = store.getNpcCountries()[0]!.id;
+    const card = (panel as unknown as { cards: Map<string, { bg: { clear: { mock: { calls: unknown[] } } } }> }).cards.get(id)!;
+    const clearsBefore = card.bg.clear.mock.calls.length;
+    (panel as unknown as { refresh(): void }).refresh();
+    expect(card.bg.clear.mock.calls.length).toBe(clearsBefore);
+
+    // Flip affordance from unaffordable -> affordable by supplying gold + cloth
+    store.addResource('gold', 100);
+    store.addResource('cloth', 10);
+    (panel as unknown as { refresh(): void }).refresh();
+    expect(card.bg.clear.mock.calls.length).toBeGreaterThan(clearsBefore);
+  });
 });

@@ -65,11 +65,20 @@ export class ScoreCardPanel {
   private readonly closeLabel: Phaser.GameObjects.Text;
   private readonly closeZone: Phaser.GameObjects.Zone;
   private isOpen = false;
+  private openOnSettlement = false;
+  private visibleRows = 0;
   private destroyed = false;
 
-  private onDayTick = (): void => { if (this.isOpen) this.refresh(); };
-  private onGradeChanged = (): void => { if (this.isOpen) this.refresh(); };
-  private onReplaced = (): void => { if (this.isOpen) this.refresh(); };
+  private onDaySettled = (): void => {
+    const shouldOpen = this.openOnSettlement;
+    this.openOnSettlement = false;
+    if (this.isOpen) this.refresh();
+    else if (shouldOpen) this.open();
+  };
+  private onReplaced = (): void => {
+    this.openOnSettlement = false;
+    if (this.isOpen) this.refresh();
+  };
 
   constructor(scene: Phaser.Scene, store: GameStore) {
     this.scene = scene;
@@ -101,7 +110,7 @@ export class ScoreCardPanel {
     } as Phaser.Types.GameObjects.Text.TextStyle);
     this.container.add([this.titleText, this.verdictText, this.totalText]);
 
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 13; i++) {
       const label = scene.add.text(0, 0, '', {
         ...FONTS.body, color: '#F5ECD7',
       } as Phaser.Types.GameObjects.Text.TextStyle);
@@ -110,7 +119,7 @@ export class ScoreCardPanel {
       } as Phaser.Types.GameObjects.Text.TextStyle);
       const points = scene.add.text(0, 0, '', {
         ...FONTS.body, color: COLORS_HEX.LACQUER_POSITIVE,
-      } as Phaser.Types.GameObjects.Text.TextStyle);
+      } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(1, 0);
       this.rows.push({ label, value, points });
       this.container.add([label, value, points]);
     }
@@ -133,16 +142,19 @@ export class ScoreCardPanel {
 
     this.layout();
 
-    store.on(STATE_EVENTS.DAY_TICK, this.onDayTick);
-    store.on(STATE_EVENTS.GRADE_CHANGED, this.onGradeChanged);
+    store.on(STATE_EVENTS.DAY_SETTLED, this.onDaySettled);
     store.on(STATE_EVENTS.STATE_REPLACED, this.onReplaced);
+  }
+
+  /** 同日可收到登顶与故事结局，等本日完整结算后只打开或刷新一次。 */
+  requestSettlement(): void {
+    if (!this.destroyed) this.openOnSettlement = true;
   }
 
   open(): void {
     if (this.destroyed || this.isOpen) return;
     this.isOpen = true;
     this.container.setVisible(true);
-    this.layout();
     this.refresh();
   }
 
@@ -191,21 +203,32 @@ export class ScoreCardPanel {
     this.closeBg.strokeRect(closeX, closeY, closeSize, closeSize);
     this.closeLabel.setPosition(closeX + closeSize / 2, closeY + closeSize / 2);
 
-    this.verdictText.setPosition(x + 24, y + 56);
-    this.totalText.setPosition(x + 24, y + 84);
-    let cy = y + 130;
+    this.verdictText.setWordWrapWidth(w - 48, true).setPosition(x + 24, y + 56);
+    this.bestText.setWordWrapWidth(w - 48, true);
+    const totalY = y + Math.max(84, 60 + this.verdictText.height);
+    this.totalText.setPosition(x + 24, totalY);
+    const firstRowY = Math.max(y + 130, totalY + this.totalText.height + 8);
+    const rowSpace = y + h - firstRowY - this.bestText.height - 20;
+    const rowHeight = Math.min(30, Math.max(
+      this.rows[0]!.label.height,
+      Math.floor(rowSpace / Math.max(1, this.visibleRows)),
+    ));
+    const valueX = x + Math.round(w * 240 / PANEL_WIDTH);
+    const pointsX = x + w - 24;
+    let cy = firstRowY;
     for (const row of this.rows) {
       row.label.setPosition(x + 24, cy);
-      row.value.setPosition(x + 240, cy);
-      row.points.setPosition(x + 460, cy);
-      cy += 30;
+      row.value.setPosition(valueX, cy);
+      row.points.setPosition(pointsX, cy);
+      cy += rowHeight;
     }
-    this.bestText.setPosition(x + 24, cy + 4);
+    this.bestText.setPosition(x + 24, firstRowY + this.visibleRows * rowHeight + 4);
   }
 
   private refresh(): void {
     if (this.destroyed) return;
     const score = this.store.getScoreCard();
+    this.visibleRows = Math.min(this.rows.length, score.items.length);
     this.verdictText.setText(score.verdict);
     this.totalText.setText('总分　' + score.total);
 
@@ -229,13 +252,13 @@ export class ScoreCardPanel {
       this.bestText.setText('历史最高 ' + best.total + '（第 ' + (best.day + 1) + ' 日）。再进一步，改写青史。');
       this.bestText.setColor('#E6DCC3');
     }
+    this.layout();
   }
 
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    this.store.off(STATE_EVENTS.DAY_TICK, this.onDayTick);
-    this.store.off(STATE_EVENTS.GRADE_CHANGED, this.onGradeChanged);
+    this.store.off(STATE_EVENTS.DAY_SETTLED, this.onDaySettled);
     this.store.off(STATE_EVENTS.STATE_REPLACED, this.onReplaced);
     this.container.destroy(true);
   }

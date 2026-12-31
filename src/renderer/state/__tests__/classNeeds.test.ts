@@ -4,7 +4,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   CLASS_NEEDS, computeClassNeedState, fulfillmentFactor,
-  populationFulfillment, buildingFulfillmentFactor, classNeedsSnapshot,
+  populationFulfillment, buildingFulfillmentFactor, classNeedsSnapshot, classNeedsSnapshotFromWorking,
 } from '../classNeeds';
 import { computeProductionTick } from '../productionSystem';
 import type { BuildingDef, BuildingInstance } from '../../data/schema';
@@ -116,6 +116,16 @@ describe('populationFulfillment / buildingFulfillmentFactor', () => {
     expect(buildingFulfillmentFactor('worker', buildings, resources)).toBe(1);
     expect(buildingFulfillmentFactor(undefined, buildings, resources)).toBe(1);
     expect(buildingFulfillmentFactor('worker', [inst('bld_house')], resources)).toBeCloseTo(0.8333, 3);
+  });
+
+  it('classNeedsSnapshotFromWorking 识别瓦房/庄园安居且不修改调用方 Set', () => {
+    for (const upgraded of ['bld_tile_house', 'bld_manor']) {
+      const working = new Set<string>([upgraded]);
+      const snap = classNeedsSnapshotFromWorking(working, { grain: 10 });
+      expect(snap.farmer.unmet).toEqual([]);
+      expect(snap.farmer.factor).toBe(1);
+      expect(working.has('bld_house')).toBe(false);
+    }
   });
 });
 

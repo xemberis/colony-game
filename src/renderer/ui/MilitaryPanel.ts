@@ -47,6 +47,20 @@ export class MilitaryPanel {
   private holdsPause = false;
   private destroyed = false;
   private targetIdx = 0;
+  private lastRenderKey = '';
+  private lastFastSnap?: {
+    px: number;
+    py: number;
+    power: number;
+    deployable: number;
+    targetIdx: number;
+    unitTypes: readonly UnitType[];
+    recruitable: readonly { id: string; name: string; command: number }[];
+    npcs: readonly unknown[];
+    generals: readonly unknown[];
+    exps: readonly unknown[];
+    alerts: readonly unknown[];
+  };
   private static readonly PAUSE_HOLDER = 'military';
 
   private onRefresh = (): void => { if (this.isOpen) this.refresh(); };
@@ -93,6 +107,8 @@ export class MilitaryPanel {
   close(): void {
     if (!this.isOpen) return;
     this.isOpen = false;
+    this.lastRenderKey = '';
+    this.lastFastSnap = undefined;
     this.container.setVisible(false);
     if (this.holdsPause) { this.store.releasePause(MilitaryPanel.PAUSE_HOLDER); this.holdsPause = false; }
   }
@@ -147,17 +163,62 @@ export class MilitaryPanel {
 
   private refresh(): void {
     if (!this.isOpen) return;
-    this.clearDynBtns();
     const sw = this.scene.scale.width, sh = this.scene.scale.height;
     const px = Math.floor((sw - PANEL_W) / 2), py = Math.floor((sh - PANEL_H) / 2);
 
     const power = this.store.computeCurrentMilitaryPower();
     const deployable = this.store.getDeployableSoldiers();
     const unitTypes = this.store.getAvailableUnitTypesForUi();
-    const unitNames = unitTypes.length ? unitTypes.map(u => UNIT_DEFS[u].name).join('、') : '（仅乡勇，需建兵营/采纳徵兵）';
     const generals = this.store.getGenerals();
     const exps = this.store.getActiveExpeditions();
     const alerts = this.store.getDefenseAlerts();
+    const recruitableAll = this.store.getRecruitableGenerals();
+    const npcs = this.store.getNpcCountries();
+    if (npcs.length > 0 && this.targetIdx >= npcs.length) this.targetIdx = 0;
+    if (
+      generals.length === 0
+      && exps.length === 0
+      && alerts.length === 0
+      && this.lastFastSnap
+      && this.lastFastSnap.px === px
+      && this.lastFastSnap.py === py
+      && this.lastFastSnap.power === power
+      && this.lastFastSnap.deployable === deployable
+      && this.lastFastSnap.targetIdx === this.targetIdx
+      && this.lastFastSnap.unitTypes === unitTypes
+      && this.lastFastSnap.recruitable === recruitableAll
+      && this.lastFastSnap.npcs === npcs
+      && this.lastFastSnap.generals === generals
+      && this.lastFastSnap.exps === exps
+      && this.lastFastSnap.alerts === alerts
+    ) {
+      return;
+    }
+    const recruitable = recruitableAll.slice(0, 3);
+    const target = npcs.length > 0 ? npcs[this.targetIdx]! : null;
+
+    const renderKey = [
+      px, py, power, deployable,
+      unitTypes.join(','),
+      generals.map(g => `${g.id}:${g.loyalty}:${g.deployed ? 1 : 0}`).join(','),
+      exps.map(e => `${e.config.npcId}:${e.daysRemaining}:${e.morale}`).join(','),
+      alerts.map(a => `${a.npcId}:${a.daysUntilAttack}:${a.npcStrength}`).join(','),
+      recruitable.map(r => r.id).join(','),
+      npcs.length > 0 ? `${this.targetIdx}:${target!.id}:${target!.militaryPower}` : '',
+    ].join('|');
+    if (generals.length === 0 && exps.length === 0 && alerts.length === 0) {
+      this.lastFastSnap = {
+        px, py, power, deployable, targetIdx: this.targetIdx,
+        unitTypes, recruitable: recruitableAll, npcs, generals, exps, alerts,
+      };
+    } else {
+      this.lastFastSnap = undefined;
+    }
+    if (renderKey === this.lastRenderKey) return;
+    this.lastRenderKey = renderKey;
+
+    this.clearDynBtns();
+    const unitNames = unitTypes.length ? unitTypes.map(u => UNIT_DEFS[u].name).join('、') : '（仅乡勇，需建兵营/采纳徵兵）';
 
     // 顶部：军力概览（body 只放这两行，简短不挤）
     const deployText = deployable > 0 ? `${deployable}` : '0（点顶栏「民」可募兵）';
@@ -225,7 +286,6 @@ export class MilitaryPanel {
     // ── 动态按钮区（面板下半部） ──
     let by = py + PANEL_H - 200;
     // 招募将领（最多列 3 个可招募）
-    const recruitable = this.store.getRecruitableGenerals().slice(0, 3);
     let bx = px + 24;
     for (const r of recruitable) {
       this.addBtn(bx, by, 150, 32, `招募 ${r.name}(钱40)`, COLORS.GOLD_DIM, () => {
@@ -248,10 +308,7 @@ export class MilitaryPanel {
 
     // ── 出征区：目标选择 + 三种出征 ──
     by += 44;
-    const npcs = this.store.getNpcCountries();
-    if (npcs.length > 0) {
-      if (this.targetIdx >= npcs.length) this.targetIdx = 0;
-      const target = npcs[this.targetIdx]!;
+    if (target) {
       const tname = getNpcDef(target.id)?.name ?? target.id;
       this.addBtn(px + 24, by, 40, 34, '◀', COLORS.WOOD, () => { this.targetIdx = (this.targetIdx - 1 + npcs.length) % npcs.length; this.refresh(); });
       this.addBtn(px + 24 + 220, by, 40, 34, '▶', COLORS.WOOD, () => { this.targetIdx = (this.targetIdx + 1) % npcs.length; this.refresh(); });
@@ -259,7 +316,7 @@ export class MilitaryPanel {
         ...FONTS.small, color: COLORS_HEX.PAPER,
       } as Phaser.Types.GameObjects.Text.TextStyle).setOrigin(0, 0.5);
       this.container.add(tBtn);
-      this.dynBtns.push({ bg: this.scene.add.graphics(), txt: tBtn, zone: this.scene.add.zone(0, 0, 1, 1) });
+      this.extras.push(tBtn);
 
       // 预估出征战力与胜算提示（同 launch() 口径，置于目标选择行右侧空白区）
       const bestUnit: UnitType = unitTypes.length
@@ -348,6 +405,7 @@ export class MilitaryPanel {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.lastRenderKey = '';
     this.store.off(STATE_EVENTS.MILITARY_CHANGED, this.onRefresh);
     this.store.off(STATE_EVENTS.GENERALS_CHANGED, this.onRefresh);
     this.store.off(STATE_EVENTS.EXPEDITION_RESOLVED, this.onRefresh);

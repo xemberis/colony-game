@@ -14,7 +14,7 @@ import { computeClassOccupation, canAffordClass, applyStarvation, computeClassCo
 import { computePopulationGrowth, sumHousingCapacity } from '../population';
 import { getBalanceConfig } from '../../data/balanceConfig';
 import { applyModifiers } from '../modifierAggregator';
-import { populationFulfillment, classNeedsSnapshot } from '../classNeeds';
+import { populationFulfillment, classNeedsSnapshot, type ClassNeedState } from '../classNeeds';
 import { getBuildingDef } from '../../data/buildingRegistry';
 import { TRADE_TRANSPORT_CONFIG, type TradeRoute } from '../tradeRouteSystem';
 
@@ -32,7 +32,8 @@ export function housingCapFor(
 /** 在役建筑(constructing+working)占用的劳力总和 = Σ def.cost.people（原 getEmployedLabor 主体）。 */
 export function employedLaborOf(buildings: readonly BuildingInstance[], routes: readonly TradeRoute[] = []): number {
   let total = routeLaborOf(routes);
-  for (const b of buildings) {
+  for (let i = 0; i < buildings.length; i++) {
+    const b = buildings[i]!;
     if (b.status !== 'constructing' && b.status !== 'working') continue;
     total += getBuildingDef(b.defId)?.cost.people ?? 0;
   }
@@ -40,7 +41,12 @@ export function employedLaborOf(buildings: readonly BuildingInstance[], routes: 
 }
 
 export function routeLaborOf(routes: readonly TradeRoute[]): number {
-  return routes.reduce((sum, route) => sum + (route.paused ? 0 : TRADE_TRANSPORT_CONFIG[route.mode].labor), 0);
+  let sum = 0;
+  for (let i = 0; i < routes.length; i++) {
+    const route = routes[i]!;
+    if (!route.paused) sum += TRADE_TRANSPORT_CONFIG[route.mode].labor;
+  }
+  return sum;
 }
 
 /** 闲置劳力 = 总人口 − 已占用，clamp≥0（原 getIdleLabor 内联式）。 */
@@ -62,9 +68,9 @@ export function recruitToClasses(
   const alreadyIdle = Math.max(0, populationClasses[targetCls] - occ[targetCls]);
   let deficit = needed - alreadyIdle;
   if (deficit <= 0) return;
-  const sourceOrder: PopulationClass[] = (['farmer', 'worker', 'soldier', 'scholar'] as const)
-    .filter(c => c !== targetCls) as unknown as PopulationClass[];
-  for (const src of sourceOrder) {
+  for (let i = 0; i < POPULATION_CLASSES.length; i++) {
+    const src = POPULATION_CLASSES[i]!;
+    if (src === targetCls) continue;
     if (deficit <= 0) break;
     const srcIdle = Math.max(0, populationClasses[src] - occ[src]);
     const transfer = Math.min(deficit, srcIdle);
@@ -127,6 +133,7 @@ export interface PopulationTickInput {
   activeModifiers: readonly ModifierInstance[];
   populationCarry: number;
   housingCap: number;
+  classNeeds?: Readonly<Record<PopulationClass, ClassNeedState>>;
 }
 
 export interface PopulationTickIo {
@@ -164,6 +171,7 @@ export function populationTickStep(input: PopulationTickInput, io: PopulationTic
     input.populationClasses,
     input.buildings,
     input.resources,
+    input.classNeeds,
   );
   // 余粮正反馈（2026-06-17）：surplusDays = 存粮 / 当日阶层粮耗；够 1 日 ×1.0、3 日 ×1.2、≥6 日 ×1.5。
   // 缺粮时不起作用（computePopulationGrowth 会判 idle）。给"攒粮"一个正向回报，也加速中后期。

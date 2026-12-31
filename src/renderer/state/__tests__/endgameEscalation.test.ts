@@ -70,6 +70,52 @@ describe('GameStore 终局波次', () => {
     for (let i = 0; i < 60; i++) store.tickDay();
     expect(waves).not.toHaveBeenCalled();
   });
+
+  it('v13 功业风浪分随槽读入，切槽不串分也不重复发盛名', () => {
+    const store = makeStore();
+    const blank = serialize(store.getState());
+    store.replaceState({
+      ...store.getState(), currentDay: 19, grade: 5, gradeReached: 5,
+      tianxiaAcknowledged: true, endgameAscendDay: 0,
+    });
+    store.tickDay();
+    const wavePoints = (value: GameStore) => value.getScoreCard().items.find(item => item.label === '终局风浪')?.points ?? 0;
+    const saved = JSON.parse(store.captureSaveJson(1_800_000_000_000));
+    expect(wavePoints(store)).toBe(150);
+
+    const restarted = makeStore();
+    const waves = vi.fn();
+    restarted.on(STATE_EVENTS.ENDGAME_WAVE, waves);
+    restarted.replaceState(deserialize(saved));
+    expect(saved.schemaVersion).toBe(13);
+    expect(wavePoints(restarted)).toBe(150);
+    restarted.tickDay();
+    expect(wavePoints(restarted)).toBe(150);
+    expect(waves).not.toHaveBeenCalled();
+    expect(restarted.getState().activeModifiers.filter(m => m.id.startsWith('mod_endgame_prestige_'))).toHaveLength(1);
+
+    store.replaceState(deserialize(blank));
+    expect(wavePoints(store)).toBe(0);
+    store.replaceState(deserialize(saved));
+    expect(wavePoints(store)).toBe(150);
+
+    expect(saved.state.endgameWavesSurvived).toBe(1);
+    delete saved.state.endgameWavesSurvived;
+    const missing = deserialize(saved);
+    expect(missing.endgameLastWaveDay).toBe(20);
+    restarted.replaceState(missing);
+    expect(wavePoints(restarted)).toBe(0);
+    expect(waves).not.toHaveBeenCalled();
+    restarted.replaceState({ ...missing, currentDay: 39 });
+    restarted.tickDay();
+    expect(wavePoints(restarted)).toBe(150);
+    expect(waves).toHaveBeenCalledOnce();
+
+    for (const invalid of [-1, 1.5, '2']) {
+      saved.state.endgameWavesSurvived = invalid;
+      expect(deserialize(saved).endgameWavesSurvived).toBe(0);
+    }
+  });
 });
 
 describe('存档 v7 → v8 迁移', () => {
@@ -82,6 +128,7 @@ describe('存档 v7 → v8 迁移', () => {
     const restored = deserialize(blob);
     expect(restored.endgameAscendDay).toBeNull();
     expect(restored.endgameLastWaveDay).toBeNull();
+    expect(restored.endgameWavesSurvived).toBe(0);
     expect(SAVE_SCHEMA_VERSION).toBe(13); // v13 = M4-B 商路
   });
 });

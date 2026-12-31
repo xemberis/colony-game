@@ -22,6 +22,7 @@ export function makeFakeText() {
     setInteractive: vi.fn().mockReturnThis(),
     disableInteractive: vi.fn().mockReturnThis(),
     setFontSize: vi.fn().mockReturnThis(),
+    setWordWrapWidth: vi.fn().mockReturnThis(),
     setScrollFactor: vi.fn().mockReturnThis(),
     setDepth: vi.fn().mockReturnThis(),
     setStyle: vi.fn().mockReturnThis(),

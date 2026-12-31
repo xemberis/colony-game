@@ -16,7 +16,8 @@ import { getBuildingDef } from '../../data/buildingRegistry';
 import { applyModifiers } from '../modifierAggregator';
 import { gradeDefAt } from '../../data/countryGrades';
 import { computeProductionTick, type ProductionTickResult } from '../productionSystem';
-import { classNeedsSnapshot } from '../classNeeds';
+import { classNeedsSnapshot, type ClassNeedState } from '../classNeeds';
+import type { PopulationClass } from '../../data/populationClass';
 import { isAdvancedHousing } from '../housingEvolution';
 
 /** A blueprint has paid nothing; early settlements and sandbox moves are free. */
@@ -288,8 +289,9 @@ export function productionTick(
   worldMap?: WorldMap,
   logistics?: readonly BuildingLogistics[],
   settlementBiomeMul?: Readonly<Partial<Record<ResourceId, number>>>,
+  classNeeds?: Readonly<Record<PopulationClass, ClassNeedState>>,
 ): ProductionTickResult {
-  const needs = classNeedsSnapshot(buildings, resources);
+  const needs = classNeeds ?? classNeedsSnapshot(buildings, resources);
   const factorFor = (defId: string): number => needs[getBuildingDef(defId)?.classType ?? 'farmer'].factor;
   return computeProductionTick(buildings, getBuildingDef, activeModifiers, carry, factorFor, { resources, worldMap, logistics, settlementBiomeMul, definitions: BUILDINGS });
 }

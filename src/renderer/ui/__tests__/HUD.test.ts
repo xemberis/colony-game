@@ -166,4 +166,62 @@ describe('HUD settlement controls', () => {
     expect(off).toHaveBeenCalledWith(STATE_EVENTS.SETTLEMENT_SWITCHED, expect.any(Function));
     expect(off).toHaveBeenCalledWith(STATE_EVENTS.SETTLEMENT_UNLOCKED, expect.any(Function));
   });
+
+  it('状态未变时 refreshResources/refreshSentiment/refreshWrath 跳过重复 setText，变更后即时更新', () => {
+    const scene = makeFakeScene({ tweens: true });
+    (scene.tweens as unknown as Record<string, unknown>).addCounter = vi.fn((cfg: { onComplete?: () => void }) => {
+      cfg.onComplete?.();
+      return { stop: vi.fn() };
+    });
+    const store = makeStore();
+    const hud = new HUD(scene as never, store);
+    const h = hud as unknown as {
+      resourceTokens: Map<string, { txt: { text: string; setText: (v: string) => unknown } }>;
+      craftText: { text: string; setText: (v: string) => unknown };
+      moraleText: { text: string; setText: (v: string) => unknown };
+      wrathText: { text: string; setText: (v: string) => unknown };
+      refreshResources: (snap?: boolean) => void;
+      refreshSentiment: () => void;
+      refreshWrath: (ult: ReturnType<GameStore['getUltimatum']>) => void;
+    };
+    const ult = store.getUltimatum();
+    h.refreshResources(true);
+    h.refreshSentiment();
+    h.refreshWrath(ult);
+
+    const peopleText = h.resourceTokens.get('people')!.txt;
+    const peopleSpy = vi.spyOn(peopleText, 'setText');
+    const grainText = h.resourceTokens.get('grain')!.txt;
+    const grainSpy = vi.spyOn(grainText, 'setText');
+    const craftSpy = vi.spyOn(h.craftText, 'setText');
+    const moraleSpy = vi.spyOn(h.moraleText, 'setText');
+    const wrathSpy = vi.spyOn(h.wrathText, 'setText');
+    peopleSpy.mockClear();
+    grainSpy.mockClear();
+    craftSpy.mockClear();
+    moraleSpy.mockClear();
+    wrathSpy.mockClear();
+
+    // Unchanged state: zero redundant setText calls
+    h.refreshResources();
+    h.refreshSentiment();
+    h.refreshWrath(ult);
+    expect(peopleSpy).not.toHaveBeenCalled();
+    expect(grainSpy).not.toHaveBeenCalled();
+    expect(craftSpy).not.toHaveBeenCalled();
+    expect(moraleSpy).not.toHaveBeenCalled();
+    expect(wrathSpy).not.toHaveBeenCalled();
+
+    // Mutate grain & wine: changed labels update, unchanged people label skipped
+    const beforeGrain = grainText.text;
+    const beforeCraft = h.craftText.text;
+    store.addResource('grain', 15);
+    store.addResource('wine', 5);
+    h.refreshResources(true);
+    expect(grainSpy).toHaveBeenCalled();
+    expect(craftSpy).toHaveBeenCalled();
+    expect(grainText.text).not.toBe(beforeGrain);
+    expect(h.craftText.text).not.toBe(beforeCraft);
+    expect(peopleSpy).not.toHaveBeenCalled();
+  });
 });

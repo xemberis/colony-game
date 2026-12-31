@@ -11,7 +11,7 @@ import type { BuildingDef } from '../data/schema';
 import { producersFor, supplyChainRatios } from '../state/supplyChain';
 import { BUILDINGS } from '../data/buildings';
 import { getBuildingDef } from '../data/buildingRegistry';
-import { classNeedsSnapshot, weightedFulfillment } from '../state/classNeeds';
+import { weightedFulfillment } from '../state/classNeeds';
 import { POPULATION_CLASSES, type PopulationClass } from '../data/populationClass';
 import { SETTLEMENT_DEFS } from '../data/settlements';
 import { FarmPlanView } from './FarmPlanView';
@@ -42,6 +42,27 @@ const FORECAST_EVENTS = [
   STATE_EVENTS.MODIFIER_ADDED, STATE_EVENTS.MODIFIER_REMOVED, STATE_EVENTS.POLICY_ADOPTED,
   STATE_EVENTS.GRADE_CHANGED, STATE_EVENTS.TRADE_ROUTE_CHANGED, STATE_EVENTS.TRADE_ROUTE_DELIVERED, STATE_EVENTS.SETTLEMENT_UNLOCKED,
 ] as const;
+
+const CLASS_SHORT_NAMES: Record<PopulationClass, string> = {
+  farmer: '农', worker: '工', soldier: '兵', scholar: '士',
+};
+
+function setTextIf(t: Phaser.GameObjects.Text, next: string): void {
+  if (t.text !== next) t.setText(next);
+}
+
+function setColorIf(t: Phaser.GameObjects.Text, color: string): void {
+  if (t.style?.color !== color) t.setColor(color);
+}
+
+function setRowVisible(t: RateRowTexts, visible: boolean): void {
+  t.label.setVisible(visible);
+  t.stock.setVisible(visible);
+  t.produced.setVisible(visible);
+  t.consumed.setVisible(visible);
+  t.net.setVisible(visible);
+  t.runway.setVisible(visible);
+}
 
 interface RateRowTexts {
   label: Phaser.GameObjects.Text;
@@ -83,9 +104,26 @@ export class ProductionPanel {
   private readonly chainActions: Phaser.GameObjects.Text[] = [];
   private isOpen = false;
   private destroyed = false;
+  private lastTableKey = '';
+  private lastFastSnap?: {
+    town: ReturnType<GameStore['getActiveSettlementId']>;
+    view: typeof VIEWS[number];
+    rates: ReturnType<GameStore['getDailyRates']>;
+    needs: ReturnType<GameStore['getActiveClassNeedsSnapshot']>;
+    influenceCap: number;
+    baseInf: number;
+    gradeLevel: number;
+    stockRef: ReturnType<GameStore['getResources']>;
+    classesRef: ReturnType<GameStore['getPopulationClasses']>;
+    farmer: number;
+    worker: number;
+    soldier: number;
+    scholar: number;
+    stocks: number[];
+  };
 
   private readonly schedule = panelRefresh(() => this.isOpen, () => this.refresh());
-  private onReplaced = (): void => { this.farmPlan?.reset(); this.warehouses?.reset(); if (this.isOpen) this.refresh(); };
+  private onReplaced = (): void => { this.lastTableKey = ''; this.lastFastSnap = undefined; this.farmPlan?.reset(); this.warehouses?.reset(); if (this.isOpen) this.refresh(); };
 
   constructor(scene: Phaser.Scene, store: GameStore, private readonly onBuildSuggested?: (def: BuildingDef) => void,
     private readonly onRoutes?: () => void) {
@@ -115,7 +153,7 @@ export class ProductionPanel {
 
     for (const id of ROW_IDS) {
       const rowBg = scene.add.graphics();
-      const label = scene.add.text(0, 0, '', {
+      const label = scene.add.text(0, 0, RESOURCE_LABEL[id] ?? id, {
         ...FONTS.body, color: '#F5ECD7',
       } as Phaser.Types.GameObjects.Text.TextStyle);
       const stock = scene.add.text(0, 0, '', { ...FONTS.body, color: COLORS_HEX.PAPER_DIM });
@@ -338,9 +376,9 @@ export class ProductionPanel {
     this.schedule.cancel();
     if (this.destroyed) return;
     const town = this.store.getActiveSettlementId();
-    this.titleText.setText(this.view === 'warehouses' ? '国计 · 各邑仓储' : `国计 · ${SETTLEMENT_DEFS[town].name}每日出入`);
+    const nextTitle = this.view === 'warehouses' ? '国计 · 各邑仓储' : `国计 · ${SETTLEMENT_DEFS[town].name}每日出入`;
+    if (this.titleText.text !== nextTitle) this.titleText.setText(nextTitle);
     const showTable = this.view === 'overview' || this.view === 'deficits';
-    for (const text of [...this.columnHeaders, this.forecastNote, this.fulfillmentText, this.footerText, ...this.hintTexts]) text.setVisible(showTable);
     const activeTab = VIEWS.indexOf(this.view);
     this.tabs.forEach((tab, i) => {
       const label = TAB_LABELS[i]!;
@@ -349,13 +387,16 @@ export class ProductionPanel {
       const color = i === activeTab ? '#C9A84C' : '#E6DCC3';
       if (tab.style?.color !== color) tab.setColor(color);
     });
-    this.chainTexts.forEach(t => t.setVisible(this.view === 'chains'));
-    this.chainActions.forEach(t => t.setVisible(this.view === 'chains'));
     if (this.view !== 'farms') this.farmPlan?.hide();
     if (this.view !== 'warehouses') this.warehouses?.hide();
-    this.hintDefs.clear();
     if (!showTable) {
-      for (const row of this.rows.values()) for (const text of Object.values(row)) text.setVisible(false);
+      this.lastTableKey = '';
+      this.lastFastSnap = undefined;
+      this.hintDefs.clear();
+      for (const text of [...this.columnHeaders, this.forecastNote, this.fulfillmentText, this.footerText, ...this.hintTexts]) text.setVisible(false);
+      this.chainTexts.forEach(t => t.setVisible(this.view === 'chains'));
+      this.chainActions.forEach(t => t.setVisible(this.view === 'chains'));
+      for (const row of this.rows.values()) setRowVisible(row, false);
       for (const bg of this.rowBgs.values()) bg.setVisible(false);
       if (this.view === 'farms') {
         if (!this.farmPlan) {
@@ -384,6 +425,82 @@ export class ProductionPanel {
     const stock = this.store.getResources();
     const influenceCap = this.store.getInfluenceCap();
     const nextDay = this.store.getCurrentDay() + 1;
+    const classes = this.store.getPopulationClasses();
+    const needs = this.store.getActiveClassNeedsSnapshot();
+    const baseInf = town === 'capital' ? this.store.getBaseInfluenceGain(nextDay) : 0;
+    const gradeLevel = this.store.getGrade();
+
+    const snap = this.lastFastSnap;
+    if (
+      snap
+      && snap.town === town
+      && snap.view === this.view
+      && snap.rates === rates
+      && snap.needs === needs
+      && snap.influenceCap === influenceCap
+      && snap.baseInf === baseInf
+      && snap.gradeLevel === gradeLevel
+    ) {
+      if (snap.classesRef === classes && snap.stockRef === stock) return;
+      if (
+        snap.farmer === classes.farmer
+        && snap.worker === classes.worker
+        && snap.soldier === classes.soldier
+        && snap.scholar === classes.scholar
+      ) {
+        let stockSame = true;
+        if (snap.stockRef !== stock) {
+          for (let i = 0; i < ROW_IDS.length; i++) {
+            if (snap.stocks[i] !== (stock[ROW_IDS[i]!] ?? 0)) { stockSame = false; break; }
+          }
+        }
+        if (stockSame) {
+          snap.classesRef = classes;
+          snap.stockRef = stock;
+          return;
+        }
+      }
+    }
+
+    const stocks = snap ? snap.stocks : new Array<number>(ROW_IDS.length);
+    for (let i = 0; i < ROW_IDS.length; i++) stocks[i] = stock[ROW_IDS[i]!] ?? 0;
+    this.lastFastSnap = {
+      town,
+      view: this.view,
+      rates,
+      needs,
+      influenceCap,
+      baseInf,
+      gradeLevel,
+      stockRef: stock,
+      classesRef: classes,
+      farmer: classes.farmer,
+      worker: classes.worker,
+      soldier: classes.soldier,
+      scholar: classes.scholar,
+      stocks,
+    };
+
+    const buildings = this.store.getBuildings();
+    const factor = weightedFulfillment(classes, needs);
+    let tableKey = `${town}|${this.view}|${influenceCap}|${baseInf}|${gradeLevel}|${buildings.length}|${classes.farmer},${classes.worker},${classes.soldier},${classes.scholar}|${factor.toFixed(4)}|`;
+    for (let i = 0; i < POPULATION_CLASSES.length; i++) {
+      const cls = POPULATION_CLASSES[i]!;
+      if (needs[cls].unmet.length) tableKey += `${cls}:${needs[cls].unmet.join(',')};`;
+    }
+    tableKey += '|';
+    for (let i = 0; i < ROW_IDS.length; i++) {
+      const id = ROW_IDS[i]!;
+      const r = rates[id];
+      tableKey += `${Math.round((stock[id] ?? 0) * 10)},${r ? `${Math.round(r.produced * 10)},${Math.round(r.consumed * 10)},${Math.round(r.net * 10)}` : '-'};`;
+    }
+    if (tableKey === this.lastTableKey) return;
+    this.lastTableKey = tableKey;
+
+    for (const text of [...this.columnHeaders, this.forecastNote, this.fulfillmentText, this.footerText, ...this.hintTexts]) text.setVisible(true);
+    this.chainTexts.forEach(t => t.setVisible(false));
+    this.chainActions.forEach(t => t.setVisible(false));
+    this.hintDefs.clear();
     // 先处理更早见底的库存，同一天见底则净耗更大的在前。
     const daysLeft = (id: ResourceId) => Math.ceil(Math.max(0, stock[id] ?? 0) / -rates[id]!.net);
     const deficitIds = ROW_IDS.filter(id => id !== 'influence' && (rates[id]?.net ?? 0) < -1e-9)
@@ -393,96 +510,92 @@ export class ProductionPanel {
       this.rowOrder = order;
       this.layout();
     }
-    this.forecastNote.setText(this.view === 'deficits' && !deficitIds.length ? '本邑暂无净亏。切回总览可查看各项盈余。'
+    setTextIf(this.forecastNote, this.view === 'deficits' && !deficitIds.length ? '本邑暂无净亏。切回总览可查看各项盈余。'
       : '按本地库存和净耗估算。先补最早见底的资源，同日先补净耗较多的。');
 
+    const visibleSet = this.view === 'deficits' ? new Set(order) : null;
     for (const id of ROW_IDS) {
       const t = this.rows.get(id)!;
-      const visible = order.includes(id);
-      for (const text of Object.values(t)) text.setVisible(visible);
+      const visible = visibleSet ? visibleSet.has(id) : true;
+      setRowVisible(t, visible);
       this.rowBgs.get(id)!.setVisible(visible);
       if (!visible) continue;
-      t.label.setText(RESOURCE_LABEL[id] ?? id);
-      t.stock.setText(formatRate(stock[id] ?? 0));
+      setTextIf(t.label, RESOURCE_LABEL[id] ?? id);
+      setTextIf(t.stock, formatRate(stock[id] ?? 0));
       const loss = -(rates[id]?.net ?? 0);
       if (id !== 'influence' && loss > 1e-9) {
         const days = daysLeft(id);
-        t.runway.setText(days <= 0 ? '已见底' : (days > 9999 ? '超过 9999 日' : `约 ${days} 日`));
-        t.runway.setColor(COLORS_HEX.LACQUER_ALERT);
+        setTextIf(t.runway, days <= 0 ? '已见底' : (days > 9999 ? '超过 9999 日' : `约 ${days} 日`));
+        setColorIf(t.runway, COLORS_HEX.LACQUER_ALERT);
       } else {
-        t.runway.setText('—');
-        t.runway.setColor(COLORS_HEX.LACQUER_MUTED);
+        setTextIf(t.runway, '—');
+        setColorIf(t.runway, COLORS_HEX.LACQUER_MUTED);
       }
       if (id === 'influence') {
         // 名望：随国格日产（grade+1/日，有上限），无日耗（花在宣传/斡旋/修史）
         const capRoom = Math.max(0, influenceCap - (stock.influence ?? 0));
         const base = town === 'capital' ? this.store.getBaseInfluenceGain(nextDay) : 0;
         const produced = Math.min(base + (rates.influence?.produced ?? 0), capRoom);
-        t.produced.setText('+' + formatRate(produced));
-        t.consumed.setText('—');
-        t.net.setText(formatRate(produced));
-        t.net.setColor(COLORS_HEX.LACQUER_POSITIVE);
+        setTextIf(t.produced, '+' + formatRate(produced));
+        setTextIf(t.consumed, '—');
+        setTextIf(t.net, formatRate(produced));
+        setColorIf(t.net, COLORS_HEX.LACQUER_POSITIVE);
         continue;
       }
       const row = rates[id];
       if (!row) {
         // 产耗双零：整行标灰，明示"这条链现在没动静"
-        t.produced.setText('0');
-        t.consumed.setText('0');
-        t.net.setText('0');
-        t.produced.setColor(COLORS_HEX.LACQUER_MUTED);
-        t.consumed.setColor(COLORS_HEX.LACQUER_MUTED);
-        t.net.setColor(COLORS_HEX.LACQUER_MUTED);
+        setTextIf(t.produced, '0');
+        setTextIf(t.consumed, '0');
+        setTextIf(t.net, '0');
+        setColorIf(t.produced, COLORS_HEX.LACQUER_MUTED);
+        setColorIf(t.consumed, COLORS_HEX.LACQUER_MUTED);
+        setColorIf(t.net, COLORS_HEX.LACQUER_MUTED);
         continue;
       }
-      t.produced.setText('+' + formatRate(row.produced));
-      t.consumed.setText('-' + formatRate(row.consumed));
+      setTextIf(t.produced, '+' + formatRate(row.produced));
+      setTextIf(t.consumed, '-' + formatRate(row.consumed));
       const netText = (row.net > 0 ? '+' : '') + formatRate(row.net);
-      t.net.setText(netText);
+      setTextIf(t.net, netText);
       // 净变配色：盈=石绿、亏=朱砂、平=灰（守 11 色板）
-      t.net.setColor(row.net > 1e-9 ? COLORS_HEX.LACQUER_POSITIVE : (row.net < -1e-9 ? COLORS_HEX.LACQUER_ALERT : COLORS_HEX.LACQUER_MUTED));
-      t.produced.setColor(COLORS_HEX.LACQUER_POSITIVE);
-      t.consumed.setColor(COLORS_HEX.LACQUER_ALERT);
+      setColorIf(t.net, row.net > 1e-9 ? COLORS_HEX.LACQUER_POSITIVE : (row.net < -1e-9 ? COLORS_HEX.LACQUER_ALERT : COLORS_HEX.LACQUER_MUTED));
+      setColorIf(t.produced, COLORS_HEX.LACQUER_POSITIVE);
+      setColorIf(t.consumed, COLORS_HEX.LACQUER_ALERT);
     }
 
     // 页脚：净亏资源点名（供"下一步"直觉）+ 民数说明
     const deficits = deficitIds.slice(0, 4).map(id => RESOURCE_LABEL[id]);
     // P1-4：民足系数（阶层需求满足度 → 产出折扣，显性化）
-    const classes = this.store.getPopulationClasses();
-    const needs = classNeedsSnapshot(this.store.getBuildings(), stock);
-    const factor = weightedFulfillment(classes, needs);
     if (factor >= 0.999) {
-      this.fulfillmentText.setText('民足：十成力，各安其业，产出无损。');
-      this.fulfillmentText.setColor(COLORS_HEX.LACQUER_POSITIVE);
+      setTextIf(this.fulfillmentText, '民足：十成力，各安其业，产出无损。');
+      setColorIf(this.fulfillmentText, COLORS_HEX.LACQUER_POSITIVE);
     } else {
-      const classNames: Record<PopulationClass, string> = {
-        farmer: '农', worker: '工', soldier: '兵', scholar: '士',
-      };
       const gapParts: string[] = [];
       for (const cls of POPULATION_CLASSES) {
         const gaps = needs[cls].unmet;
-        if (classes[cls] && gaps.length) gapParts.push(classNames[cls] + '缺' + gaps.join('·'));
+        if (classes[cls] && gaps.length) gapParts.push(CLASS_SHORT_NAMES[cls] + '缺' + gaps.join('·'));
       }
       const pct = Math.min(99.9, Math.round(factor * 1000) / 10);
       const gapText = gapParts.slice(0, 2).join('、') + (gapParts.length > 2 ? '等' : '');
-      this.fulfillmentText.setText(`本邑民足 ${pct}%（按人数计）　${gapText}`);
-      this.fulfillmentText.setColor(COLORS_HEX.LACQUER_ALERT);
+      setTextIf(this.fulfillmentText, `本邑民足 ${pct}%（按人数计）　${gapText}`);
+      setColorIf(this.fulfillmentText, COLORS_HEX.LACQUER_ALERT);
     }
 
     const deficitLine = deficits.length > 0
       ? '眼下入不敷出：' + deficits.join('、') + (deficitIds.length > 4 ? `等 ${deficitIds.length} 项` : '') + '。'
       : '诸资源出入相抵，或有盈余，国计安稳。';
-    this.footerText.setText(deficitLine + '（「民」之增减见人口面板）');
-    this.footerText.setColor(deficits.length > 0 ? COLORS_HEX.LACQUER_ALERT : COLORS_HEX.LACQUER_POSITIVE);
+    setTextIf(this.footerText, deficitLine + '（「民」之增减见人口面板）');
+    setColorIf(this.footerText, deficits.length > 0 ? COLORS_HEX.LACQUER_ALERT : COLORS_HEX.LACQUER_POSITIVE);
 
     // 补阙：给出最急三项的可建产家，并允许直接进入选址。
     for (let i = 0; i < this.hintTexts.length; i++) {
       const t = this.hintTexts[i]!;
-      t.disableInteractive().setColor(COLORS_HEX.PAPER_DIM);
+      t.disableInteractive();
+      setColorIf(t, COLORS_HEX.PAPER_DIM);
       const id = deficitIds[i];
-      if (!id) { t.setText(''); continue; }
+      if (!id) { setTextIf(t, ''); continue; }
       const { text, suggested } = this.buildHintLine(id);
-      t.setText(text);
+      setTextIf(t, text);
       if (suggested && this.onBuildSuggested) {
         t.setInteractive({ useHandCursor: true }).setColor(COLORS_HEX.GOLD);
         this.hintDefs.set(i, suggested);

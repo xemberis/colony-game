@@ -110,4 +110,24 @@ describe('v12 settlements saves', () => {
     blob.state.settlements!.push(inactive);
     expect(() => deserialize(blob)).toThrow(/roadsRle/);
   });
+
+  it('captureSaveJson stays byte-identical to uncached serialize across empty roads, placed roads, and replaceState', () => {
+    const store = new GameStore(new EventEmitter(), state());
+    const now = 1_800_000_000_000;
+    const expected1 = JSON.stringify(serialize({ ...store.getState(), lastSeenTimestamp: now }, now));
+    expect(store.captureSaveJson(now)).toBe(expected1);
+    expect(store.captureSaveJson(now)).toBe(expected1);
+
+    // Place a road and verify cache + RLE still match uncached serialize byte-for-byte
+    store.placeRoadBatch([{ x: 1, y: 1 }], 1);
+    const expected2 = JSON.stringify(serialize({ ...store.getState(), lastSeenTimestamp: now + 1 }, now + 1));
+    expect(store.captureSaveJson(now + 1)).toBe(expected2);
+
+    // Replace state with a fresh map and verify cache invalidates cleanly
+    const fresh = structuredClone(state());
+    fresh.worldMap.seed = 9999;
+    store.replaceState(fresh);
+    const expected3 = JSON.stringify(serialize({ ...store.getState(), lastSeenTimestamp: now + 2 }, now + 2));
+    expect(store.captureSaveJson(now + 2)).toBe(expected3);
+  });
 });

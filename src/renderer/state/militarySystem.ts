@@ -14,10 +14,11 @@ export interface MilitaryContext {
   adoptedPolicies: ReadonlySet<string>;
   soldierCount: number;
   grain: number;
+  workingDefIds?: ReadonlySet<string>;
 }
 
 export function getAvailableUnitTypes(ctx: MilitaryContext): UnitType[] {
-  const workingBuildings = new Set(
+  const workingBuildings = ctx.workingDefIds ?? new Set(
     ctx.buildings.filter(b => b.status === 'working').map(b => b.defId),
   );
   return Object.values(UNIT_DEFS)

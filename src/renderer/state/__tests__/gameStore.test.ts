@@ -1626,3 +1626,191 @@ describe('分阶段解锁判定 (isBuildingUnlocked / isPolicyUnlocked)', () => 
     expect(store.isPolicyUnlocked({ prerequisites: ['pol_x'] } as unknown as PolicyNode)).toBe(false);
   });
 });
+
+describe('snapshot cache identity & invalidation (getResources / getTreasuryResources / getDailyRates)', () => {
+  it('reuses frozen snapshot on unchanged state and invalidates on mutation, key deletion, and replaceState', () => {
+    const { store } = makeStore();
+    const r1 = store.getResources();
+    const r2 = store.getResources();
+    expect(r1).toBe(r2);
+    expect(Object.isFrozen(r1)).toBe(true);
+
+    const t1 = store.getTreasuryResources();
+    const t2 = store.getTreasuryResources();
+    expect(t1).toBe(t2);
+    expect(Object.isFrozen(t1)).toBe(true);
+
+    // Mutate via addResource -> new snapshot
+    store.addResource('gold', 25);
+    const r3 = store.getResources();
+    const t3 = store.getTreasuryResources();
+    expect(r3).not.toBe(r1);
+    expect(t3).not.toBe(t1);
+    expect(r3.gold).toBe((r1.gold ?? 0) + 25);
+    expect(t3.gold).toBe((t1.gold ?? 0) + 25);
+
+    // Direct in-place mutation + key deletion -> must not serve stale cache
+    const raw = (store as unknown as { state: { resources: Record<string, number> } }).state.resources;
+    raw.cloth = 7;
+    const t4 = store.getTreasuryResources();
+    expect(t4).not.toBe(t3);
+    expect(t4.cloth).toBe(7);
+    delete raw.cloth;
+    const t5 = store.getTreasuryResources();
+    expect(t5).not.toBe(t4);
+    expect('cloth' in t5).toBe(false);
+
+    // replaceState -> fresh snapshot
+    const cloned = structuredClone(store.getState());
+    store.replaceState(cloned);
+    expect(store.getResources()).not.toBe(r3);
+    expect(store.getTreasuryResources()).not.toBe(t5);
+  });
+
+  it('reuses getDailyRates on unchanged state and invalidates on resource, modifier, population, and carry changes', () => {
+    const { store } = makeStore();
+    const d1 = store.getDailyRates();
+    const d2 = store.getDailyRates();
+    expect(d1).toBe(d2);
+
+    store.addResource('grain', 10);
+    const d3 = store.getDailyRates();
+    expect(d3).not.toBe(d1);
+    expect(store.getDailyRates()).toBe(d3);
+
+    store.addModifier({
+      id: 'cache_test_mod', name: 't', category: 'economy', stackable: false,
+      effects: [{ target: 'country_grain_consumption', op: 'add', value: 2 }],
+      visualBadge: null, remainingDays: 5, description: '', descPlain: '',
+    });
+    const d4 = store.getDailyRates();
+    expect(d4).not.toBe(d3);
+    expect(d4.grain?.consumed).toBeGreaterThan(d3.grain?.consumed ?? 0);
+    expect(store.getDailyRates()).toBe(d4);
+
+    // Mutate productionCarry key -> must invalidate
+    const rawState = (store as unknown as { state: { productionCarry: Record<string, number> } }).state;
+    rawState.productionCarry.grain = 0.5;
+    const d5 = store.getDailyRates();
+    expect(d5).not.toBe(d4);
+    delete rawState.productionCarry.grain;
+    expect(store.getDailyRates()).not.toBe(d5);
+  });
+
+  it('reuses frozen array snapshots for getBuildings/getActiveModifiers and invalidates on push, in-place replacement, and replaceState', () => {
+    const { store } = makeStore();
+    const b1 = store.getBuildings();
+    expect(store.getBuildings()).toBe(b1);
+    expect(Object.isFrozen(b1)).toBe(true);
+
+    const m1 = store.getActiveModifiers();
+    expect(store.getActiveModifiers()).toBe(m1);
+    expect(Object.isFrozen(m1)).toBe(true);
+
+    // Push a building & modifier -> new frozen snapshots
+    const raw = (store as unknown as { state: { buildings: BuildingInstance[]; activeModifiers: ModifierInstance[] } }).state;
+    const bldA: BuildingInstance = { defId: 'bld_house', position: { x: 1, y: 1 }, status: 'working', tier: 1, constructionProgress: 100, modifiers: [] };
+    raw.buildings.push(bldA);
+    const b2 = store.getBuildings();
+    expect(b2).not.toBe(b1);
+    expect(b2).toHaveLength(1);
+    expect(store.getBuildings()).toBe(b2);
+
+    // In-place element replacement -> must invalidate
+    const bldB: BuildingInstance = { ...bldA, position: { x: 2, y: 2 } };
+    raw.buildings[0] = bldB;
+    const b3 = store.getBuildings();
+    expect(b3).not.toBe(b2);
+    expect(b3[0]).toBe(bldB);
+
+    store.addModifier({
+      id: 'cap_mod_1', name: 'm1', category: 'economy', stackable: false,
+      effects: [{ target: 'country_population_cap', op: 'add', value: 10 }],
+      visualBadge: null, remainingDays: 5, description: '', descPlain: '',
+    });
+    const m2 = store.getActiveModifiers();
+    expect(m2).not.toBe(m1);
+    expect(store.getActiveModifiers()).toBe(m2);
+
+    // In-place modifier replacement -> must invalidate
+    raw.activeModifiers[0] = { ...raw.activeModifiers[0]!, id: 'cap_mod_2' };
+    const m3 = store.getActiveModifiers();
+    expect(m3).not.toBe(m2);
+    expect(m3[0]!.id).toBe('cap_mod_2');
+
+    // replaceState -> fresh snapshots
+    const cloned = structuredClone(store.getState());
+    store.replaceState(cloned);
+    expect(store.getBuildings()).not.toBe(b3);
+    expect(store.getActiveModifiers()).not.toBe(m3);
+  });
+
+  it('invalidates getHousingCap, getEmployedLabor, and getHousingUpgradeSummary on modifier/route/stock mutations', () => {
+    const { store } = makeStore();
+    const baseCap = store.getHousingCap();
+    store.addModifier({
+      id: 'cap_boost', name: 'cap', category: 'economy', stackable: false,
+      effects: [{ target: 'country_population_cap', op: 'add', value: 15 }],
+      visualBadge: null, remainingDays: 3, description: '', descPlain: '',
+    });
+    expect(store.getHousingCap()).toBe(baseCap + 15);
+    store.removeModifier('cap_boost');
+    expect(store.getHousingCap()).toBe(baseCap);
+
+    // Trade route paused toggle -> getEmployedLabor updates immediately
+    const raw = (store as unknown as { state: { tradeRoutes: { id: string; mode: 'canal' | 'caravan'; paused: boolean }[]; buildings: BuildingInstance[] } }).state;
+    const baseLabor = store.getEmployedLabor();
+    raw.tradeRoutes.push({ id: 'tr_1', mode: 'caravan', paused: false });
+    expect(store.getEmployedLabor()).toBe(baseLabor + 2);
+    raw.tradeRoutes[0]!.paused = true;
+    expect(store.getEmployedLabor()).toBe(baseLabor);
+
+    // Housing upgrade summary: reuses cached object on unchanged state, invalidates on stock change
+    raw.buildings.push({ defId: 'bld_house', position: { x: 2, y: 2 }, status: 'working', tier: 1, constructionProgress: 100, modifiers: [] });
+    const h1 = store.getHousingUpgradeSummary();
+    expect(store.getHousingUpgradeSummary()).toBe(h1);
+    store.addResource('wood', 50);
+    expect(store.getHousingUpgradeSummary()).not.toBe(h1);
+  });
+
+  it('invalidates computeCurrentMilitaryPower on modifier changes and caches frozen getPopulationClasses/getClassOccupation snapshots', () => {
+    const { store } = makeStore();
+    const baseMP = store.computeCurrentMilitaryPower();
+    expect(store.computeCurrentMilitaryPower()).toBe(baseMP);
+    store.addModifier({
+      id: 'mp_boost', name: 'mp', category: 'military', stackable: false,
+      effects: [{ target: 'country_military_power', op: 'add', value: 12 }],
+      visualBadge: null, remainingDays: 5, description: '', descPlain: '',
+    });
+    expect(store.computeCurrentMilitaryPower()).toBe(baseMP + 12);
+    store.removeModifier('mp_boost');
+    expect(store.computeCurrentMilitaryPower()).toBe(baseMP);
+
+    // getPopulationClasses: cache-hit identity, frozen, invalidates on mutation & replaceState
+    const pc1 = store.getPopulationClasses();
+    expect(store.getPopulationClasses()).toBe(pc1);
+    expect(Object.isFrozen(pc1)).toBe(true);
+    const raw = (store as unknown as { state: { populationClasses: { farmer: number }; buildings: BuildingInstance[] } }).state;
+    raw.populationClasses.farmer += 3;
+    const pc2 = store.getPopulationClasses();
+    expect(pc2).not.toBe(pc1);
+    expect(pc2.farmer).toBe(pc1.farmer + 3);
+    expect(store.getPopulationClasses()).toBe(pc2);
+
+    // getClassOccupation: cache-hit identity, frozen, invalidates on building change & replaceState
+    const occ1 = store.getClassOccupation();
+    expect(store.getClassOccupation()).toBe(occ1);
+    expect(Object.isFrozen(occ1)).toBe(true);
+    raw.buildings.push({ defId: 'bld_farm', position: { x: 1, y: 1 }, status: 'working', tier: 1, constructionProgress: 100, modifiers: [] });
+    const occ2 = store.getClassOccupation();
+    expect(occ2).not.toBe(occ1);
+    expect(occ2.farmer).toBeGreaterThan(occ1.farmer);
+    expect(store.getClassOccupation()).toBe(occ2);
+
+    // replaceState resets both caches
+    const cloned = structuredClone(store.getState());
+    store.replaceState(cloned);
+    expect(store.getPopulationClasses()).not.toBe(pc2);
+    expect(store.getClassOccupation()).not.toBe(occ2);
+  });
+});

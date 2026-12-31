@@ -120,4 +120,19 @@ describe('MegaProjectPanel', () => {
     expect(panel.isVisible()).toBe(false);
     expect(store.isPaused()).toBe(false);
   });
+
+  it('skips redundant layout redraws when viewport and project progress are unchanged', () => {
+    panel.open();
+    type MockGfx = { clear: { mock: { calls: unknown[] } } };
+    const ui = panel as unknown as { panelBg: MockGfx; cards: Array<{ bg: MockGfx }> };
+    const bgClears = ui.panelBg.clear.mock.calls.length;
+    const cardClears = ui.cards[2]!.bg.clear.mock.calls.length;
+    panel.layout();
+    expect(ui.panelBg.clear.mock.calls.length).toBe(bgClears);
+    expect(ui.cards[2]!.bg.clear.mock.calls.length).toBe(cardClears);
+
+    panel.startByIndex(2); // starts proj_royal_road -> data changes
+    expect(ui.cards[2]!.bg.clear.mock.calls.length).toBeGreaterThan(cardClears);
+    expect(ui.panelBg.clear.mock.calls.length).toBe(bgClears);
+  });
 });

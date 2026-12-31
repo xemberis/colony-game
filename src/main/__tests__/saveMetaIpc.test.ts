@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { createConnection, Server } from 'node:net';
 import { withSavePublication } from '../savePublication';
+import { readTransferableSave } from '../saveImport';
 import type { SaveSlotPreview } from '../../shared/saveMeta';
 import * as saveCodec from '../../renderer/state/saveLoad';
 
@@ -47,6 +48,11 @@ vi.mock('fs/promises', async (importOriginal) => {
   return { ...real, mkdir: vi.fn(real.mkdir), writeFile: vi.fn(real.writeFile) };
 });
 
+vi.mock('../saveImport', async importOriginal => {
+  const real = await importOriginal<typeof import('../saveImport')>();
+  return { ...real, readTransferableSave: vi.fn(real.readTransferableSave) };
+});
+
 import '../index';
 
 const realFs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
@@ -80,6 +86,7 @@ describe('save IPC with disposable saves', () => {
     electron.showOpenDialog.mockReset();
     vi.mocked(ipcMkdir).mockReset();
     vi.mocked(ipcWriteFile).mockReset();
+    vi.mocked(readTransferableSave).mockReset();
     await rm(root, { recursive: true, force: true });
   });
 
@@ -594,6 +601,29 @@ describe('save IPC with disposable saves', () => {
     expect(await invoke('load-game-bak')).toBe(saveBytes(37));
   });
 
+  it('exports an importable fallback when local read tolerates an out-of-range number', async () => {
+    const localOnly = saveBytes(39).replace('"currentDay":39', '"currentDay":39,"lastEventDay":1e999');
+    const transferable = saveBytes(37);
+    await writeFile(join(saves, 'slot1.json'), localOnly);
+    await writeFile(join(saves, 'slot1.json.bak'), transferable);
+    await writeFile(join(saves, 'autosave.json'), saveBytes(17));
+    expect(saveCodec.deserialize(JSON.parse(localOnly)).lastEventDay).toBe(39);
+    const unportable = join(root, 'local-only.json');
+    await writeFile(unportable, localOnly);
+    electron.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [unportable] });
+    expect(await invoke('import-save', undefined, 'slot3')).toBe('incompatible');
+
+    const copy = join(root, 'portable.json');
+    electron.showSaveDialog.mockResolvedValue({ canceled: false, filePath: copy });
+    expect(await invoke('export-save')).toBe('backup');
+    expect(await readFile(copy, 'utf8')).toBe(transferable);
+    electron.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [copy] });
+    expect(await invoke('import-save', undefined, 'slot2')).toBe('imported');
+    expect(await invoke('load-game', undefined, 'slot2')).toBe(transferable);
+    expect(await invoke('load-game')).toBe(localOnly);
+    expect(await invoke('load-game', undefined, 'autosave')).toBe(saveBytes(17));
+  });
+
   it('skips the picker for invalid sources and writes nothing on cancellation', async () => {
     await writeFile(join(saves, 'slot1.json'), '{}');
     await writeFile(join(saves, 'slot1.json.bak'), '{"incomplete":');
@@ -657,6 +687,72 @@ describe('save IPC with disposable saves', () => {
     expect(await invoke('load-game-bak')).toBe(captured);
   });
 
+  it('queues same-slot writes during export capture, and cancellation does not hold the queue', async () => {
+    const captured = saveBytes(39);
+    const next = saveBytes(40);
+    const destination = join(root, 'cancelled export.json');
+    await writeFile(join(saves, 'slot1.json'), captured);
+    const started = gate();
+    const release = gate();
+    const picker = gate();
+    const cancel = gate();
+    vi.mocked(readTransferableSave).mockImplementationOnce(async source => {
+      const handle = await realFs.open(source, 'r');
+      try {
+        started.open();
+        await release.promise;
+        return await handle.readFile();
+      } finally {
+        await handle.close();
+      }
+    });
+    electron.showSaveDialog.mockImplementationOnce(async () => {
+      picker.open();
+      await cancel.promise;
+      return { canceled: true, filePath: destination };
+    });
+
+    const exporting = invoke('export-save');
+    let saving: Promise<unknown> | undefined;
+    try {
+      await started.promise;
+      saving = invoke('save-game', next);
+      expect(ipcMkdir).not.toHaveBeenCalled();
+      expect(await invoke('save-game', saveBytes(21), 'slot2')).toBe(true);
+      release.open();
+      await picker.promise;
+      expect(await saving).toBe(true);
+    } finally {
+      release.open();
+      cancel.open();
+      await Promise.allSettled([exporting, saving]);
+    }
+    expect(await exporting).toBe('cancelled');
+    expect(await readdir(root)).toEqual(['saves']);
+    expect(await invoke('load-game')).toBe(next);
+    expect(await invoke('load-game-bak')).toBe(captured);
+  });
+
+  it('continues the slot queue when export capture fails', async () => {
+    await writeFile(join(saves, 'slot1.json'), saveBytes(39));
+    const started = gate();
+    const release = gate();
+    vi.mocked(readTransferableSave).mockImplementationOnce(async () => {
+      started.open();
+      await release.promise;
+      throw new Error('capture failed');
+    });
+    const exporting = invoke('export-save');
+    const expected = expect(exporting).rejects.toThrow('capture failed');
+    await started.promise;
+    const saving = invoke('save-game', saveBytes(40));
+    release.open();
+    await expected;
+    expect(await saving).toBe(true);
+    expect(electron.showSaveDialog).not.toHaveBeenCalled();
+    expect(await invoke('load-game')).toBe(saveBytes(40));
+  });
+
   it('preserves source and destination and removes staging when publication fails', async () => {
     const source = join(saves, 'slot1.json');
     await writeFile(source, saveBytes(42));
@@ -671,9 +767,12 @@ describe('save IPC with disposable saves', () => {
     expect((await readdir(root)).sort()).toEqual(['not a replaceable file.json', 'saves']);
   });
 
-  it('round-trips a full synthetic export byte for byte into a different empty manual slot', async () => {
+  it.each([9, saveCodec.SAVE_SCHEMA_VERSION])('round-trips a full synthetic v%s export into a different empty manual slot', async (schemaVersion) => {
     const source = join(saves, 'slot1.json');
-    const original = await readFile('src/renderer/state/__tests__/__fixtures__/save-v9.json');
+    const fixture = await readFile('src/renderer/state/__tests__/__fixtures__/save-v9.json');
+    const original = schemaVersion === 9 ? fixture : Buffer.from(
+      JSON.stringify(saveCodec.serialize(saveCodec.deserialize(JSON.parse(fixture.toString('utf8'))), 100), null, 2) + '\r\n',
+    );
     await writeFile(source, original);
     const destination = join(root, '我的存档.json');
     electron.showSaveDialog.mockResolvedValue({ canceled: false, filePath: destination });
@@ -687,6 +786,10 @@ describe('save IPC with disposable saves', () => {
     expect(await readFile(destination)).toEqual(original);
     expect(await readFile(source)).toEqual(original);
     expect(await readFile(join(saves, 'slot2.json'))).toEqual(original);
+    const imported = await invoke('preview-save-slot', undefined, 'slot2') as SaveSlotPreview;
+    expect(imported.primary?.status).toBe('ready');
+    if (imported.primary?.status !== 'ready') throw new Error('imported generation is not ready');
+    expect(await invoke('read-save-generation', 'primary', 'slot2', imported.primary.hash)).toBe(original.toString('utf8'));
     expect(await invoke('load-game-bak', undefined, 'slot2')).toBeNull();
     expect((await readdir(saves)).sort()).toEqual(['slot1.json', 'slot2.json']);
   });

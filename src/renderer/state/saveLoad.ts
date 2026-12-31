@@ -21,6 +21,7 @@ import { readFounding, type SaveMeta, type SaveSlotPreview, type SaveSource, typ
 import type { SaveExportResult } from '../../shared/saveExportResult';
 import type { SaveImportResult } from '../../shared/saveImportResult';
 import { isValidTradeRoute } from './tradeRouteSystem';
+import { employedLaborOf } from './domains/populationDomain';
 import { validateModifierInstance } from '../data/modifierValidator';
 import { MAX_CALENDAR_DAY } from './calendar';
 
@@ -85,6 +86,7 @@ export interface SerializedSave {
     /** C2：终局日期字段（旧档 null） */
     endgameAscendDay?: number | null;
     endgameLastWaveDay?: number | null;
+    endgameWavesSurvived?: number;
   /** P2 通牒到期日（可选，旧档缺省） */
   wrathUltimatumEndDay?: number | null;
     /** Phase1 国格阶梯（旧存档缺则兜底 0 / false） */
@@ -371,20 +373,79 @@ function validateWorldMap(raw: unknown): WorldMap {
   return { width, height, tiles, resourceNodes, roads, seed: wm['seed'] as number };
 }
 
+export type SaveTilesCache = WeakMap<WorldMap['tiles'], string>;
+
 function serializeMap(map: WorldMap): WorldMap & { roadsRle: number[][] } {
   const { roads, ...base } = map;
-  const cells = roads ?? new Array<number>(map.width * map.height).fill(0);
-  if (cells.length !== map.width * map.height) {
-    throw new SaveLoadError('[saveLoad] worldMap.roads is malformed');
-  }
-  const roadsRle: number[][] = [];
-  for (const value of cells) {
-    if (value !== 0 && value !== 1 && value !== 2) throw new SaveLoadError('[saveLoad] worldMap.roads is malformed');
-    const last = roadsRle[roadsRle.length - 1];
-    if (last && last[0] === value) last[1] = (last[1] ?? 0) + 1;
-    else roadsRle.push([value, 1]);
+  const totalCells = map.width * map.height;
+  let roadsRle: number[][];
+  if (roads === undefined) {
+    roadsRle = totalCells > 0 ? [[0, totalCells]] : [];
+  } else {
+    if (roads.length !== totalCells) {
+      throw new SaveLoadError('[saveLoad] worldMap.roads is malformed');
+    }
+    roadsRle = [];
+    let runVal = -1;
+    let runLen = 0;
+    for (let i = 0; i < totalCells; i++) {
+      const value = roads[i];
+      if (value !== 0 && value !== 1 && value !== 2) {
+        throw new SaveLoadError('[saveLoad] worldMap.roads is malformed');
+      }
+      if (value === runVal) {
+        runLen++;
+      } else {
+        if (runLen > 0) roadsRle.push([runVal, runLen]);
+        runVal = value;
+        runLen = 1;
+      }
+    }
+    if (runLen > 0) roadsRle.push([runVal, runLen]);
   }
   return { ...base, roadsRle };
+}
+
+let spliceNonce = 0;
+
+/** Stringify a SerializedSave while reusing cached JSON fragments for immutable worldMap.tiles arrays. */
+export function stringifySerializedSave(save: SerializedSave, tilesCache?: SaveTilesCache): string {
+  if (!tilesCache) return JSON.stringify(save);
+  const nonce = (++spliceNonce).toString(36);
+  const replacements: { token: string; json: string }[] = [];
+  const maskMap = <T extends WorldMap>(wm: T): T => {
+    const tiles = wm.tiles;
+    let json = tilesCache.get(tiles);
+    if (json === undefined) {
+      json = JSON.stringify(tiles);
+      tilesCache.set(tiles, json);
+    }
+    const idx = replacements.length;
+    const raw = `\u0000__CG_TILES_${nonce}_${idx}__\u0000`;
+    replacements.push({ token: JSON.stringify(raw), json });
+    return { ...wm, tiles: raw as unknown as WorldMap['tiles'] };
+  };
+  const masked: SerializedSave = {
+    ...save,
+    state: {
+      ...save.state,
+      settlements: save.state.settlements?.map(s => ({ ...s, worldMap: maskMap(s.worldMap) })),
+      worldMap: save.state.worldMap ? maskMap(save.state.worldMap) : save.state.worldMap,
+    },
+  };
+  const skeleton = JSON.stringify(masked);
+  if (replacements.length === 0) return skeleton;
+  const parts: string[] = [];
+  let cursor = 0;
+  for (let i = 0; i < replacements.length; i++) {
+    const { token, json } = replacements[i]!;
+    const pos = skeleton.indexOf(token, cursor);
+    if (pos < 0) return JSON.stringify(save);
+    parts.push(skeleton.slice(cursor, pos), json);
+    cursor = pos + token.length;
+  }
+  parts.push(skeleton.slice(cursor));
+  return parts.join('');
 }
 
 export function serialize(state: Readonly<GameState>, savedAt: number = Date.now()): SerializedSave {
@@ -442,6 +503,7 @@ export function serialize(state: Readonly<GameState>, savedAt: number = Date.now
       relicSites: state.relicSites,
       endgameAscendDay: state.endgameAscendDay,
       endgameLastWaveDay: state.endgameLastWaveDay,
+      ...(state.endgameWavesSurvived ? { endgameWavesSurvived: state.endgameWavesSurvived } : {}),
     wrathUltimatumEndDay: state.wrathUltimatumEndDay,
       grade: state.grade,
       gradeReached: state.gradeReached,
@@ -710,6 +772,9 @@ export function deserialize(blob: unknown, report?: { usedTownCopy: boolean }): 
     endgameLastWaveDay: typeof s.endgameLastWaveDay === 'number' && Number.isFinite(s.endgameLastWaveDay)
       ? Math.max(0, Math.floor(s.endgameLastWaveDay))
       : null,
+    endgameWavesSurvived: typeof s.endgameWavesSurvived === 'number'
+      && Number.isSafeInteger(s.endgameWavesSurvived) && s.endgameWavesSurvived > 0
+      ? s.endgameWavesSurvived : 0,
     // P2 通牒：number 且有限 → 取整；否则 null（旧档/损坏兜底）
     wrathUltimatumEndDay: typeof s.wrathUltimatumEndDay === 'number' && Number.isFinite(s.wrathUltimatumEndDay)
       ? Math.max(0, Math.floor(s.wrathUltimatumEndDay))
@@ -808,6 +873,17 @@ export function deserialize(blob: unknown, report?: { usedTownCopy: boolean }): 
   gameState.productionCarry = active.productionCarry;
   gameState.populationCarry = capital.populationCarry ?? gameState.populationCarry;
   gameState.tradeRoutes = deserializeTradeRoutes(s.tradeRoutes, gameState.settlements);
+  // v1 尚无户籍；缺少户籍的旧档仍需修复建造扣空人口。必须在此处判定，
+  // 因为默认户籍填充之后，运行时无法把缺字段与四个阶层确实为零区分开。
+  const missingCensus = schemaVersion === 1 || POPULATION_CLASSES.some(cls => !Number.isFinite(s.populationClasses?.[cls]));
+  if (missingCensus && (gameState.resources.people ?? 0) === 0
+    && POPULATION_CLASSES.every(cls => gameState.populationClasses[cls] === 0)) {
+    const employed = employedLaborOf(gameState.settlements.filter(town => town.unlocked).flatMap(town => town.buildings));
+    if (employed > 0) {
+      gameState.resources.people = employed;
+      gameState.populationClasses = createDefaultPopulation(employed);
+    }
+  }
   if (report) report.usedTownCopy = !!currentTown &&
     (s.resources == null || s.worldMap == null || s.buildings === undefined);
   return gameState;

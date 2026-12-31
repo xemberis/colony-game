@@ -25,7 +25,7 @@ export interface HistorianContext {
   noAdjacentBonus: boolean;
   isFirstWinter: boolean;
   hasAvailableGeneral: boolean;
-  seenIds: Set<string>;
+  seenIds: ReadonlySet<string>;
 }
 
 export const HISTORIAN_ADVICES: HistorianAdvice[] = [
@@ -95,10 +95,13 @@ export interface HistorianResult {
   advice: HistorianAdvice | null;
 }
 
+const NO_ADVICE: HistorianResult = Object.freeze({ advice: null });
+
 export function checkHistorian(ctx: HistorianContext): HistorianResult {
-  for (const adv of HISTORIAN_ADVICES) {
+  for (let i = 0; i < HISTORIAN_ADVICES.length; i++) {
+    const adv = HISTORIAN_ADVICES[i]!;
     if (ctx.seenIds.has(adv.id)) continue;
     if (adv.check(ctx)) return { advice: adv };
   }
-  return { advice: null };
+  return NO_ADVICE;
 }
